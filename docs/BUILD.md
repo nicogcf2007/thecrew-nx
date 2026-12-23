@@ -1,0 +1,170 @@
+# Building
+
+The steps below are the ones we ran, on one Windows 11 PC, put in order. Nobody has repeated them from a clean copy yet;
+if one fails, open an issue. Everything made from the game (executable, C++, shaders, NRO) stays on your computer:
+`.gitignore` keeps it out of the repository, and please keep it out of issues too.
+
+Run the `.ps1` files with PowerShell and the `.sh` files with Git Bash, from the root of the repository.
+
+## 1. Tools
+
+- Windows x64, Visual Studio (C++ tools and Windows SDK), LLVM/Clang (22.1.8 here), CMake 3.25+, Ninja, Git.
+- Python 3.11+ with `pycryptodome xxhash numpy pillow`.
+- [devkitPro](https://devkitpro.org) in `C:\devkitPro` with `switch-dev`, `deko3d`, `switch-zlib` and `switch-zstd`, and in
+  its MSYS2 `gcc`, `cmake`, `ninja` and `zstd`.
+
+Open the *x64 Native Tools* prompt so that Clang finds Microsoft's headers. `switch/entorno.ps1` uses whatever is in the
+`PATH`; if there is a `compilador\` folder with portable tools (`llvm`, `cmake`, `ninja`, `winsdk`), it uses those.
+
+## 2. Sources
+
+```sh
+git submodule update --init
+bash sdk/preparar.sh
+```
+
+`preparar.sh` gets the SDK's own submodules, replaces the symbolic links Git for Windows writes as text files, applies the
+patches of `sdk/` and copies the shader tools from FH1-nx to `switch/shaders/herramientas`.
+
+| Patch | Applies to |
+|---|---|
+| `shiftglue-sdk.patch` | `switch/fh1sdk` (KazekiKitten/shiftglue-sdk, 85384aa) |
+| `ffmpeg.patch` | `switch/fh1sdk/thirdparty/FFmpeg`: configuration for the Switch, from renut_nx_ultimate_base |
+| `shader-tools.patch` | XenosRecomp, uam and FH1-nx's shader packer |
+
+## 3. The game
+
+Put your discs in `juego/` as `The Crew (Disc 1).iso` and `The Crew (Disc 2).iso`. `xex.py` needs the retail XEX key in
+`XEX2_RETAIL_KEY`; it is not included.
+
+```sh
+python herramientas/xiso.py extrae "juego/The Crew (Disc 2).iso" juego/disco2 default.xex
+python herramientas/xiso.py extrae "juego/The Crew (Disc 2).iso" juego/disco2 data_xenon
+python herramientas/xiso.py extrae "juego/The Crew (Disc 2).iso" juego/disco2 ContentList.xml
+python herramientas/xex.py bloque juego/disco2/default.xex juego/disco2/juego
+mkdir -p switch/app/assets
+python herramientas/xex_parcheado.py juego/disco2/default.xex juego/disco2/juego.bin \
+    "xenia/patches/555308CB - The Crew.patch.toml" switch/app/assets/default.xex
+python herramientas/instala.py switch/consola/thecrew/datos
+```
+
+SHA-256 of disc 2's `default.xex`: `928fdc60628b2b0a58133f691772279755c0b6278be557bc64224aff2fa7ecf1`.
+
+## 4. The game's C++
+
+```sh
+powershell -File switch/generador-fh1.ps1          # the generator, rexglue.exe
+powershell -File switch/genera.ps1                 # switch/app/generated, under two minutes
+bash switch/tras.sh                                # first passes, in place
+cp -r switch/app/generated switch/app/generated-opt
+bash switch/tras2.sh                               # second passes, on the copy
+python switch/herramientas/pasadas/comprueba_locales.py switch/app/generated-opt    # must say 0 avisos
+python switch/herramientas/pasadas/instancias.py switch/app/generated-opt           # the hand-written loop
+```
+
+The passes are FH1-nx's, except `espera_cuadro.py`, `comprueba_locales.py` and `instancias.py`. Two of them have changes:
+`loop_locals.py` (it cut loops in the middle of a `switch`) and `leaf_dead_stores.py`.
+
+## 5. Shaders
+
+Host tools, from `switch/shaders/herramientas`:
+
+```sh
+# XenosRecomp, with Clang. Put DXC 1.9.2607's dxcompiler.dll next to XenosRecomp.exe afterwards
+cmake -S reblue-XenosRecomp -B build-xenos -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang \
+    -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_FLAGS=-march=x86-64-v2 -DCMAKE_CXX_FLAGS=-march=x86-64-v2 \
+    -DXENOS_RECOMP_RENUT=ON -DXENOS_RECOMP_DXIL=OFF
+cmake --build build-xenos --target XenosRecomp
+# SPIRV-Cross, tag vulkan-sdk-1.4.363.0, with Clang
+git clone --depth 1 --branch vulkan-sdk-1.4.363.0 https://github.com/KhronosGroup/SPIRV-Cross spirv-cross-src
+cmake -S spirv-cross-src -B build-spirv-cross -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_ENABLE_TESTS=OFF
+cmake --build build-spirv-cross --target spirv-cross
+# uam for the PC, from devkitPro's MSYS2 shell
+cmake -S uam -B build-uam -G Ninja -DCMAKE_BUILD_TYPE=Release -DUAM_FORCE_TOOL=ON
+cmake --build build-uam
+```
+
+The chain:
+
+```sh
+clang -O2 herramientas/fat.c -o herramientas/fat.exe
+mkdir -p switch/shaders/archivos
+herramientas/fat.exe juego/disco2/data_xenon/shadersobj.fat juego/disco2/data_xenon/shadersobj.dat switch/shaders/archivos
+powershell -File switch/shaders/pasos/xenos.ps1    # Xbox 360 shaders to SPIR-V
+powershell -File switch/shaders/pasos/deko.ps1     # SPIR-V to GLSL, and a test compile
+python switch/shaders/pasos/centra.py
+python switch/shaders/pasos/optimiza.py            # out/glsl to out/glsl_opt
+python switch/shaders/pasos/optimiza.py --comprueba
+cd switch/shaders
+python herramientas/tools/deko3d_shader_package.py --glsl out/glsl_opt --out out/paquete_opt --cache out/xenos.cpp --level 12
+python herramientas/tools/fh1_shader_library.py --containers archivos --glsl out/glsl_opt --out out/fh1_shaders.nfsspv
+cd ../..
+```
+
+Three small vertex shaders (15, 24 and 27 words) belong to Direct3D itself and are not on the disc.
+`switch/herramientas/envuelve.py` wraps them from a copy of the running game's memory. The offsets written in it are those of
+our own copy, so you have to find them in yours; then translate them like the others and add their folder to
+`--containers`. This is the least finished part of the chain.
+
+### Precompiled cache
+
+Without it the console compiles each shader the first time it appears, and the game stops while it does.
+
+```sh
+powershell -File switch/herramientas/variantes/compila.ps1
+powershell -File switch/herramientas/variantes/compila_comprueba.ps1
+cd switch
+mkdir -p out/dksh
+out/variantes/variantes.exe shaders/out/paquete_opt/deko3d_glsl.bin out/dksh out/variantes/lista.txt
+python herramientas/variantes/compila_lista.py out/variantes/lista.txt 8                                  # hours
+python herramientas/variantes/empaqueta.py out/shadercache_dksh.bin CABECERA out/variantes/lista.txt
+out/variantes/comprueba.exe out/shadercache_dksh.bin out/variantes/lista.txt
+cd ..
+```
+
+`CABECERA` is any `shadercache_dksh.bin` your console wrote by itself: start the game once without the cache and copy it
+from the SD card. Only its first 16 bytes are used (format and compiler options).
+
+## 6. The NRO
+
+```sh
+powershell -File switch/uam-nx.ps1                 # the shader compiler that goes inside the program
+powershell -File switch/compila.ps1 nx             # switch/out/nx/thecrew.nro
+```
+
+## 7. The SD card
+
+```text
+sdmc:/switch/thecrew/
+  thecrew.nro
+  thecrew.toml              switch/thecrew.toml from this repository
+  deko3d_glsl.bin           switch/shaders/out/paquete_opt
+  fh1_shaders.nfsspv        switch/shaders/out
+  shadercache_dksh.bin      switch/out
+  juego/                    default.xex (the patched one, from switch/app/assets), ContentList.xml, data_xenon/
+  datos/                    from instala.py (0000000000000000/...)
+  datos/partida/cache/The Crew/1.gameSave     your save
+```
+
+About 8 GB. Hold R while opening any game to start hbmenu with enough memory, and open The Crew. Hold + and − for 3 seconds
+to close it. `logs/medida.txt` has the FPS every 5 seconds; attach it and the newest log to any report.
+
+**Four cores.** Started with R, a program gets three CPU cores. Through a forwarder made with Sphaira, the program writes
+`atmosphere/contents/<title>/exefs/main.npdm` for that forwarder the first time, asking for the four, and it counts from
+the next start. `switch/herramientas/acceso_directo.py` writes or removes the same file from the PC. With four cores the
+game compares three layouts during the first minutes of driving and keeps the fastest. On the console
+the one that uses all four for everything won: 19.1 FPS against 17.6 with the fourth left to the system.
+
+**Clocks.** `switch/herramientas/relojes.py` adds or removes a sys-clk profile (1785/768/1600). In handheld mode we saw the
+GPU stay at 614 MHz. Overclocking costs battery and heat.
+
+## On the PC
+
+```sh
+powershell -File switch/compila.ps1 pc                        # the game with no picture
+powershell -File switch/compila.ps1 vk -Objetivo thecrew-dk   # the same with the Switch's renderer on OpenGL
+```
+
+Run them with `--game_data_root=`, `--user_data_root=` and, for the second, `--fh1_renderer=deko3d`. Useful settings:
+`thecrew_prueba_min` drives by itself for some minutes and writes `medida.txt`; `CREW_COMPRUEBA_INSTANCIAS=1` compares the
+hand-written loop with the original, copy by copy.

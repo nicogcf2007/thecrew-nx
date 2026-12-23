@@ -1,0 +1,1222 @@
+diff --git a/include/rex/codegen/function_graph.h b/include/rex/codegen/function_graph.h
+index b9fe2dc..bad4def 100644
+--- a/include/rex/codegen/function_graph.h
++++ b/include/rex/codegen/function_graph.h
+@@ -207,6 +207,8 @@ class FunctionGraph {
+       functionsByBase_;  // sorted by base for O(log f) interval lookup
+   std::unordered_map<uint32_t, bool> functionHasXrefs_;  // entry -> hasXrefs
+   std::vector<ChunkInfo> chunks_;
++  // destino -> funciones con un salto sin resolver a el (direcciones, no punteros)
++  std::unordered_map<uint32_t, std::vector<uint32_t>> unresolvedCallersByTarget_;
+   MemoryReader memoryReader_;
+ 
+   // Notify all PENDING functions that a new function was added
+diff --git a/include/rex/ppc/float_be.h b/include/rex/ppc/float_be.h
+new file mode 100644
+index 0000000..918ae0c
+--- /dev/null
++++ b/include/rex/ppc/float_be.h
+@@ -0,0 +1,103 @@
++/**
++ * blur-nx (2026-11-13, M-23 of docs/cpu-moonshots-50-1113.md): a guest single-precision value stored big-endian from
++ * the vector unit. The generated code's single stores (stfs) go `fmov w, s; rev w; str w`: the move from the vector
++ * unit to the general registers is the slow step on the Cortex-A57 (5 cycles). Swapped in the vector unit and stored
++ * from there it is `rev32 v.8b; str s`: the same four bytes. Used by tools/float_loads.py's REX_STORE_*F32ANY forms
++ * (with CG-13 on: REX_FPCR_ONE_MODE) and checked against the integer form by app/src/cpu/banjo_forms_selfcheck.cpp.
++ * Other targets: the integer form.
++ */
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++
++#if defined(__aarch64__) || defined(_M_ARM64)
++#include <arm_neon.h>
++#endif
++
++namespace rex::ppc {
++
++[[gnu::always_inline]] inline void FloatToBigEndian(void* p, float f) noexcept {
++#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__GNUC__) && !defined(REX_FLOAT_BE_LANE_FORM)
++  // renut-ultimate (2026-12-09, game-code idea 87; docs/game-code-ideas.md): the swap on the register the value is in.
++  // The lane form below makes GCC clear the upper lanes first (`fmov s0, s0` or `dup v0.2s`: an instruction and 3
++  // cycles more per store, so it took as many instructions as the integer form it replaced). `rev32 v.8b` reads and
++  // writes only the low 64 bits; the stored low 32 are the same bytes. A constant takes the integer form (its swapped
++  // bits as an immediate: `mov w, #k; str w`, or `str wzr`). REX_FLOAT_BE_LANE_FORM: the lane form.
++  if (__builtin_constant_p(f)) {
++    uint32_t u;
++    std::memcpy(&u, &f, 4);
++    u = __builtin_bswap32(u);
++    std::memcpy(p, &u, 4);
++    return;
++  }
++  // (2026-12-13, game-code idea 189: into a register of its own. Tied to the value's, a value used again after the store
++  // was copied first: `fmov s, s`, 0.28 % of all the instructions Beautiful Katamari's game code runs.)
++  float swapped;
++  asm("rev32 %0.8b, %1.8b" : "=w"(swapped) : "w"(f));
++  std::memcpy(p, &swapped, 4);  // str s
++#elif defined(__aarch64__) || defined(_M_ARM64)
++  const float32x2_t v = vset_lane_f32(f, vdup_n_f32(0.0f), 0);
++  const float s = vget_lane_f32(vreinterpret_f32_u8(vrev32_u8(vreinterpret_u8_f32(v))), 0);  // rev32
++  std::memcpy(p, &s, 4);                                                                   // str s
++#else
++  uint32_t u;
++  std::memcpy(&u, &f, 4);
++  u = __builtin_bswap32(u);
++  std::memcpy(p, &u, 4);
++#endif
++}
++
++// The load's twin (tools/float_loads.py's RexFloatFromBigEndian, in the generated pch): for the self-check.
++[[gnu::always_inline]] inline float FloatFromBigEndian(const void* p) noexcept {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  float f;
++  std::memcpy(&f, p, 4);  // ldr s
++  const float32x2_t v = vset_lane_f32(f, vdup_n_f32(0.0f), 0);
++  return vget_lane_f32(vreinterpret_f32_u8(vrev32_u8(vreinterpret_u8_f32(v))), 0);  // rev32
++#else
++  uint32_t u;
++  std::memcpy(&u, p, 4);
++  u = __builtin_bswap32(u);
++  float f;
++  std::memcpy(&f, &u, 4);
++  return f;
++#endif
++}
++
++// blur-nx (2026-11-17, #231 of docs/cpu-codegen-universal-30-1116.md): a guest double loaded big-endian into the vector
++// unit, `ldr d; rev64 v.8b` instead of `ldr x; rev x; fmov d, x` (the 5-cycle move between the register files). Only
++// the bits move (no floating-point operation, so no NaN is quieted). tools/float_loads.py --doubles writes it where the
++// loaded register's next use is double arithmetic; checked against the integer form by banjo_forms_selfcheck.cpp.
++[[gnu::always_inline]] inline double DoubleFromBigEndian(const void* p) noexcept {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  double d;
++  std::memcpy(&d, p, 8);                                                                  // ldr d
++  return vget_lane_f64(vreinterpret_f64_u8(vrev64_u8(vreinterpret_u8_f64(vdup_n_f64(d)))), 0);  // rev64
++#else
++  uint64_t u;
++  std::memcpy(&u, p, 8);
++  u = __builtin_bswap64(u);
++  double d;
++  std::memcpy(&d, &u, 8);
++  return d;
++#endif
++}
++
++// renut-ultimate (2026-12-09, game-code idea 86; docs/game-code-ideas.md): the store counterpart, a guest double
++// written big-endian from the vector unit, `rev64 v.8b; str d` instead of `fmov x, d; rev x; str x`. Only the bits move
++// (no floating-point operation: a NaN's bits are kept). tools/double_stores.py writes it where a store's value is a
++// float register's bits (stfd).
++[[gnu::always_inline]] inline void DoubleToBigEndian(void* p, double v) noexcept {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  const double s = vget_lane_f64(vreinterpret_f64_u8(vrev64_u8(vreinterpret_u8_f64(vdup_n_f64(v)))), 0);  // rev64
++  std::memcpy(p, &s, 8);                                                                                       // str d
++#else
++  uint64_t u;
++  std::memcpy(&u, &v, 8);
++  u = __builtin_bswap64(u);
++  std::memcpy(p, &u, 8);
++#endif
++}
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/fma_single.h b/include/rex/ppc/fma_single.h
+new file mode 100644
+index 0000000..652af4a
+--- /dev/null
++++ b/include/rex/ppc/fma_single.h
+@@ -0,0 +1,66 @@
++// blur-nx (2026-11-12, the user: "Please do the fmadds change"): the single-precision multiply-adds (fmadds, fmsubs,
++// fnmadds, fnmsubs) rounded once, as the Xenon does, instead of twice.
++//
++// The Xenon computes a * b + c exactly and rounds the result once to single precision. The generated code computed it in
++// double (std::fma: rounded to 53 bits) and then rounded that to single: a double rounding, which in rare cases (the
++// double result exactly halfway between two floats while the exact one was not; for random inputs about one operation in
++// a few hundred million) is one unit in the last place off the Xenon's. It also kept every single-precision chain in
++// double registers: an fcvt before and two after each such operation.
++//
++// FmaddsSingle: when all three inputs are exact floats (the case for values that come from lfs and from single-precision
++// operations), one single-precision fused multiply-add (fmaf: one `fmadd s` on the AArch64), which is the Xenon's result
++// exactly; GCC folds the test away where it sees the inputs' origin (a chain of single-precision statements then stays
++// in float registers). An input that is not a float (a double value in the register) keeps the double form, as before.
++// REX_FMADDS_DOUBLE_ROUNDING (compile time; CMake BLUR_FMADDS_SINGLE=OFF): the double form everywhere, as before.
++//
++// Checked on the device by the app's forms self-check against a quad-precision reference (long double).
++#pragma once
++
++#include <bit>
++#include <cmath>
++#include <cstdint>
++
++namespace rex::ppc {
++
++[[gnu::always_inline]] inline bool IsExactSingle(double x) {
++  return std::bit_cast<uint64_t>(double(float(x))) == std::bit_cast<uint64_t>(x);
++}
++
++// The double form the generator wrote (two roundings).
++[[gnu::always_inline]] inline double FmaddsDouble(double a, double b, double c) { return double(float(std::fma(a, b, c))); }
++
++// a * b + c rounded once to single precision when a, b and c are floats; otherwise the double form.
++[[gnu::always_inline]] inline double FmaddsSingle(double a, double b, double c) {
++#if !defined(REX_FMADDS_DOUBLE_ROUNDING)
++#if defined(REX_SSASR_SINGLE_LOOSE)
++  // ssasr-nx (2026-11-26, SSASR_RELAXED_FLOATS): no test of the inputs; an input that is not a single is rounded to
++  // one first (the census, REX_NX_CENSUS 41 / 42 on the PC, counts how often that happens).
++  return double(__builtin_fmaf(float(a), float(b), float(c)));
++#endif
++#if defined(REX_NX_CENSUS_ON)
++  REX_NX_CENSUS(42);
++#endif
++  if (__builtin_expect(IsExactSingle(a) & IsExactSingle(b) & IsExactSingle(c), 1))
++    return double(std::fmaf(float(a), float(b), float(c)));
++#if defined(REX_NX_CENSUS_ON)
++  REX_NX_CENSUS(41);
++  // batch 4: the relaxed form beside the exact one (rex/ppc/diet_ops.h RexLooseDiffCensus)
++  RexLooseDiffCensus(FmaddsDouble(a, b, c), double(std::fmaf(float(a), float(b), float(c))));
++#endif
++#endif
++  return FmaddsDouble(a, b, c);
++}
++
++// blur-nx (2026-11-13, M-24 of docs/cpu-moonshots-50-1113.md): the fused forms with the three inputs proven single by
++// tools/single_floats.py (a forward must-analysis over the guest code: CG-14's): FmaddsSingle's test is always true
++// there, so only its true branch (one single-precision fused multiply-add). REX_FMADDS_DOUBLE_ROUNDING: the double
++// form, as FmaddsSingle gives then.
++[[gnu::always_inline]] inline double FmaddsSingleKnown(double a, double b, double c) {
++#if !defined(REX_FMADDS_DOUBLE_ROUNDING)
++  return double(__builtin_fmaf(float(a), float(b), float(c)));
++#else
++  return double(float(__builtin_fma(a, b, c)));
++#endif
++}
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/vec_batch1.h b/include/rex/ppc/vec_batch1.h
+new file mode 100644
+index 0000000..f3f47bb
+--- /dev/null
++++ b/include/rex/ppc/vec_batch1.h
+@@ -0,0 +1,134 @@
++/**
++ * blur-nx (2026-11-11, CPU batch 1; the user: "do all the exact ones", "optimise the hell out of CPU"): the helpers
++ * behind the forms of tools/vec_cvt_fixed.py (VS-27), tools/vec_shift_whole.py (VX-20, VX-21) and tools/vec_dcbz_zva.py
++ * (VS-05), in one header so the generated code (through renut_pch.h's macros) and the app's forms self-check
++ * (banjo_forms_selfcheck.cpp, which compares each with its reference form on the device) compile the same code.
++ * Every helper is exact against the form the generator writes; the comments say why. Off the AArch64 each one is the
++ * reference form itself.
++ */
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++
++#include <simde/x86/sse2.h>
++
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
++namespace rex::ppc {
++
++// --- VS-27: vcfsx / vcfux with a scale 2^-N (1 <= N <= 31) ----------------------------------------------------------
++// The reference: convert (round to nearest), then multiply by 2^-N. The multiply only changes the exponent; for a
++// nonzero 32-bit integer the result is at least 2^-31 (normal), so it cannot underflow and the flush mode cannot
++// matter; zero stays +0. SCVTF / UCVTF #N rounds x / 2^N once: the same value.
++inline simde__m128 VcfsxRef(simde__m128i x, int n) {
++  return simde_mm_mul_ps(simde_mm_cvtepi32_ps(x), simde_mm_castsi128_ps(simde_mm_set1_epi32(int((127u - unsigned(n)) << 23))));
++}
++inline simde__m128 VcfuxRef(simde__m128i x, int n) {
++  // The unsigned conversion as intrinsics.h's simde_mm_cvtepu32_ps_ (UCVTF on the AArch64): exact rounding.
++#if defined(__aarch64__)
++  const simde__m128 c = simde__m128_from_neon_f32(vcvtq_f32_u32(simde__m128i_to_neon_u32(x)));
++#else
++  alignas(16) uint32_t u[4];
++  alignas(16) float f[4];
++  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(u), x);
++  for (int k = 0; k < 4; ++k) f[k] = float(u[k]);
++  const simde__m128 c = simde_mm_load_ps(f);
++#endif
++  return simde_mm_mul_ps(c, simde_mm_castsi128_ps(simde_mm_set1_epi32(int((127u - unsigned(n)) << 23))));
++}
++template <int N>
++inline simde__m128 VcfsxN(simde__m128i x) {
++  static_assert(N >= 1 && N <= 31, "vcfsx scale");
++#if defined(__aarch64__) && !defined(REX_VEC_CVT_FIXED_OFF)
++  return simde__m128_from_neon_f32(vcvtq_n_f32_s32(simde__m128i_to_neon_i32(x), N));
++#else
++  return VcfsxRef(x, N);
++#endif
++}
++template <int N>
++inline simde__m128 VcfuxN(simde__m128i x) {
++  static_assert(N >= 1 && N <= 31, "vcfux scale");
++#if defined(__aarch64__) && !defined(REX_VEC_CVT_FIXED_OFF)
++  return simde__m128_from_neon_f32(vcvtq_n_f32_u32(simde__m128i_to_neon_u32(x), N));
++#else
++  return VcfuxRef(x, N);
++#endif
++}
++
++// --- VX-20: vsrw / vsraw, every lane shifted right by (its count lane & 31) -----------------------------------------
++inline simde__m128i VecSrwRef(simde__m128i a, simde__m128i b) {
++  alignas(16) uint32_t x[4], y[4];
++  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(x), a);
++  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(y), b);
++  for (int k = 0; k < 4; ++k) x[k] = x[k] >> (y[k] & 0x1F);
++  return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(x));
++}
++inline simde__m128i VecSrawRef(simde__m128i a, simde__m128i b) {
++  alignas(16) int32_t x[4];
++  alignas(16) uint32_t y[4];
++  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(x), a);
++  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(y), b);
++  for (int k = 0; k < 4; ++k) x[k] = x[k] >> (y[k] & 0x1F);
++  return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(x));
++}
++inline simde__m128i VecSrw(simde__m128i a, simde__m128i b) {
++#if defined(__aarch64__) && !defined(REX_VEC_SHIFT_SCALAR)
++  const int32x4_t n = vnegq_s32(vreinterpretq_s32_u32(vandq_u32(simde__m128i_to_neon_u32(b), vdupq_n_u32(31))));
++  return simde__m128i_from_neon_u32(vshlq_u32(simde__m128i_to_neon_u32(a), n));
++#else
++  return VecSrwRef(a, b);
++#endif
++}
++inline simde__m128i VecSraw(simde__m128i a, simde__m128i b) {
++#if defined(__aarch64__) && !defined(REX_VEC_SHIFT_SCALAR)
++  const int32x4_t n = vnegq_s32(vreinterpretq_s32_u32(vandq_u32(simde__m128i_to_neon_u32(b), vdupq_n_u32(31))));
++  return simde__m128i_from_neon_i32(vshlq_s32(simde__m128i_to_neon_i32(a), n));
++#else
++  return VecSrawRef(a, b);
++#endif
++}
++// --- VX-21: vslw by a count the generator has already masked to 0..31 ------------------------------------------------
++// simde_mm_sllv_epi32's NEON form also compares the count with 32 and clears those lanes: never true after the mask.
++inline simde__m128i VecSllv31(simde__m128i a, simde__m128i n) {
++#if defined(__aarch64__) && !defined(REX_VEC_SHIFT_SCALAR)
++  return simde__m128i_from_neon_u32(vshlq_u32(simde__m128i_to_neon_u32(a), vreinterpretq_s32_u32(simde__m128i_to_neon_u32(n))));
++#else
++  return simde_mm_sllv_epi32(a, n);
++#endif
++}
++
++// --- VS-05: a guest dcbzl, 128 zero bytes at a 128-byte aligned host address -----------------------------------------
++// DC ZVA zeroes a whole block without reading it first (a plain store of zero makes the A57 read the line in). The block
++// is DCZID_EL0's (bits 3:0, log2 of 4-byte words; bit 4 prohibits): 64 bytes on the A57. Any other answer: the memset.
++#if defined(__aarch64__) && !defined(REX_DCBZ_MEMSET)
++namespace detail {
++inline bool ReadZva64Ok() {
++  uint64_t dczid;
++  __asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
++  return (dczid & 0x1F) == 4;
++}
++// blur-nx (2026-11-12, CPU batch 3): read once, by the program's dynamic initialisation (before main, so before any
++// guest code), and a plain load at each use. It was a function-local static: every dcbz paid the load-acquire of its
++// guard (`ldar` + `tbz`) and the flag's load; in the console race 190 of the 227 samples of the audio mixer's zeroing
++// loop (sub_8230AD50: eight dcbz a 1 KB buffer) sat on those two loads, 5 on the `dc zva`s. A dcbz that ran before
++// the initialisation would read false and take the memset: the same bytes.
++inline const bool g_zva64_ok = ReadZva64Ok();
++}  // namespace detail
++inline bool Zva64Ok() { return detail::g_zva64_ok; }
++#endif
++inline void Dcbz128(void* p) {
++#if defined(__aarch64__) && !defined(REX_DCBZ_MEMSET)
++  if (__builtin_expect(Zva64Ok(), 1)) {
++    char* const c = static_cast<char*>(p);
++    __asm__("dc zva, %1" : "=m"(*reinterpret_cast<char(*)[64]>(c)) : "r"(c));
++    __asm__("dc zva, %1" : "=m"(*reinterpret_cast<char(*)[64]>(c + 64)) : "r"(c + 64));
++    return;
++  }
++#endif
++  std::memset(p, 0, 128);
++}
++
++}  // namespace rex::ppc
+diff --git a/include/rex/ppc/vec_lane.h b/include/rex/ppc/vec_lane.h
+new file mode 100644
+index 0000000..f94ef7f
+--- /dev/null
++++ b/include/rex/ppc/vec_lane.h
+@@ -0,0 +1,59 @@
++/**
++ * @file        rex/ppc/vec_lane.h
++ * @brief       A vector register's lane by a run-time index, without a trip through memory (blur-nx, 2026-11-11)
++ *
++ * The generator writes stvewx / stvewx128 (and stvehx) as a store of one lane picked by the effective address:
++ *   REX_STORE_U32(ea, V.u32[3 - ((ea & 0xF) >> 2)])        REX_STORE_U16(ea, V.u16[7 - ((ea & 0xF) >> 1)])
++ * With a run-time index the compiler cannot read the lane from the register: it stores the whole 128-bit register to
++ * the stack and loads 32 bits back at the index's offset. On the A57 that load cannot be forwarded from the wider
++ * store just made, and it waits for the store to reach the cache (blur-nx's console race of 2026-11-11: about a
++ * quarter of the samples of sub_8251E6F0, and in four more hot functions). tools/vec_lane_index.py writes the lane as
++ * REX_LANE_U32 / REX_LANE_U16, which take the two 64-bit halves from the register (two umov) and pick by the index's
++ * bits (two csel and a shift): the same value, no memory.
++ *
++ * Exact: lane i of the host's little-endian layout is bits [32 i, 32 i + 32) of the 128-bit value, which is half i >> 1
++ * of it, shifted right by 32 (i & 1). The index is the generator's (always 0-3, or 0-7 for halfwords: it comes from the
++ * low bits of an address); masked here all the same. Checked at start-up by the app's forms self-check
++ * (app/src/cpu/banjo_forms_selfcheck.cpp: every index of a known vector), on the device itself, because the guard
++ * compares two forms that both use these helpers.
++ */
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
++namespace rex::ppc {
++
++/// u32[i & 3] of a vector register's host lanes, read from the register as a whole.
++[[gnu::always_inline]] inline uint32_t VecLaneU32(const uint32_t* u32, uint32_t i) noexcept {
++#if defined(__aarch64__)
++  const uint64x2_t q = vreinterpretq_u64_u32(vld1q_u32(u32));
++  const uint64_t lo = vgetq_lane_u64(q, 0), hi = vgetq_lane_u64(q, 1);
++#else
++  uint64_t lo, hi;
++  std::memcpy(&lo, u32, 8);
++  std::memcpy(&hi, u32 + 2, 8);
++#endif
++  const uint64_t d = (i & 2u) ? hi : lo;
++  return uint32_t(d >> ((i & 1u) * 32u));
++}
++
++/// u16[i & 7] of a vector register's host lanes, read from the register as a whole.
++[[gnu::always_inline]] inline uint16_t VecLaneU16(const uint16_t* u16, uint32_t i) noexcept {
++#if defined(__aarch64__)
++  const uint64x2_t q = vreinterpretq_u64_u16(vld1q_u16(u16));
++  const uint64_t lo = vgetq_lane_u64(q, 0), hi = vgetq_lane_u64(q, 1);
++#else
++  uint64_t lo, hi;
++  std::memcpy(&lo, u16, 8);
++  std::memcpy(&hi, u16 + 4, 8);
++#endif
++  const uint64_t d = (i & 4u) ? hi : lo;
++  return uint16_t(d >> ((i & 3u) * 16u));
++}
++
++}  // namespace rex::ppc
+diff --git a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
+index 83d8928..0526f4b 100644
+--- a/src/codegen/function_graph.cpp
++++ b/src/codegen/function_graph.cpp
+@@ -3499,6 +3499,7 @@ void FunctionGraph::addUnresolvedJumpToFunction(uint32_t entry, uint32_t site, u
+       return chunk.base == target && chunk.parent == entry;
+     });
+     if (isOwnedChunk) {
++      unresolvedCallersByTarget_[target].push_back(entry);
+       node->addUnresolvedJump(site, target, false, conditional);
+       REXCODEGEN_TRACE(
+           "FunctionGraph: deferred owned-chunk jump 0x{:08X}->0x{:08X} in function 0x{:08X}",
+@@ -3535,6 +3536,7 @@ void FunctionGraph::addUnresolvedJumpToFunction(uint32_t entry, uint32_t site, u
+   }
+ 
+   // Not resolvable yet - add as unresolved
++  unresolvedCallersByTarget_[target].push_back(entry);
+   node->addUnresolvedJump(site, target, isCall, conditional);
+   REXCODEGEN_TRACE("FunctionGraph: added unresolved {} 0x{:08X}->0x{:08X} to function 0x{:08X}",
+                    isCall ? "call" : "jump", site, target, entry);
+@@ -3866,11 +3868,18 @@ TargetKind FunctionGraph::classifyTarget(uint32_t target, const FunctionNode& ca
+ }
+ 
+ void FunctionGraph::notifyFunctionAdded(FunctionNode* newFunction) {
+-  for (auto& [base, node] : functions_) {
+-    if (node.get() != newFunction && node->isPending()) {
++  // The Crew NX: indice por destino (idea de watchdogs-nx, port 555). tryResolveAgainst solo resuelve saltos cuyo
++  // destino es la base de la funcion nueva y todos los saltos sin resolver pasan por addUnresolvedJumpToFunction.
++  auto waiting = unresolvedCallersByTarget_.find(newFunction->base());
++  if (waiting == unresolvedCallersByTarget_.end())
++    return;
++  for (uint32_t caller : waiting->second) {
++    auto* node = getFunction(caller);
++    if (node && node != newFunction && node->isPending()) {
+       node->tryResolveAgainst(newFunction);
+     }
+   }
++  unresolvedCallersByTarget_.erase(waiting);
+ }
+ 
+ }  // namespace rex::codegen
+diff --git a/src/codegen/gapfill_scan.h b/src/codegen/gapfill_scan.h
+new file mode 100644
+index 0000000..517b093
+--- /dev/null
++++ b/src/codegen/gapfill_scan.h
+@@ -0,0 +1,72 @@
++#pragma once
++// Port 555 (watchdogs-nx's rehatched-sdk.patch, itsv1eds/watchdogs-nx at 8b9573a9, 2026-12-03): the absorbed gap-fill
++// cleanup's two forms over any graph shaped like FunctionGraph (functions() a map of address -> node pointer; a node's
++// base(), size(), authority(), containsAddress()), so they are tested alone (tools/tests/gapfill_scan_test.cpp).
++//   Plain: the original relation, every pair: a GAP_FILL is dropped when another function contains its address and either
++//   has a higher authority or is a GAP_FILL itself with a lower address.
++//   Indexed: FunctionNode::containsAddress first checks [base, base + size), so only functions whose base is at or below
++//   the address and whose end is above it can contain it: the bases sorted with their running maximum end give exactly
++//   those, and containsAddress and the authority rule stay the decision.
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++namespace rex::codegen::detail {
++
++template <class Graph, class Authority>
++std::vector<uint32_t> FindAbsorbedGapFillsPlainOf(const Graph& graph, Authority gap_fill) {
++  std::vector<uint32_t> removed;
++  for (const auto& [addr, node] : graph.functions()) {
++    if (node->authority() != gap_fill)
++      continue;
++    for (const auto& [other_addr, other] : graph.functions()) {
++      if (other_addr == addr || !other->containsAddress(addr))
++        continue;
++      if (other->authority() != gap_fill || other_addr < addr) {
++        removed.push_back(addr);
++        break;
++      }
++    }
++  }
++  return removed;
++}
++
++template <class Graph, class Authority>
++std::vector<uint32_t> FindAbsorbedGapFillsOf(const Graph& graph, Authority gap_fill) {
++  using NodePtr = decltype(&*graph.functions().begin()->second);
++  std::vector<NodePtr> sorted;
++  sorted.reserve(graph.functions().size());
++  for (const auto& [base, node] : graph.functions())
++    sorted.push_back(&*node);
++  std::sort(sorted.begin(), sorted.end(), [](const auto* a, const auto* b) { return a->base() < b->base(); });
++  std::vector<uint32_t> prefix_end;  // the largest end (base + size, as containsAddress computes it) of sorted[0..i]
++  prefix_end.reserve(sorted.size());
++  uint32_t maximum = 0;
++  for (const auto* node : sorted) {
++    maximum = std::max(maximum, uint32_t(node->base() + node->size()));
++    prefix_end.push_back(maximum);
++  }
++  std::vector<uint32_t> removed;
++  for (const auto& [address, node] : graph.functions()) {
++    if (node->authority() != gap_fill)
++      continue;
++    size_t i = size_t(std::upper_bound(sorted.begin(), sorted.end(), address,
++                                       [](uint32_t a, const auto* other) { return a < other->base(); }) -
++                      sorted.begin());
++    while (i) {
++      --i;
++      if (prefix_end[i] <= address)
++        break;  // nothing at or before i reaches the address
++      const auto* other = sorted[i];
++      if (other->base() == address || !other->containsAddress(address))
++        continue;
++      if (other->authority() != gap_fill || other->base() < address) {
++        removed.push_back(address);
++        break;
++      }
++    }
++  }
++  return removed;
++}
++
++}  // namespace rex::codegen::detail
+diff --git a/src/codegen/phase_gapfill.cpp b/src/codegen/phase_gapfill.cpp
+index f3da777..d6b1adf 100644
+--- a/src/codegen/phase_gapfill.cpp
++++ b/src/codegen/phase_gapfill.cpp
+@@ -9,6 +9,7 @@
+  *              See LICENSE file in the project root for full license text.
+  */
+ 
++#include "gapfill_scan.h"
+ #include "ppc/instruction.h"
+ 
+ #include <unordered_set>
+@@ -178,30 +179,7 @@ void gapFillCodeRegions(CodegenContext& ctx) {
+ 
+ void cleanupAbsorbedGapFills(CodegenContext& ctx) {
+   auto& graph = ctx.graph;
+-  std::vector<uint32_t> toRemove;
+-
+-  for (const auto& [addr, node] : graph.functions()) {
+-    if (node->authority() != FunctionAuthority::GAP_FILL)
+-      continue;
+-
+-    for (const auto& [otherAddr, otherNode] : graph.functions()) {
+-      if (otherAddr == addr)
+-        continue;
+-      if (!otherNode->containsAddress(addr))
+-        continue;
+-
+-      // This GAP_FILL is inside another function's blocks
+-      if (otherNode->authority() != FunctionAuthority::GAP_FILL) {
+-        // Absorbed by higher authority - remove
+-        toRemove.push_back(addr);
+-        break;
+-      } else if (otherAddr < addr) {
+-        // Both GAP_FILL, other has lower address - it survives
+-        toRemove.push_back(addr);
+-        break;
+-      }
+-    }
+-  }
++  auto toRemove = detail::FindAbsorbedGapFillsOf(graph, FunctionAuthority::GAP_FILL);
+ 
+   for (uint32_t addr : toRemove) {
+     graph.removeFunction(addr);
+diff --git a/src/core/logging.cpp b/src/core/logging.cpp
+index 6dab542..618ac68 100644
+--- a/src/core/logging.cpp
++++ b/src/core/logging.cpp
+@@ -679,12 +679,12 @@ void InitLogging(const LogConfig& config) {
+     const size_t max_files = static_cast<size_t>(REXCVAR_GET(log_max_files));
+     spdlog::sink_ptr sink;
+     if (REXCVAR_GET(log_file_writer)) {
+-      g_file_writer = WriterFileSink::Open(resolved_path, max_size, max_files,
++      g_file_writer = WriterFileSink::Open(rex::path_to_utf8(resolved_path), max_size, max_files,
+                                            static_cast<size_t>(REXCVAR_GET(log_file_writer_buffer_kb)) * 1024);
+       sink = g_file_writer;
+     }
+     if (!sink)
+-      sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(resolved_path, max_size, max_files, false);
++      sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(rex::path_to_utf8(resolved_path), max_size, max_files, false);
+     sink->set_level(spdlog::level::trace);
+     sink->set_pattern(config.file_pattern);
+     g_file_sink = sink;
+diff --git a/src/core/threading_switch.cpp b/src/core/threading_switch.cpp
+index 840fdd8..609b26b 100644
+--- a/src/core/threading_switch.cpp
++++ b/src/core/threading_switch.cpp
+@@ -28,7 +28,9 @@
+ 
+ #include <cstring>
+ #include <mutex>
++#include <algorithm>
+ #include <unordered_map>
++#include <vector>
+ #include <rex/cvar.h>
+ 
+ #include <sys/stat.h>
+@@ -526,6 +528,40 @@ int RexSwitchInitSystemCore(void) {
+   return g_system_core.load(std::memory_order_relaxed);
+ }
+ 
++int RexSwitchSetCoreLayout(int layout) {
++  const u32 all = RexSwitchProcessCoreMask();
++  if (__builtin_popcount(all) < 4 || layout < 0 || layout > 2) return 0;
++  const int core = 31 - __builtin_clz(all);
++  const u32 top = 1u << core, rest = all & ~top;
++  static std::mutex layout_mutex;
++  static std::vector<Handle> pinned;  // the threads found on the system core alone
++  std::lock_guard<std::mutex> guard(layout_mutex);
++  g_strip_mask.store(layout == 2 ? 0u : top, std::memory_order_relaxed);  // the threads made from now on
++  std::vector<Handle> handles;
++  {
++    auto& r = register_value();
++    std::lock_guard<std::mutex> lock(r.m);
++    for (const auto& [thread, handle] : r.map) handles.push_back(handle);
++  }
++  std::erase_if(pinned, [&](Handle h) { return std::find(handles.begin(), handles.end(), h) == handles.end(); });
++  int changed = 0;
++  for (const Handle h : handles) {
++    s32 preferred = 0;
++    u64 now = 0;
++    if (R_FAILED(svcGetThreadCoreMask(&preferred, &now, h))) continue;
++    bool is_pinned = std::find(pinned.begin(), pinned.end(), h) != pinned.end();
++    if (now == top && !is_pinned) {
++      pinned.push_back(h);
++      is_pinned = true;
++    }
++    if (!is_pinned && __builtin_popcountll(now) < 2) continue;  // pinned to a game core
++    const u32 want = is_pinned ? (layout == 0 ? rest : top) : (layout == 2 ? all : rest);
++    if (now == want) continue;
++    changed += R_SUCCEEDED(__real_svcSetThreadCoreMask(h, want == top ? core : -1, want));
++  }
++  return changed;
++}
++
+ unsigned RexSwitchProcessCoreMask(void) {
+   EnsureSystemCore();
+   return g_process_mask.load(std::memory_order_relaxed);
+@@ -618,6 +654,19 @@ int RexSwitchEnsureForwarderNpdm(void) {
+   std::memcpy(npdm + kForwarderNpdmAci0 + 0x10, &program, 8);
+   std::memcpy(npdm + kForwarderNpdmAcid + 0x210, &program, 8);
+   std::memcpy(npdm + kForwarderNpdmAcid + 0x218, &program, 8);
++  // The Crew: Atmosphere 1.8.0 moved force_debug from bit 18 to bit 19 of the debug flags capability (its hbl.nsp and Sphaira's
++  // forwarders do the same); bit 18 means something else since.
++  u64 exosphere = 0;
++  if (R_SUCCEEDED(splInitialize())) {
++    if (R_FAILED(splGetConfig(static_cast<SplConfigItem>(65000), &exosphere))) exosphere = 0;
++    splExit();
++  }
++  if ((exosphere >> 40) >= MAKEHOSVERSION(1, 8, 0)) {
++    for (size_t i = 0; i + 4 <= sizeof(npdm); i += 4) {
++      constexpr u32 before = 0x0004FFFF, after = 0x0008FFFF;
++      if (std::memcmp(npdm + i, &before, 4) == 0) std::memcpy(npdm + i, &after, 4);
++    }
++  }
+   char dir[96], path[128];
+   std::snprintf(dir, sizeof(dir), "sdmc:/atmosphere/contents/%016llX/exefs", (unsigned long long)program);
+   std::snprintf(path, sizeof(path), "%s/main.npdm", dir);
+diff --git a/src/core/threading_switch.h b/src/core/threading_switch.h
+index 205e19c..fac303c 100644
+--- a/src/core/threading_switch.h
++++ b/src/core/threading_switch.h
+@@ -182,6 +182,10 @@ bool RexSwitchPinCurrentThreadToCore(int core);
+ int RexSwitchInitSystemCore(void);        /* after the toml is read: applies the settings, returns the system core or -1 */
+ unsigned RexSwitchProcessCoreMask(void);  /* InfoType_CoreMask, 0x7 if the kernel does not say */
+ int RexSwitchSystemCore(void);
++/* The Crew: with four cores granted, changes the layout of the registered threads while they run. 0: nobody on the system
++ * core; 1: the threads pinned to it (audio) there, the rest on the others; 2: as 1 and the rest on every core. Returns how
++ * many threads changed (0 with three cores). */
++int RexSwitchSetCoreLayout(int layout);
+ int RexSwitchSystemCoreMode(void);
+ unsigned RexSwitchAppCoreMask(void);
+ bool RexSwitchMoveCurrentThreadToSystemCore(int priority);  /* priority -1: unchanged. False without a system core */
+diff --git a/src/filesystem/devices/host_path_file.cpp b/src/filesystem/devices/host_path_file.cpp
+index 1799938..769d92c 100644
+--- a/src/filesystem/devices/host_path_file.cpp
++++ b/src/filesystem/devices/host_path_file.cpp
+@@ -9,6 +9,12 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <thread>
++#include <map>
++#include <mutex>
++#include <string>
++#include <unordered_set>
++#include <vector>
+ #include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/filesystem/devices/host_path_entry.h>
+ #include <rex/filesystem/devices/host_path_file.h>
+@@ -16,8 +22,10 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cstring>
+ #include <map>
++#include <list>
+ #include <memory>
+ #include <mutex>
+ #include <new>
+@@ -69,6 +77,10 @@ REXCVAR_DEFINE_INT32(sa2_io_windows_max, 16, "Filesystem",
+  * loading screens there is no correlation between slow reads and stutters. It is on because it
+  * bounds the worst case and fixes short reads, not because a gain is expected.
+  */
++REXCVAR_DEFINE_BOOL(io_test_check_ranges, false, "Filesystem",
++                    "PC tests only: every hit of the range cache is read again from the disk and compared");
++REXCVAR_DEFINE_INT32(io_test_delay_us, 0, "Filesystem",
++                     "The Crew, PC tests only: every guest file read takes this many microseconds more (a slow SD card)");
+ REXCVAR_DEFINE_INT32(sa2_io_chunk_mb, 4, "Filesystem",
+                      "Splits large direct reads into pieces of this many MB (0 = in a single call).");
+ 
+@@ -379,26 +391,34 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
+  * ================================================================================================
+  * The exact-range cache. See sa2_io_ranges_mb above.
+  *
+- * The table is a vector and is scanned in full. This is deliberate: it was sized for a 32 MB cap
+- * and a 4 MB floor per entry, where at most eight entries fit and the linear search is eight
+- * integer comparisons (the current 64 MB cap and 256 KB floor allow up to 256). A hash map would
+- * only add a hash function, a rehash that invalidates references and a possible collision that
+- * would serve another file's data.
++ * the-crew-nx: a list in order of use plus an index by the exact key. The Crew rereads thousands of small ranges
++ * (sa2_io_ranges_min_kb = 1), and the original vector, scanned in full on every read and eviction, was sized for 256.
++ * The index compares the whole key, so a hash collision never serves another file's data.
+  * ================================================================================================
+  */
+-struct RangeEntry {
+-  uint32_t id = 0;               // file (stable id per path, the same as IdOfPath)
++struct RangeKey {
++  uint32_t id = 0;             // file (stable id per path, the same as IdOfPath)
++  uint32_t request = 0;        // how much the game asked for: part of the key, not a detail
+   uint64_t displacement = 0;   // where the read starts
+-  uint32_t request = 0;           // how much the game asked for: part of the key, not a detail
++  bool operator==(const RangeKey&) const = default;
++};
++struct RangeKeyHash {
++  size_t operator()(const RangeKey& k) const {
++    uint64_t h = (k.displacement ^ (uint64_t(k.id) << 40)) * 0x9E3779B97F4A7C15ull;
++    h = (h ^ (h >> 29) ^ k.request) * 0xBF58476D1CE4E5B9ull;
++    return size_t(h ^ (h >> 32));
++  }
++};
++struct RangeEntry {
++  RangeKey key;
+   // The bytes the disk returned. It can be shorter than `request` if the file ends earlier; it is
+   // stored as is and returned as is, which is what the disk would have answered.
+   std::shared_ptr<const std::vector<uint8_t>> data;
+-  uint64_t usage = 0;              // for the LRU
+ };
+ 
+ std::mutex g_ranges_mutex;
+-std::vector<RangeEntry> g_ranges;
+-uint64_t g_ranges_usage = 0;
++std::list<RangeEntry> g_ranges;  // the most recently used first
++std::unordered_map<RangeKey, std::list<RangeEntry>::iterator, RangeKeyHash> g_ranges_index;
+ uint64_t g_ranges_bytes = 0;
+ bool g_ranges_no_memory = false;  // turned itself off for lack of RAM: not retried
+ 
+@@ -477,13 +497,12 @@ bool IsSweepAndNote(uint32_t id, uint64_t displacement, uint32_t request) {
+ std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t displacement,
+                                                         uint32_t request) {
+   std::lock_guard lock(g_ranges_mutex);
+-  for (auto& e : g_ranges) {
+-    if (e.id == id && e.displacement == displacement && e.request == request) {
+-      e.usage = ++g_ranges_usage;
+-      return e.data;
+-    }
++  const auto it = g_ranges_index.find(RangeKey{id, request, displacement});
++  if (it == g_ranges_index.end()) {
++    return nullptr;
+   }
+-  return nullptr;
++  g_ranges.splice(g_ranges.begin(), g_ranges, it->second);
++  return it->second->data;
+ }
+ 
+ /*
+@@ -522,6 +541,7 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
+       std::lock_guard lock(g_ranges_mutex);
+       had = g_ranges_bytes >> 20;
+       g_ranges_no_memory = true;
++      g_ranges_index.clear();
+       g_ranges.clear();
+       g_ranges_bytes = 0;
+     }
+@@ -535,30 +555,19 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
+ 
+   const size_t cap = size_t(REXCVAR_GET(sa2_io_ranges_mb)) * 1024u * 1024u;
+   std::lock_guard lock(g_ranges_mutex);
+-  for (const auto& e : g_ranges) {
+-    if (e.id == id && e.displacement == displacement && e.request == request) {
+-      return;  // another thread asked for the same range and got there first: its copy is just as good
+-    }
++  const RangeKey key{id, request, displacement};
++  if (g_ranges_index.contains(key)) {
++    return;  // another thread asked for the same range and got there first: its copy is just as good
+   }
+-  RangeEntry& new_entry = g_ranges.emplace_back();
+-  new_entry.id = id;
+-  new_entry.displacement = displacement;
+-  new_entry.request = request;
+-  new_entry.data = std::move(copy);
+-  new_entry.usage = ++g_ranges_usage;
++  g_ranges.push_front(RangeEntry{key, std::move(copy)});
++  g_ranges_index.emplace(key, g_ranges.begin());
+   g_ranges_bytes += bytes;
+ 
+-  // LRU: evict the oldest until it fits. The entry just added has the highest use count, so it is
+-  // never the one evicted.
++  // LRU: evict the oldest until it fits. The entry just added is the first, so it is never the one evicted.
+   while (g_ranges_bytes > cap && g_ranges.size() > 1) {
+-    size_t old = 0;
+-    for (size_t i = 1; i < g_ranges.size(); ++i) {
+-      if (g_ranges[i].usage < g_ranges[old].usage) {
+-        old = i;
+-      }
+-    }
+-    g_ranges_bytes -= g_ranges[old].data->size();
+-    g_ranges.erase(g_ranges.begin() + static_cast<ptrdiff_t>(old));
++    g_ranges_bytes -= g_ranges.back().data->size();
++    g_ranges_index.erase(g_ranges.back().key);
++    g_ranges.pop_back();
+     g_ranges_evictions.fetch_add(1, std::memory_order_relaxed);
+   }
+   g_ranges_inputs.store(g_ranges.size(), std::memory_order_relaxed);
+@@ -778,8 +787,72 @@ X_STATUS HostPathFile::DirectRead(std::span<uint8_t> buffer, size_t byte_offset,
+   return X_STATUS_SUCCESS;
+ }
+ 
++}  // namespace rex::filesystem
++
++// The Crew: what the guest's file reads cost since the previous call (count, bytes, microseconds, longest)
++static std::atomic<uint64_t> g_io_n{0}, g_io_bytes{0}, g_io_us{0}, g_io_max{0};
++extern "C" void RexIoLecturas(uint64_t salida[4]) {
++  salida[0] = g_io_n.exchange(0, std::memory_order_relaxed);
++  salida[1] = g_io_bytes.exchange(0, std::memory_order_relaxed);
++  salida[2] = g_io_us.exchange(0, std::memory_order_relaxed);
++  salida[3] = g_io_max.exchange(0, std::memory_order_relaxed);
++}
++
++// Que archivos lee y cuantas lecturas repiten un sitio ya leido (el mismo archivo y la misma posicion): si el juego recarga
++// lo mismo una y otra vez, se ve aqui. Texto corto en 'salida'; el recuento por archivo empieza de nuevo.
++static std::mutex g_io_m;
++static std::unordered_set<uint64_t> g_io_vistas;
++static std::map<std::string, std::pair<uint32_t, uint32_t>> g_io_archivos;  // nombre -> lecturas, repetidas
++extern "C" void RexIoArchivos(char* salida, size_t tam) {
++  std::vector<std::pair<std::string, std::pair<uint32_t, uint32_t>>> v;
++  {
++    const std::lock_guard<std::mutex> g(g_io_m);
++    v.assign(g_io_archivos.begin(), g_io_archivos.end());
++    g_io_archivos.clear();
++  }
++  std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
++  uint32_t repetidas = 0;
++  for (const auto& x : v) repetidas += x.second.second;
++  size_t n = size_t(std::snprintf(salida, tam, "repe %u", repetidas));
++  for (size_t i = 0; i < v.size() && i < 3 && n < tam; ++i) {
++    n += size_t(std::snprintf(salida + n, tam - n, " %s %u/%u", v[i].first.c_str(), v[i].second.first, v[i].second.second));
++  }
++}
++static void AnotaLectura(const std::string& nombre, uint64_t posicion) {
++  const uint64_t clave = std::hash<std::string>{}(nombre) * 0x9E3779B97F4A7C15ull ^ posicion;
++  const std::lock_guard<std::mutex> g(g_io_m);
++  if (g_io_vistas.size() > 200000) g_io_vistas.clear();
++  auto& a = g_io_archivos[nombre];
++  ++a.first;
++  if (!g_io_vistas.insert(clave).second) ++a.second;
++}
++
++namespace rex::filesystem {
++
++namespace {
++struct MedidaLectura {
++  const size_t bytes;
++  const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
++  ~MedidaLectura() {
++    // Que hilos leen: un aviso a las 100 lecturas de cada uno (el registro lleva su numero de hilo)
++    static thread_local uint32_t propias = 0;
++    if (++propias == 100) REXFS_INFO("este hilo lee archivos (100 lecturas)");
++    const uint64_t us =
++        uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
++    g_io_n.fetch_add(1, std::memory_order_relaxed);
++    g_io_bytes.fetch_add(bytes, std::memory_order_relaxed);
++    g_io_us.fetch_add(us, std::memory_order_relaxed);
++    uint64_t m = g_io_max.load(std::memory_order_relaxed);
++    while (m < us && !g_io_max.compare_exchange_weak(m, us, std::memory_order_relaxed)) {
++    }
++  }
++};
++}  // namespace
++
+ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+                                 size_t* out_bytes_read) {
++  const MedidaLectura medida{buffer.size()};
++  if (entry()) AnotaLectura(std::string(entry()->name()), byte_offset);
+   // No handle means a directory (see HostPathEntry::Open). A directory is enumerated, not read.
+   if (!file_handle_) {
+     return X_STATUS_FILE_IS_A_DIRECTORY;
+@@ -849,6 +922,16 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+     if (auto data = SearchRange(cache_id_, byte_offset, uint32_t(request))) {
+       const size_t n = std::min(data->size(), request);
+       std::memcpy(buffer.data(), data->data(), n);
++      if (REXCVAR_GET(io_test_check_ranges)) {
++        static std::atomic<uint64_t> good{0}, bad{0};
++        std::vector<uint8_t> again(request);
++        size_t got = 0;
++        const X_STATUS st = DirectRead(again, byte_offset, &got);
++        const bool same = st == X_STATUS_SUCCESS && got == n && !std::memcmp(again.data(), data->data(), n);
++        if (!same) REXLOG_ERROR("[io] range cache: WRONG data at {} +{}", byte_offset, request);
++        const uint64_t k = (same ? good : bad).fetch_add(1) + 1;
++        if (k == 1 || k % 200 == 0) REXLOG_INFO("[io] range cache checked: {} hits right, {} wrong; {} misses, {} entries, {} MB, {} evicted", good.load(), bad.load(), g_ranges_failures.load(), g_ranges_inputs.load(), g_ranges_bytes_live.load() >> 20, g_ranges_evictions.load());
++      }
+       *out_bytes_read = n;
+       g_ranges_hits.fetch_add(1, std::memory_order_relaxed);
+       g_ranges_bytes_ram.fetch_add(n, std::memory_order_relaxed);
+@@ -866,6 +949,9 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+     }
+   }
+ 
++  if (const int32_t delay = REXCVAR_GET(io_test_delay_us); delay > 0) {
++    std::this_thread::sleep_for(std::chrono::microseconds(delay));
++  }
+   g_direct.fetch_add(1, std::memory_order_relaxed);
+   const X_STATUS state = DirectRead(buffer, byte_offset, out_bytes_read);
+ 
+diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
+index 1ac4dd0..a5d5e40 100644
+--- a/src/kernel/xam/xam_ui.cpp
++++ b/src/kernel/xam/xam_ui.cpp
+@@ -9,6 +9,9 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/ppc/context.h>
++#include <rex/system/thread_state.h>
++#include <rex/system/xthread.h>
+ #include <rex/logging.h>
+ #include <rex/runtime.h>
+ #include <rex/string.h>
+@@ -30,6 +33,10 @@ REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
+ #include <rex/ui/window.h>
+ #include <rex/ui/windowed_app_context.h>
+ 
++namespace rex::runtime {
++void LogGuestCalls(PPCContext& ctx, uint8_t* base);
++}
++
+ namespace rex {
+ namespace kernel {
+ namespace xam {
+@@ -604,6 +611,12 @@ u32 XamShowDeviceSelectorUI_entry(u32 user_index, u32 content_type, u32 content_
+ void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
+   REXKRNL_ERROR("XamShowDirtyDiscErrorUI called! user_index={}", uint32_t(user_index));
+   REXKRNL_ERROR("This indicates a disc/file read error - check that all game files exist");
++  if (auto* state = rex::runtime::ThreadState::Get()) {
++    auto& ctx = *state->context();
++    rex::runtime::LogGuestCalls(ctx, REX_KERNEL_MEMORY()->virtual_membase());
++    REXKRNL_ERROR("r29={:08X} r30={:08X} r31={:08X} last error {:X}", ctx.r29.u32, ctx.r30.u32, ctx.r31.u32,
++                  XThread::GetLastError());
++  }
+ 
+   const Runtime* emulator = REX_KERNEL_STATE()->emulator();
+   ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+index 4ea7bda..4a6f31a 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -343,6 +343,13 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
+     io_status_block->information = 0;
+   }
+ 
++  if (XFAILED(result) && result != X_STATUS_PENDING) {
++    // The Crew: a failed read ends in "Disc Read Error"
++    REXKRNL_WARN("[NtReadFile] FAILED {:08X}: '{}' handle {:08X} offset {:X} length {:X}, {} bytes read", uint32_t(result),
++                 file ? std::string(file->name()) : std::string("no file"), uint32_t(file_handle),
++                 byte_offset_ptr ? byte_offset : ~uint64_t(0), uint32_t(buffer_length), bytes_read);
++  }
++
+   if (ev && signal_event) {
+     ev->Set(0, false);
+   }
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+index c7edd6f..6f3544c 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -23,6 +23,8 @@
+ #include <rex/kernel/xboxkrnl/private.h>
+ #include <rex/kernel/xboxkrnl/threading.h>
+ #include <rex/logging.h>
++#include <rex/memory.h>
++#include <rex/memory/utils.h>
+ #include <rex/hook.h>
+ #include <rex/types.h>
+ #include <rex/system/kernel_state.h>
+@@ -39,6 +41,10 @@
+ #include <rex/thread/atomic.h>
+ #include <rex/thread/mutex.h>
+ 
++namespace rex::runtime {
++void LogGuestCalls(PPCContext& ctx, uint8_t* base);
++}
++
+ namespace rex::kernel::xboxkrnl {
+ using namespace rex::system;
+ using rex::runtime::current_ppc_context;
+@@ -136,6 +142,32 @@ u32 ExCreateThread_entry(mapped_u32 handle_ptr, u32 stack_size, mapped_u32 threa
+     actual_stack_size = REX_KERNEL_STATE()->GetExecutableModule()->stack_size();
+   }
+ 
++  // The Crew (seen once, on the PC, 2026-12-23): the sound engine asked for a 1 GB stack (its size field held something else), the thread was not
++  // made and that loading screen did not end. No thread of the game asks for more than 1 MB: say who asked, what its System
++  // holds there, and make the thread with 256 KB.
++  if (actual_stack_size > 0x400000) {
++    auto& ctx = *rex::runtime::ThreadState::Get()->context();
++    uint8_t* base = REX_KERNEL_MEMORY()->virtual_membase();
++    auto lee = [&](uint32_t a) {
++      return rex::memory::IsHostReadable(base + a) ? rex::byte_swap(*reinterpret_cast<uint32_t*>(base + a)) : 0xDEADDEADu;
++    };
++    std::string marcos;
++    for (uint32_t sp = ctx.r1.u32, i = 0; i < 8 && sp >= 0x10000 && !(sp & 3); ++i) {
++      const uint32_t sistema = lee(sp + 92);
++      marcos += fmt::format(" | {:08X}: {:08X} {:08X} {:08X}", sp, lee(sp + 80), lee(sp + 84), sistema);
++      if (sistema >= 0x10000 && !(sistema & 3)) {
++        for (uint32_t d = 21836; d <= 21856; d += 4) marcos += fmt::format(" {:08X}", lee(sistema + d));
++      }
++      const uint32_t next = lee(sp);
++      if (next <= sp || next - sp > 0x40000) break;
++      sp = next;
++    }
++    REXKRNL_ERROR("[ExCreateThread] a stack of {:#x} bytes asked (start {:08X}): 256 KB given{}", actual_stack_size,
++                  start_address.guest_address(), marcos);
++    rex::runtime::LogGuestCalls(ctx, base);
++    actual_stack_size = 0x40000;
++  }
++
+   // Stack must be aligned to 16kb pages
+   actual_stack_size = std::max((uint32_t)0x4000, ((actual_stack_size + 0xFFF) & 0xFFFFF000));
+ 
+diff --git a/src/system/function_dispatcher.cpp b/src/system/function_dispatcher.cpp
+index 59d3c25..a5a6929 100644
+--- a/src/system/function_dispatcher.cpp
++++ b/src/system/function_dispatcher.cpp
+@@ -13,11 +13,15 @@
+  *              role as a function dispatch table rather than a CPU emulator.
+  */
+ 
++#include <cstring>
++#include <string>
++
+ #include <rex/assert.h>
+ #include <rex/dbg.h>
+ #include <rex/logging.h>
+ #include <rex/perf/counter.h>
+ #include <rex/memory.h>
++#include <rex/memory/utils.h>
+ #include <rex/ppc/context.h>
+ #include <rex/runtime.h>
+ #include <rex/system/function_dispatcher.h>
+@@ -34,7 +38,25 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
+ 
+ }  // namespace
+ 
+-static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
++// The Crew: who called, from the guest stack (back chain at [r1], return address at the caller's frame - 8)
++void LogGuestCalls(PPCContext& ctx, uint8_t* base) {
++  std::string calls;
++  auto load = [&](uint32_t a) {
++    uint32_t v;
++    std::memcpy(&v, base + a, 4);
++    return __builtin_bswap32(v);
++  };
++  for (uint32_t sp = ctx.r1.u32, i = 0; i < 24 && sp >= 0x10000 && !(sp & 3); ++i) {
++    const uint32_t next = load(sp);
++    if (next <= sp || next - sp > 0x40000 || !rex::memory::IsHostReadable(base + next)) break;
++    calls += fmt::format(" {:08X}", load(next - 8));
++    sp = next;
++  }
++  REXCPU_ERROR("Guest calls: {:08X}{}", static_cast<uint32_t>(ctx.lr), calls);
++}
++
++static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
++  LogGuestCalls(ctx, base);
+   REX_FATAL(
+       "M3_TRACE indirect.unregistered target=0x{:08X} lr=0x{:08X} ctr=0x{:08X} "
+       "r1=0x{:08X} r3=0x{:08X} r4=0x{:08X}",
+diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
+index ee8ff6a..673080d 100644
+--- a/src/system/xthread.cpp
++++ b/src/system/xthread.cpp
+@@ -62,6 +62,7 @@ REXCVAR_DEFINE_STRING(switch_guest_priority_entries, "", "Switch",
+                       "Guest threads (by their entry point, hex, comma separated, e.g. \"8255AE10,825A6320\") run at "
+                       "switch_guest_priority instead of 0x3B. Empty: off")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++// The Crew: an entry may carry its own priority, "8255AE10:39" (hex); without one, switch_guest_priority.
+ REXCVAR_DEFINE_INT32(switch_guest_priority, 0x3A, "Switch",
+                      "Horizon priority for the threads of switch_guest_priority_entries (0x2D-0x3B)")
+     .range(0x2D, 0x3B)
+@@ -74,6 +75,12 @@ REXCVAR_DEFINE_INT32(switch_audio_avoid_core, -1, "Switch",
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ #endif
+ 
++// The Crew: titles that start threads with the CRT's _beginthreadex give the kernel one common start routine; the real
++// one is in its per-thread data (+0x54, argument +0x58). With this set, names and priorities use the real one.
++REXCVAR_DEFINE_STRING(guest_crt_thread_start, "", "Kernel",
++                      "Address (hex) of the title's CRT _threadstartex: threads are named by the routine behind it")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
+ REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
+                     "Ignores game-specified thread affinities");
+ 
+@@ -560,21 +567,29 @@ namespace {
+ // the GPU and the kernel's own workers. This is the scheme MarathonRecomp-NX
+ // ships with. Host threads are told apart by the name their owner gives them
+ // before Create().
+-// switch_guest_priority_entries holds this entry point (parsed once).
+-bool GuestEntryRaised(uint32_t entry) {
+-  static const std::vector<uint32_t> entries = [] {
+-    std::vector<uint32_t> list;
++// The priority switch_guest_priority_entries gives this entry point (parsed once), or -1.
++int GuestEntryPriority(uint32_t entry) {
++  static const std::vector<std::pair<uint32_t, int>> entries = [] {
++    std::vector<std::pair<uint32_t, int>> list;
+     const std::string text = REXCVAR_GET(switch_guest_priority_entries);
+     size_t at = 0;
+     while (at < text.size()) {
+       const size_t end = std::min(text.find(',', at), text.size());
+       const std::string item = text.substr(at, end - at);
+-      if (!item.empty()) list.push_back(uint32_t(std::strtoul(item.c_str(), nullptr, 16)));
++      const size_t colon = item.find(':');
++      if (!item.empty()) {
++        int priority = colon == std::string::npos ? REXCVAR_GET(switch_guest_priority)
++                                                  : int(std::strtoul(item.c_str() + colon + 1, nullptr, 16));
++        list.emplace_back(uint32_t(std::strtoul(item.c_str(), nullptr, 16)), std::clamp(priority, 0x2D, 0x3B));
++      }
+       at = end + 1;
+     }
+     return list;
+   }();
+-  return entry && std::find(entries.begin(), entries.end(), entry) != entries.end();
++  for (const auto& [address, priority] : entries) {
++    if (entry && address == entry) return priority;
++  }
++  return -1;
+ }
+ 
+ // switch_audio_avoid_core: an audio thread (by name) leaves that core; anything else is unchanged.
+@@ -711,7 +726,16 @@ X_STATUS XThread::Create() {
+   rex::thread::Thread::CreationParameters params;
+   params.stack_size = 16_MiB;  // Allocate a big host stack.
+   params.create_suspended = true;
+-  thread_ = rex::thread::Thread::Create(params, [this]() {
++  uint32_t real_entry = creation_params_.start_address, real_argument = creation_params_.start_context;
++  {
++    static const uint32_t crt_start = uint32_t(std::strtoul(REXCVAR_GET(guest_crt_thread_start).c_str(), nullptr, 16));
++    if (guest_thread_ && crt_start && real_entry == crt_start && real_argument) {
++      const auto* ptd = memory()->TranslateVirtual<const rex::be<uint32_t>*>(real_argument);
++      real_entry = ptd[0x54 / 4];
++      real_argument = ptd[0x58 / 4];
++    }
++  }
++  thread_ = rex::thread::Thread::Create(params, [this, real_entry]() {
+     rex::initialize_seh_thread();
+ #if REX_PLATFORM_SWITCH
+     RexSwitchSetCurrentThreadPriority(SwitchPriorityFor(guest_thread_, thread_name_));
+@@ -728,8 +752,11 @@ X_STATUS XThread::Create() {
+     } else {
+       AvoidCoreForAudio(thread_name_);
+     }
+-    if (guest_thread_ && GuestEntryRaised(creation_params_.start_address)) {
+-      RexSwitchSetCurrentThreadPriority(REXCVAR_GET(switch_guest_priority));
++    if (guest_thread_) {
++      if (const int priority = GuestEntryPriority(real_entry); priority >= 0) {
++        RexSwitchSetCurrentThreadPriority(priority);
++        REXSYS_INFO("Guest thread {:08X} runs at priority 0x{:X}", real_entry, priority);
++      }
+     }
+     // sa2-nx (2026-10-20): known to the pthread layer by its kernel handle, so another thread can set its cores
+     // (RexSetGuestThreadCoreLayout: the registry was empty, and setting another thread's mask failed quietly).
+@@ -782,15 +809,15 @@ X_STATUS XThread::Create() {
+   // and maps to the generated function, and log how the title created them.
+   if (thread_name_.empty()) {
+     if (guest_thread_) {
+-      set_name(fmt::format("Guest {:08X}", creation_params_.start_address));
++      set_name(fmt::format("Guest {:08X}", real_entry));
+     } else {
+       set_name(fmt::format("XThread{:04X}", thread_->system_id()));
+     }
+   }
+   if (guest_thread_) {
+     REXSYS_INFO(
+-        "Guest thread {}: start {:08X} context {:08X} xapi {:08X} stack {:X} flags {:08X} cpu {}",
+-        thread_name_, creation_params_.start_address, creation_params_.start_context,
++        "Guest thread {}: start {:08X} context {:08X} argument {:08X} xapi {:08X} stack {:X} flags {:08X} cpu {}",
++        thread_name_, creation_params_.start_address, creation_params_.start_context, real_argument,
+         creation_params_.xapi_thread_startup, creation_params_.stack_size,
+         creation_params_.creation_flags, cpu_index);
+   }
+diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
+index 3f96915..c453b60 100644
+--- a/src/ui/switch_perf.cpp
++++ b/src/ui/switch_perf.cpp
+@@ -55,6 +55,9 @@
+ 
+ #include <string_view>
+ 
++// the-crew-nx: the title can stop the stack sampling at any time (it pauses every thread for a moment each 1 ms)
++std::atomic<bool> crew_muestrea_pilas{true};
++
+ // The cvar registry, by name only (rex/cvar.h needs include paths this file is not built with).
+ namespace rex::cvar {
+ std::string GetFlagByName(std::string_view name);
+@@ -1029,9 +1032,10 @@ void ProfilerMain(void*) {
+   size_t rr = 0;
+   size_t mode_index = 0;
+   while (true) {
+-    __real_svcSleepThread(sample_stacks ? kSampleIntervalNs : kPassiveIntervalNs);
++    const bool muestrea = sample_stacks && crew_muestrea_pilas.load(std::memory_order_relaxed);
++    __real_svcSleepThread(muestrea ? kSampleIntervalNs : kPassiveIntervalNs);
+ 
+-    for (size_t tries = 0; sample_stacks && tries < kMaxThreads; ++tries) {
++    for (size_t tries = 0; muestrea && tries < kMaxThreads; ++tries) {
+       const size_t idx = rr;
+       rr = (rr + 1) % kMaxThreads;
+       Slot& s = g_slots[idx];

@@ -1,0 +1,178 @@
+diff --git a/reblue-XenosRecomp/XenosRecomp/dxc_compiler.cpp b/reblue-XenosRecomp/XenosRecomp/dxc_compiler.cpp
+index bd538a5..9df0c08 100644
+--- a/reblue-XenosRecomp/XenosRecomp/dxc_compiler.cpp
++++ b/reblue-XenosRecomp/XenosRecomp/dxc_compiler.cpp
+@@ -1,5 +1,7 @@
+ #include "dxc_compiler.h"
+ 
++thread_local std::string g_dxcLastError;
++
+ DxcCompiler::DxcCompiler()
+ {
+     HRESULT hr = DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&dxcCompiler));
+@@ -14,6 +16,7 @@ DxcCompiler::~DxcCompiler()
+ IDxcBlob* DxcCompiler::compile(const std::string& shaderSource, bool compilePixelShader, bool compileLibrary, bool compileSpirv,
+                                bool deko3d)
+ {
++    g_dxcLastError.clear();
+     DxcBuffer source{};
+     source.Ptr = shaderSource.c_str();
+     source.Size = shaderSource.size();
+@@ -89,6 +92,7 @@ IDxcBlob* DxcCompiler::compile(const std::string& shaderSource, bool compilePixe
+                 assert(SUCCEEDED(hr) && errors != nullptr);
+ 
+                 fputs(errors->GetStringPointer(), stderr);
++                g_dxcLastError.assign(errors->GetStringPointer(), errors->GetStringLength());
+ 
+                 errors->Release();
+             }
+diff --git a/reblue-XenosRecomp/XenosRecomp/dxc_compiler.h b/reblue-XenosRecomp/XenosRecomp/dxc_compiler.h
+index b25c3e6..eea1c4c 100644
+--- a/reblue-XenosRecomp/XenosRecomp/dxc_compiler.h
++++ b/reblue-XenosRecomp/XenosRecomp/dxc_compiler.h
+@@ -1,5 +1,10 @@
+ #pragma once
+ 
++#include <string>
++
++// banjo-nx chain copy (diagnostic only): DXC's error text of the last failed compile on this thread.
++extern thread_local std::string g_dxcLastError;
++
+ struct DxcCompiler
+ {
+     IDxcCompiler3* dxcCompiler = nullptr;
+diff --git a/reblue-XenosRecomp/XenosRecomp/main.cpp b/reblue-XenosRecomp/XenosRecomp/main.cpp
+index 8c2996d..6ebd9d6 100644
+--- a/reblue-XenosRecomp/XenosRecomp/main.cpp
++++ b/reblue-XenosRecomp/XenosRecomp/main.cpp
+@@ -32,6 +32,20 @@ static void writeAllBytes(const char* filePath, const void* data, size_t dataSiz
+     fclose(file);
+ }
+ 
++// banjo-nx chain copy (diagnostic only): DXC's error text of a shader that did not compile, in
++// <BANJO_DEKO3D_SPIRV_DIR>/<vs|ps>_<hash>.fail (the translator's own output is unchanged).
++static void writeFailText(XXH64_hash_t hash, bool pixel, const std::string& text)
++{
++    if (const char* dekoDir = std::getenv("BANJO_DEKO3D_SPIRV_DIR"); dekoDir && *dekoDir)
++    {
++        std::error_code ec;
++        std::filesystem::create_directories(dekoDir, ec);
++        const std::string stem = fmt::format("{}_{:016X}", pixel ? "ps" : "vs", hash);
++        const std::string path = (std::filesystem::path(dekoDir) / (stem + ".fail")).string();
++        writeAllBytes(path.c_str(), text.data(), text.size());
++    }
++}
++
+ struct RecompiledShader
+ {
+     uint8_t* data = nullptr;
+@@ -269,6 +283,33 @@ int main(int argc, char** argv)
+ 
+                 thread_local DxcCompiler dxcCompiler;
+ 
++                // the-crew-nx: con CREW_SOLO_DEKO solo se compila el SPIR-V de deko3d y se salta el que ya existe
++                if (std::getenv("CREW_SOLO_DEKO"))
++                {
++                    const std::string base = (std::filesystem::path(std::getenv("BANJO_DEKO3D_SPIRV_DIR")) /
++                        fmt::format("{}_{:016X}", recompiler.isPixelShader ? "ps" : "vs", hash)).string();
++                    std::error_code ec;
++                    if (!std::filesystem::exists(base + ".spv", ec))
++                    {
++                        IDxcBlob* deko = dxcCompiler.compile(recompiler.out, recompiler.isPixelShader, false, true, true);
++                        if (deko != nullptr)
++                        {
++                            writeAllBytes((base + ".tmp").c_str(), deko->GetBufferPointer(), deko->GetBufferSize());
++                            std::filesystem::rename(base + ".tmp", base + ".spv", ec);
++                            deko->Release();
++                        }
++                        else
++                        {
++                            writeAllBytes((base + ".fail").c_str(), g_dxcLastError.data(), g_dxcLastError.size());
++                            recordFailure("dxc-spirv-compile-failed");
++                        }
++                    }
++                    const size_t hechos = ++progress;
++                    if (hechos % 100 == 0)
++                        fmt::println("{} de {}", hechos, shaders.size());
++                    return;
++                }
++
+ #ifdef XENOS_RECOMP_DXIL
+                 shader.dxil = dxcCompiler.compile(recompiler.out, recompiler.isPixelShader, recompiler.specConstantsMask != 0, false);
+ #ifdef RENUT_RECOMP
+@@ -309,6 +350,7 @@ int main(int argc, char** argv)
+ #endif
+                 if (spirv == nullptr)
+                 {
++                    writeFailText(hash, recompiler.isPixelShader, g_dxcLastError);
+                     recordFailure("dxc-spirv-compile-failed");
+                     return;
+                 }
+@@ -341,7 +383,7 @@ int main(int argc, char** argv)
+                     else
+                     {
+                         const std::string path = (std::filesystem::path(dekoDir) / (stem + ".fail")).string();
+-                        writeAllBytes(path.c_str(), "dxc", 3);
++                        writeAllBytes(path.c_str(), g_dxcLastError.data(), g_dxcLastError.size());
+                     }
+                 }
+ #endif
+diff --git a/reblue-XenosRecomp/XenosRecomp/shader_common.h b/reblue-XenosRecomp/XenosRecomp/shader_common.h
+index 7ee1073..3423cfc 100644
+--- a/reblue-XenosRecomp/XenosRecomp/shader_common.h
++++ b/reblue-XenosRecomp/XenosRecomp/shader_common.h
+@@ -53,7 +53,15 @@
+     X(TexCoord,  9, 21) \
+     X(TexCoord, 10, 22) \
+     /* FH1-nx: the driver's hands and some car shaders read a second normal (32 vertex shaders). */ \
+-    X(Normal,    1, 23)
++    X(Normal,    1, 23) \
++    /* banjo-nx chain copy (2026-12-23): FOG0 and PSIZE0 had no location, so DXC refused the mixed explicit/implicit
++       inputs ("partial explicit stage input location assignment"). The other DeclUsage values get the next ones too. */ \
++    X(Fog,       0, 24) \
++    X(PointSize, 0, 25) \
++    X(TessFactor, 0, 26) \
++    X(PositionT, 0, 27) \
++    X(Depth,     0, 28) \
++    X(Sample,    0, 29)
+ 
+ // SPEC_CONSTANTS_ONLY keeps the HLSL below out of host C++ TUs, which IntelliSense would otherwise parse.
+ #if (!defined(__cplusplus) || defined(__INTELLISENSE__)) && !defined(SHADER_COMMON_SPEC_CONSTANTS_ONLY)
+diff --git a/tools/deko3d_shader_package.py b/tools/deko3d_shader_package.py
+index a391d0a..b2f59e0 100644
+--- a/tools/deko3d_shader_package.py
++++ b/tools/deko3d_shader_package.py
+@@ -104,7 +104,11 @@ def main():
+         paths = {n: os.path.join(src, n) for n in names}
+         files = [fwd(os.path.relpath(paths[n])) for n in names]
+         dict_path = fwd(os.path.relpath(os.path.join(tmp, 'dict')))
+-        subprocess.run([ZSTD, '--train', '-q', '--maxdict=131072', '-o', dict_path] + files, check=True)
++        # the-crew-nx: 6381 names pass Windows' command line limit; train on one in three through a list file.
++        muestra = os.path.join(tmp, 'muestra.txt')
++        open(muestra, 'w', newline='\n').write('\n'.join(files[::3]) + '\n')
++        subprocess.run([ZSTD, '--train', '-q', '--maxdict=131072', '-o', dict_path, '--filelist',
++                        fwd(os.path.relpath(muestra))], check=True)
+         zdir = fwd(os.path.relpath(os.path.join(tmp, 'z')))
+         os.makedirs(zdir, exist_ok=True)
+         for i in range(0, len(files), 300):
+diff --git a/uam/CMakeLists.txt b/uam/CMakeLists.txt
+index 0810f94..f39af64 100644
+--- a/uam/CMakeLists.txt
++++ b/uam/CMakeLists.txt
+@@ -58,13 +58,14 @@ target_compile_definitions(uamlib PRIVATE "PACKAGE_STRING=\"uam 1.1.0\"" DESKTOP
+ # (util_strchrnul, _aligned_malloc) are used there.
+ # Port 683 (prototype-nx, 2026-11-28): devkitPro's MSYS2 has no cmake in clang64, so tools/deko3d_build_tools.sh may configure
+ # with usr/bin's, whose system name is MSYS (Cygwin-like): the same Windows C library underneath.
+-if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Windows|MSYS|CYGWIN)$")
++if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Windows|MSYS|CYGWIN)$" OR UAM_FORCE_TOOL)  # chain copy: the MSYS2 gcc (strdup, posix_memalign)
+   target_compile_definitions(uamlib PRIVATE _GNU_SOURCE HAVE_POSIX_MEMALIGN)
+ endif()
+ target_compile_options(uamlib PRIVATE -ffunction-sections -fdata-sections -w -O2
+                                       $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>)
+ # banjo-nx: also MinGW (a Windows host build of the uam tool): winpthreads
+-if((NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR MINGW) AND NOT DEFINED NX_ROOT)
++option(UAM_FORCE_TOOL "chain copy (2026-12-23): build the uam tool with a non-MinGW gcc on Windows (MSYS2 gcc)" OFF)
++if((NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR MINGW OR UAM_FORCE_TOOL) AND NOT DEFINED NX_ROOT)
+   find_package(Threads REQUIRED)
+   target_link_libraries(uamlib PUBLIC Threads::Threads)  # c11/threads.h: pthread mutexes
+ endif()

@@ -1,0 +1,4 @@
+// Generado por CMake a partir de los .toml de config/; se editan esos.
+#pragma once
+inline constexpr char kAjustesFijos[] = R"TOML(@AJUSTES_FIJOS@)TOML";
+inline constexpr char kAjustesJugador[] = R"TOML(@AJUSTES_JUGADOR@)TOML";

@@ -1,0 +1,18 @@
+// Prueba automatica: entra sola en la partida, conduce y mide. La usan la consola y el PC.
+#pragma once
+#include <filesystem>
+#include <functional>
+
+namespace rex {
+class Runtime;
+}
+namespace thecrew {
+// Mide cada 5 s y escribe carpeta/medida.txt. A los `minutos` de llegar al mundo llama a fin o, con cede, da el mando al
+// jugador y sigue midiendo hasta que el cierre (+ y - pulsados 3 s llaman a fin).
+void IniciaPrueba(rex::Runtime* runtime, std::filesystem::path carpeta, int minutos, bool cede,
+                  std::function<void()> fin);
+void TerminaPrueba();
+// Reparto de prioridades entre los hilos del juego (hilos.cpp): B (true) o el normal
+void RepartoB(bool pon);
+void ApuntaPrincipal();
+}  // namespace thecrew

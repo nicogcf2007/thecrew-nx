@@ -1,0 +1,73 @@
+# Rutinas propias de la fase 3 y opciones del generador para The Crew
+project_name = "thecrew"
+
+# setjmp guarda f14-f31 y r1 en r3; longjmp los repone (visto en el desensamblado). Sin fibras: el unico
+# otro cambio de pila es el de deshacer excepciones del CRT (82F8F96C)
+setjmp_address = 0x836AF400
+longjmp_address = 0x836AF0E0
+interior_resume = false
+
+# Opciones que cambian como se escribe el C++, no lo que ve el juego (notas de cada una en fh1-nx, main-xex.toml)
+cr_as_local = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+fcti_inline = true
+fctiwz_inline = true
+div_inline = true
+dcbt_prefetch = true
+rotate_word_shifts = true
+fold_rodata_loads = true
+# Las que sustituyen src/prueba.cpp y src/espera.cpp siguen pasando por el enlace debil
+direct_calls_bypass_thunk = true
+host_overridden_functions = [0x83164230, 0x838B6730, 0x8315A1E8, 0x833AC9C0]
+
+# Rutinas propias de la fase 3 (herramientas/parches.py), metidas en el hueco 826240E0-826284BC.
+# share_registers: leen registros de quien las llama.
+[functions]
+0x826240E0 = { end = 0x826241FC, name = "arreglo_recompensas", share_registers = true }
+0x82624200 = { end = 0x8262422C, name = "arreglo_respuestas", share_registers = true }
+0x82624230 = { end = 0x826242CC, name = "arreglo_lugares", share_registers = true }
+0x826242D0 = { end = 0x8262439C, name = "arreglo_habilidades", share_registers = true }
+0x834756C0 = { size = 4, share_registers = true }
+0x834756C4 = { size = 0x24, name = "arreglo_exito", share_registers = true }
+0x826244E0 = { end = 0x82624600, name = "arreglo_compra", share_registers = true }
+0x82624600 = { end = 0x826246C0, name = "arreglo_primer_coche", share_registers = true }
+0x826246C0 = { end = 0x82624774, name = "arreglo_fabrica_coche", share_registers = true }
+0x82624774 = { end = 0x82624838, name = "arreglo_precio", share_registers = true }
+0x82624838 = { end = 0x826249DC, name = "arreglo_kit", share_registers = true }
+0x82624CE0 = { end = 0x82624DA4, name = "arreglo_tipo_kit", share_registers = true }
+
+# Su cola 82A4C938-82A4C950 vuelve atras: una sola funcion
+0x82A4C8D8 = { end = 0x82A4C954 }
+# Funciones pequenas a las que solo se llega con un salto
+0x82566ED8 = { }
+0x828FCB68 = { }
+0x82F7F440 = { }
+0x83145B08 = { }
+0x832335F0 = { }
+0x832335F8 = { }
+0x833FD5D8 = { }
+0x833FD5E0 = { }
+0x833FD5E8 = { }
+0x83412BB8 = { }
+0x83480C98 = { }
+0x838DF86C = { }
+0x838EBDB8 = { }
+0x838EBE30 = { }
+0x838EBEE0 = { }
+0x838EBEF0 = { }
+0x838EBF00 = { }
+0x838EBF10 = { }
+0x8393B358 = { }
+
+# Restos de la funcion original que ocupaba el hueco: nadie los llama.
+[[invalid_instructions]]
+data = 0x8262439C
+size = 0x144
+[[invalid_instructions]]
+data = 0x826249DC
+size = 0x304
+[[invalid_instructions]]
+data = 0x82624DA4
+size = 0x3718

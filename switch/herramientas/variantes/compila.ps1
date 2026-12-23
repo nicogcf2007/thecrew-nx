@@ -1,0 +1,3 @@
+. "$PSScriptRoot\..\..\entorno.ps1";$s="$r\switch" -replace '\\','/';$z="$s/shaders/herramientas/reblue-XenosRecomp/thirdparty/zstd/lib"
+$c=@(Get-ChildItem "$z\common\*.c","$z\decompress\*.c"|%{$_.FullName});$o="$s/out/variantes";[void](New-Item -ItemType Directory -Force $o)
+Push-Location $o;clang -O2 -w -DZSTD_DISABLE_ASM "-I$z" -c $c;clang++ -O2 -w -std=c++23 -DZSTD_DISABLE_ASM -D_CRT_SECURE_NO_WARNINGS "-I$z" "-I$s/pc-dk/compat" "-I$s/motor" "-I$s/fh1sdk/thirdparty/xxHash" "$PSScriptRoot\variantes.cpp" "$s/motor/fh1_dk_shaders.cpp" "$s/motor/fh1_dk_cache_dksh.cpp" @(Get-ChildItem *.o|%{$_.FullName}) -o variantes.exe;"salida $LASTEXITCODE";Pop-Location

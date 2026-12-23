@@ -1,0 +1,36 @@
+# Ajustes fijos de la compilacion (van dentro del programa; thecrew.toml los puede cambiar)
+gpu_plugin = "fh1"
+gpu_backend = "null"
+log_level = "info"
+log_to_file = true
+input_xbox_layout = false
+# Sin atajos del SDK: se quedaban con + y - (START+BACK), que 3 s seguidos cierran el juego (src/prueba.cpp)
+pad_chord_game_menu = ""
+pad_chord_debug_overlay = ""
+# El juego crea sus hilos con _beginthreadex: nombre y prioridad por la rutina de verdad
+guest_crt_thread_start = "836ADEA8"
+# Los hilos de sonido del juego van antes que el resto (3B): si esperan turno, el sonido se corta
+switch_guest_priority_entries = "83243AE8:38"
+
+# El juego relee sin parar los mismos trozos pequenos (sonidos): que salgan de la memoria y no de la tarjeta
+sa2_io_ranges_min_kb = 1
+
+# "deko3d": motor grafico (switch/motor). "null": prueba sin imagen, solo procesador
+fh1_renderer = "null"
+
+# Motor grafico: la escena de The Crew mide 1120x624 y va en dos mosaicos
+fh1_untile_height = 624
+# Atajos hechos a medida de Forza Horizon: fuera hasta comprobar cada uno con The Crew
+fh1_dk_dr = false
+fh1_dk_copias_union = false
+fh1_dk_recorte_faros = false
+fh1_sombras_sin_vegetacion = false
+fh1_nativo_cielo_aplazado = false
+fh1_nativo_sin_desenfoque = false
+fh1_nativo_pcf_barato = false
+fh1_nativo_sombra_minimo = false
+fh1_nativo_sombras_sesgo_pendiente = 0
+
+# Si la consola concede un cuarto nucleo: el sonido va en el y los demas hilos tambien lo pueden usar
+# (hace falta un acceso directo de Sphaira: la primera vez que se abre escribe su permiso, que vale desde la siguiente)
+switch_system_core = 2

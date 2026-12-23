@@ -1,0 +1,6 @@
+[submodule "switch/fh1sdk"]
+	path = switch/fh1sdk
+	url = https://github.com/KazekiKitten/shiftglue-sdk
+[submodule "referencia/fh1-nx"]
+	path = referencia/fh1-nx
+	url = https://github.com/KazekiKitten/fh1-nx
