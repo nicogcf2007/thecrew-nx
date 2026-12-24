@@ -95,7 +95,11 @@ if(REXGLUE_PLATFORM_SWITCH)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/icono-local.jpg")
         set(CREW_ICONO "${CMAKE_CURRENT_SOURCE_DIR}/icono-local.jpg")
     endif()
-    rexglue_switch_add_nro(thecrew NAME "The Crew" AUTHOR "the-crew-nx" VERSION "0.0.1" ICON "${CREW_ICONO}")
+    set(CREW_NOMBRE "The Crew")
+    if("${CREW_PERFIL}" STREQUAL "apunta")
+        set(CREW_NOMBRE "The Crew (medir)")  # src/perfil.cpp
+    endif()
+    rexglue_switch_add_nro(thecrew NAME "${CREW_NOMBRE}" AUTHOR "the-crew-nx" VERSION "0.0.1" ICON "${CREW_ICONO}")
 endif()
 
 if(WIN32 AND CREW_OBJETOS)

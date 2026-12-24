@@ -162,6 +162,9 @@ python switch/herramientas/perfil_junta.py crew_1.stream --elf switch/out/perfil
 powershell -File switch/compila.ps1 lto            # switch/out/lto: built with those counts, and optimised as a whole when linking
 ```
 
+Copy the counting build as `/switch/thecrew-medir.nro` ("The Crew (medir)" in the menus, which only list one program per folder). It takes
+`/switch/thecrew/thecrew.nro` as its own path, so it uses the same game, save and settings, and leaves its file in `/switch/thecrew/perfil/`.
+
 Both take the functions that are not used while playing from `switch/out/nx`, which has to be built first. GCC finds each
 function by its file and line: the profile is only good for the same sources in the same folder. From sa2-nx and banjo-nx.
 
