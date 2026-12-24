@@ -25,10 +25,10 @@ Seen on a real console:
 - The one before the last: **19.8 FPS** on average while driving (575 s), between 4.5 and 29.7; 17 to 19 in the city.
 - **Latest session (24 December 2026): 24.3 FPS** on average (326 s), lowest 15.4: 30, the game's own limit, in the country and
   18 to 20 in the city. CPU at 1785 MHz.
-- No flicker when looking back or with the nitro in the outside cameras. **It still happens when looking back from the inside
-  camera**; we are on it.
-- After closing the map the HUD is back at once; the loading sign stays 1 or 2 s and there are 2 or 3 s of hitches. Fast travel
-  works well.
+- No flicker when looking back or with the nitro in the outside cameras. It still happened when looking back from the inside
+  camera; fixed on the PC since then (below).
+- After closing the map the loading sign stays 1 or 2 s and there are 2 or 3 s of hitches. Fixed on the PC since then (below).
+  Fast travel works well.
 - Leaving the headquarters works: the crash in its help page (below) no longer happens.
 - Threads that find a lock taken now look at it for 15 µs before sleeping: 17.9 FPS, against 14.8 when they sleep at once and
   16.3 with 5 µs (same drive, turns of 5 s).
@@ -39,6 +39,22 @@ Seen on a real console:
 
 Done and checked on the PC; on the console only where it says so:
 
+- **Rewards for skills.** The server chose the car part, the experience and the money of each skill, so offline they gave nothing
+  and showed an empty card, "level 99". The game still has what it needs: the disc says which part each medal gives, and the game
+  works out the experience and money of the zone before it asks the server. They are now delivered: a gold medal in Ohio gave a
+  level 4 brake disc, 55 to 82 XP and 220 to 330 Bucks, the player went up to level 2, and all of it was still there after loading the save. A
+  part you already have is not given twice. Missions with a part on the disc should give it too; no mission has been
+  finished with this version yet (`switch/app/src/piezas.cpp`).
+- **Flicker when looking back from the inside.** The game keeps the depth of past frames to skip hidden objects, and took the
+  roof and the seats of its own car for part of the world. Points closer than 2.5 m now stay fixed to the screen.
+- **Draw distance that follows the frame rate.** In the city the CPU is the limit and objects are what it spends its time on. While
+  the game does not reach 30 FPS, the draw distance goes down little by little, and back up when there is time to spare
+  (`thecrew_distancia_auto`, the lowest it may go). Same place in Detroit: 1,530 objects at full distance, 1,310 at 0.7 and 1,070 at
+  0.5; what is missing are lampposts, small trees and a few buildings at the far end of the street.
+- **The map no longer rebuilds the HUD.** It did in 4 of 5 closings on the console, 3 to 5 s each, because three pieces that load
+  on demand were taken for missing ones. 3 of 3 closings keep it now.
+- **Registers in variables.** Another pass over the generated code keeps the game's saved registers out of memory: 6.7 % fewer
+  instructions in the functions the game spends most time in. The program is 8 % smaller.
 - **Free camera.** The game ships the camera its makers used for photos and videos, and nothing ever creates it. While driving,
   click both sticks to turn it on and off: left stick flies, right stick looks, ZR and ZL go up and down, L and R zoom, the
   bottom button (B) goes faster, D-pad left and right change the time of day, up stops the time, down is slow motion, and the
@@ -148,15 +164,21 @@ falta tu propia copia, una Switch con homebrew y compilarlo tú.
 
 **Estado:** se juega, pero va lento. En consola: 12,6 FPS de media en portátil con los relojes normales y 15,6 con la CPU
 a 1785 MHz; en la última prueba (24 de diciembre de 2026), **24,3 de media**: 30 en el campo, que es el tope del juego, y de 18 a
-20 en la ciudad. Al cerrar el mapa quedan 2 o 3 s de tirones, y mirando atrás desde dentro del coche aún parpadean cosas. Botones y textos de Nintendo. Quedan tirones
+20 en la ciudad. En esa prueba, al cerrar el mapa quedaban 2 o 3 s de tirones y mirando atrás desde dentro del coche parpadeaban cosas
+(las dos, corregidas después en el PC). Botones y textos de Nintendo. Quedan tirones
 cortos, un fallo de partes verdes del HUD con el mapa abierto (corregido en el PC, sin confirmar en la consola) y el menú de
 apagado de la consola se congeló dos veces tras cerrarse el juego. Solo se ha probado con una partida ya empezada.
 
-**Lo último.** Visto en la consola: sin parpadeo al mirar atrás en las cámaras de fuera ni con el nitro, y mirar atrás desde dentro
-del coche. Comprobado solo en el PC: cámara libre (los dos sticks a la vez, conduciendo), la ventana de ayuda que no se cerraba y copias de profundidad más baratas.
-En la consola ya se sale de la guarida sin que se cierre, y esperar 15 µs a los candados sube de 14,8 a 17,9 FPS.
+**Lo último, comprobado solo en el PC:** las habilidades ya dan su premio (la pieza de la medalla, experiencia y dinero; antes salía una
+tarjeta vacía de «nivel 99»); sin parpadeo al mirar atrás desde dentro del coche; la distancia de dibujo se acerca sola cuando el juego no
+llega a 30 (hasta un 30 % menos de objetos en la ciudad); el mapa ya no rehace el HUD al cerrarse, y un 6,7 % menos de instrucciones en
+lo que más se usa. Las misiones que tienen pieza en el disco también deberían darla: falta acabar una con esta versión.
 
-**La versión anterior trajo:** HUD y textos nítidos, a 1280x720; el HUD ya no tarda en
+**Antes:** visto en la consola, sin parpadeo al mirar atrás en las cámaras de fuera ni con el nitro, mirar atrás desde dentro del coche, salir
+de la guarida sin que se cierre, y esperar 15 µs a los candados (de 14,8 a 17,9 FPS). Solo en el PC: cámara libre (los dos sticks a la vez,
+conduciendo), la ventana de ayuda que no se cerraba y copias de profundidad más baratas.
+
+**Y antes:** HUD y textos nítidos, a 1280x720; el HUD ya no tarda en
 volver tras el mapa por las letras; vídeos sin bloques verdes ni negros; corregidas dos caídas al salir de la guarida; cámara
 interior con el botón de cambiar de cámara; menús de eventos sin cooperativo ni jugador contra jugador; el panel de Uplay ya no
 se abre solo al cargar la partida; y los archivos del mundo que el mapa relee al cerrarse, en memoria.

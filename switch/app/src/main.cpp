@@ -17,6 +17,7 @@
 #include "thecrew_init.h"
 
 #include "ajustes_incluidos.h"  // de config/switch.toml y config/jugador.toml (CMake)
+#include "perfil.h"
 #include "prueba.h"
 #if defined(__SWITCH__) || defined(CREW_DKGL)
 #include "fh1_ajustes_graficos.h"
@@ -119,6 +120,7 @@ class TheCrewApp : public rex::ReXApp {
 #if defined(_WIN32)
       thecrew::IniciaMuestra();
 #endif
+      thecrew::IniciaPerfil();
       const int minutos = REXCVAR_GET(thecrew_prueba_min);
       // Con 0 minutos solo apunta medida.txt y atiende el cierre con + y -. Cerrar la ventana, no QuitFromUIThread: OnClosing es quien para los hilos del juego
       thecrew::IniciaPrueba(runtime(), rex::filesystem::GetExecutableFolder() / "logs", minutos, minutos <= 0 || REXCVAR_GET(thecrew_prueba_cede), [this] {
@@ -136,6 +138,7 @@ class TheCrewApp : public rex::ReXApp {
   // dejarle nada a medias al sistema. Con limite de tiempo: el cierre no puede colgarse.
   void OnHardExit() override {
     thecrew::OlvidaTirones();
+    thecrew::TerminaPerfil();
     if (!fh1nx::Deko3dActivo()) return;
     const bool gpu = fh1::deko::CerrarGpuParaSalir(1500);
     const Result sonido = audoutStopAudioOut();

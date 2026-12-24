@@ -2103,6 +2103,12 @@ void main() {
   salida = vec4(z & 255u, (z >> 8u) & 255u, z >> 16u, texelFetch(estencil, p, 0).r) / 255.0;
 }
 )";
+// Where Z24S8 keeps its stencil: above the depth in the PC's layer, below it in the Switch's GPU (seen by ProbarZComoColor)
+static std::string ConPlantillaAbajo(std::string f) {
+  const std::string arriba = " / 255.0;\n}";
+  f.replace(f.rfind(arriba), arriba.size(), " / 255.0;\n  salida = salida.argb;\n}");
+  return f;
+}
 static std::string FsColorABytes() {
   std::string f = kFsColorAProfundidad;
   f.insert(f.find("void main"), "layout(location = 0) out vec4 salida;\n");
@@ -2150,9 +2156,13 @@ void main() {
 bool RenderDk::ShadersDeAlias() {
   if (!fs_alias_intentado_) {
     fs_alias_intentado_ = true;
-    const std::string color_a_bytes = FsColorABytes();
+    std::string color_a_bytes = FsColorABytes(), z_a_bytes = kFsZABytes;
+    if (z_plantilla_abajo_) {
+      color_a_bytes = ConPlantillaAbajo(color_a_bytes);
+      z_a_bytes = ConPlantillaAbajo(z_a_bytes);
+    }
     const std::pair<const char*, DkShader*> fuentes[] = {
-        {kFsZABytes, &fs_z_a_bytes_}, {color_a_bytes.c_str(), &fs_color_a_bytes_}, {kFsColorAProfundidad, &fs_color_a_z_}, {kFsEstencil, &fs_estencil_}, {kFsEstencilColor, &fs_estencil_color_},
+        {z_a_bytes.c_str(), &fs_z_a_bytes_}, {color_a_bytes.c_str(), &fs_color_a_bytes_}, {kFsColorAProfundidad, &fs_color_a_z_}, {kFsEstencil, &fs_estencil_}, {kFsEstencilColor, &fs_estencil_color_},
         {kFsBits7e3, &fs_bits_7e3_}};
     fs_alias_valido_ = true;
     for (const auto& [glsl, shader] : fuentes) {
@@ -2232,11 +2242,17 @@ void RenderDk::ProbarZComoColor() {
   nucleo_.EsperarGpu();
   dkMemBlockFlushCpuCache(lectura_sincrona_bloque_, 0, kBytes * 2);
   uint32_t mal[2] = {}, visto[2] = {}, esperado[2] = {};
+  uint32_t primera;
+  std::memcpy(&primera, cpu, 4);
+  z_plantilla_abajo_ = (primera & 0xFF) == palabra(0, 0) >> 24;
   for (uint32_t vuelta = 0; vuelta < 2; ++vuelta) {
     for (uint32_t y = 0; y < kH; ++y) {
       for (uint32_t x = 0; x < kW; ++x) {
         uint32_t w;
         std::memcpy(&w, cpu + vuelta * kBytes + (y * kW + x) * 4, 4);
+        if (!vuelta && z_plantilla_abajo_) {
+          w = w >> 8 | w << 24;
+        }
         const uint32_t e = palabra(vuelta, y / kLado * (kW / kLado) + x / kLado);
         // The clear's depth is a float (and so are the PC's uploads): one unit of rounding is not another layout
         const int32_t dz = int32_t(w & 0xFFFFFFu) - int32_t(e & 0xFFFFFFu);
@@ -2251,10 +2267,80 @@ void RenderDk::ProbarZComoColor() {
   }
   DestruirImagen(imagen);
   OlvidarEstado();
-  z_como_color_ = mal[0] || mal[1] ? -1 : 1;
-  REXLOG_INFO("[deko3d] the-crew-nx: depth copies written as colour: {} (wrong texels: {} cleared as depth, {:08X} for "
+  if (z_plantilla_abajo_) {
+    fs_alias_intentado_ = false;  // the shaders that write those bytes, in this GPU's order
+  }
+  // And the copy itself: a compressed depth image, as the scene's, through Copiar3D to one without compression
+  uint32_t mal_copia = 0, visto_copia = 0, esperado_copia = 0, casi = 0;
+#ifdef __SWITCH__
+  constexpr int32_t kTolera = 1;
+#else
+  constexpr int32_t kTolera = 2;  // the PC's layer goes through floats twice
+#endif
+  bool copiada = false;
+  if (!mal[0] && !mal[1]) {
+    z_como_color_ = 1;
+    constexpr uint32_t kAltoP = 64, kPaso = 64, kBytesP = kAnchoEscena * kAltoP * 4;
+    ImagenDk de, a;
+    if (CrearImagen(de, DkImageType_2D, DkImageFormat_Z24S8, kAnchoEscena, kAltoP, 1, 1,
+                    DkImageFlags_UsageRender | DkImageFlags_HwCompression, "depth copy test, from") &&
+        CrearImagen(a, DkImageType_2D, DkImageFormat_Z24S8, kAnchoEscena, kAltoP, 1, 1, FlagsZ(kAnchoEscena, 1),
+                    "depth copy test, to")) {
+      AsegurarTrabajo();
+      DkGpuAddr gpu_c = 0;
+      if (uint8_t* const cpu_c = AsegurarBloqueLecturaSincrona(kBytesP, gpu_c)) {
+        cmd = nucleo_.comandos();
+        FijarMuestras(1);
+        DkImageView v;
+        dkImageViewDefaults(&v, &de.imagen);
+        dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
+        dkCmdBufBindRenderTargets(cmd, nullptr, 0, &v);
+        for (uint32_t x = 0; x < kAnchoEscena; x += kPaso) {
+          const DkScissor tijera = {x, 0, std::min(kPaso, kAnchoEscena - x), kAltoP};
+          const uint32_t w = palabra(2, x / kPaso);
+          dkCmdBufSetScissors(cmd, 0, &tijera, 1);
+          dkCmdBufClearDepthStencil(cmd, true, float(w & 0xFFFFFFu) / 16777215.0f, 0xFF, uint8_t(w >> 24));
+        }
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        OlvidarEstado();
+        const uint64_t antes = copias_z_color_;
+        copiada = Copiar3D(de, 0, 0, kAnchoEscena, kAltoP, a, 0, 0) && copias_z_color_ != antes;
+        cmd = nucleo_.comandos();
+        const DkImageView vista_a = VistaCompleta(a.imagen);
+        const DkImageRect rect = {0, 0, 0, kAnchoEscena, kAltoP, 1};
+        const DkCopyBuf destino = {gpu_c, kAnchoEscena * 4, kBytesP};
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        dkCmdBufCopyImageToBuffer(cmd, &vista_a, &rect, &destino, 0);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        CerrarTrabajo();
+        nucleo_.EsperarGpu();
+        dkMemBlockFlushCpuCache(lectura_sincrona_bloque_, 0, kBytesP);
+        for (uint32_t i = 0; i < kAnchoEscena * kAltoP; ++i) {
+          uint32_t w;
+          std::memcpy(&w, cpu_c + i * 4, 4);
+          if (z_plantilla_abajo_) {
+            w = w >> 8 | w << 24;
+          }
+          const uint32_t e = palabra(2, i % kAnchoEscena / kPaso);
+          const int32_t dz = int32_t(w & 0xFFFFFFu) - int32_t(e & 0xFFFFFFu);
+          casi += dz != 0;
+          if (((w >> 24) != (e >> 24) || dz > kTolera || dz < -kTolera) && !mal_copia++) {
+            visto_copia = w;
+            esperado_copia = e;
+          }
+        }
+        OlvidarEstado();
+      }
+    }
+    DestruirImagen(de);
+    DestruirImagen(a);
+  }
+  REXLOG_INFO("[deko3d] the-crew-nx: a test copy of depth as colour: {} ({} wrong texels, {:08X} for {:08X}; {} with another depth)",
+              copiada ? "made" : "not made", mal_copia, visto_copia, esperado_copia, casi);
+  z_como_color_ = mal[0] || mal[1] || !copiada || mal_copia ? -1 : 1;
+  REXLOG_INFO("[deko3d] the-crew-nx: depth copies written as colour: {} (stencil {} the depth; wrong texels: {} cleared as depth, {:08X} for "
               "{:08X}; {} as colour, {:08X} for {:08X})",
-              z_como_color_ > 0 ? "yes" : "no, the GPU stores them differently", mal[0], visto[0], esperado[0], mal[1],
+              z_como_color_ > 0 ? "yes" : "no, the GPU stores them differently", z_plantilla_abajo_ ? "below" : "above", mal[0], visto[0], esperado[0], mal[1],
               visto[1], esperado[1]);
 }
 

@@ -1,17 +1,21 @@
 // Vista desde dentro del coche. El juego la trae (CameraInterior, la numero 6 del gestor de camaras) pero en la 360 el boton
 // de cambiar de camara se la salta a proposito. Aqui entra en la vuelta como una mas.
+#include <atomic>
 #include <cstdint>
 #include <string>
 
 #include <fmt/format.h>
 
 #include <rex/cvar.h>
+#include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 
 #include "thecrew_init.h"
 
 REXCVAR_DEFINE_BOOL(thecrew_camara_interior, true, "The Crew", "El boton de cambiar de camara pasa tambien por la vista interior");
 REXCVAR_DEFINE_BOOL(thecrew_camara_notas, false, "The Crew", "Pruebas: anotar las camaras cada vez que se cambia");
+
+std::atomic<uint32_t> crew_interior_cuadro{0};  // cuadro en que se movio por ultima vez la camara interior (oclusion.cpp)
 
 // SiguienteCamara(gestor, int* cual): +0x48 las 10 camaras, +0x50 la actual, +0x54 a la que se va, +0x5C el numero de la actual.
 // Cada camara: +8 activa, +0xFD elegible, +0xC orden. La siguiente es otra con el mismo orden y numero mayor; si no, la de
@@ -41,6 +45,7 @@ extern "C" REX_FUNC(sub_8270F468) {
   const uint32_t cual = mismo ? mismo : mayor ? mayor : menor;
   if (REXCVAR_GET(thecrew_camara_notas)) REXLOG_INFO("[camara] de la {} (orden {}) a la {}", numero, orden, cual);
   if (cual) REX_STORE_U32(salida, cual);
+  crew_interior_cuadro = 0;
   ctx.r3.u64 = cual != 0;
 }
 
@@ -63,6 +68,7 @@ extern "C" REX_FUNC(sub_8271E350) {
   const uint32_t c = ctx.r3.u32, antes = REX_LOAD_U32(c + 0x10C);
   __imp__sub_8271E350(ctx, base);
   const uint32_t modo = REX_LOAD_U32(c + 0x10C);
+  if (REX_LOAD_U8(c + 0x380)) crew_interior_cuadro = uint32_t(rex::kernel::xboxkrnl::VdSwapCount()) + 1;
   if (REXCVAR_GET(thecrew_camara_atras) && REX_LOAD_U8(c + 0x380) && (modo == 1 || antes == 1)) {
     const float giro = modo == 1 ? 3.14159265f : 0.f;
     if (modo == 1 || modo == 0) Pon(base, c + 0x38, giro);

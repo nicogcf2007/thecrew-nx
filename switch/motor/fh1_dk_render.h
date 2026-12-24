@@ -410,6 +410,7 @@ class RenderDk final : public DestinosNativos {
   // crew_z_como_color: depth copies written as colour. 0 not tried yet, 1 yes, -1 no
   DkShader fs_z_a_bytes_{}, fs_color_a_bytes_{};
   int8_t z_como_color_ = 0;
+  bool z_plantilla_abajo_ = false;  // Z24S8 in memory: the stencil in the low byte
   uint64_t copias_z_color_ = 0;
   uint32_t FlagsZ(uint32_t ancho, uint32_t muestras) const;
   // crew_z_directa: The Crew puts its scene depth back in EDRAM by drawing the depth texture's bytes on a colour target at

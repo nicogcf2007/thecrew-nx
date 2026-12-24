@@ -34,21 +34,52 @@ uint32_t MarcadorListo(PPCContext& ctx, uint8_t* base) {
   const uint32_t interfaz = juego ? REX_LOAD_U32(juego + 5360) : 0;
   const uint32_t marcador = interfaz ? REX_LOAD_U32(interfaz + 64) : 0;
   const uint32_t peliculas = juego ? REX_LOAD_U32(juego + 5352) : 0;
-  if (!marcador || !peliculas || !REX_LOAD_U8(peliculas + 2157)) return 0;  // +2157: biblioteca comun cargada
-  if (!REX_LOAD_U32(marcador + 72 + 4 * 2) && !REX_LOAD_U32(marcador + 72 + 4 * 3)) return 0;
-  ctx.r3.u64 = marcador;
-  __imp__sub_8292BD90(ctx, base);
-  return (ctx.r3.u32 & 0xFF) ? marcador : 0;
+  if (!marcador || !peliculas || !REX_LOAD_U8(peliculas + 2157)) {  // +2157: biblioteca comun cargada
+    REXLOG_INFO("[mapa] marcador {:08X}, peliculas {:08X}: sin biblioteca", marcador, peliculas);
+    return 0;
+  }
+  // Las 21 piezas, como 8292BD90: cada una sobra (+0x4C) o esta lista (+0x48)
+  std::string piezas;
+  bool lista = REX_LOAD_U32(marcador + 72 + 4 * 2) || REX_LOAD_U32(marcador + 72 + 4 * 3);
+  if (!lista) piezas = " ni la 2 ni la 3";
+  if (REX_LOAD_U8(marcador + 0xB8)) lista = false, piezas += " +B8";
+  for (uint32_t i = 0; i < 21; ++i) {
+    const uint32_t x = REX_LOAD_U32(marcador + 72 + 4 * i);
+    if (!x) continue;
+    const auto llama = [&](uint32_t d) {
+      ctx.r3.u64 = x;
+      REX_CALL_INDIRECT_FUNC(REX_LOAD_U32(REX_LOAD_U32(x) + d));
+      return (ctx.r3.u32 & 0xFF) != 0;
+    };
+    if (llama(0x4C) || llama(0x48)) continue;
+    // Las 5 (barra de habilidad), 9 y 12 se cargan aparte, cuando hacen falta (8292C358, al salir de RefreshMemory): recien montadas
+    // sobran y el juego no las espera. Con el marcador ya montado siguen cargando o se han soltado: tampoco hay que esperarlas.
+    if ((i == 5 || i == 9 || i == 12) && REX_LOAD_U8(x + 0x1D)) continue;
+    lista = false;
+    piezas += fmt::format(" {}:{:08X}", i, REX_LOAD_U32(x));
+  }
+  if (!lista) REXLOG_INFO("[mapa] piezas sin preparar:{}", piezas);
+  return lista ? marcador : 0;
 }
 }  // namespace
 
+// RefreshMemory: ya esta todo? (tabla 82081AD0) Pregunta por las 21 piezas, tambien por esas tres
+std::atomic<bool> g_marcador_entero{false};
+extern "C" REX_FUNC(__imp__sub_82B2D970);
+extern "C" REX_FUNC(sub_82B2D970) {
+  if (!g_marcador_entero.load(std::memory_order_relaxed)) return __imp__sub_82B2D970(ctx, base);
+  ctx.r3.u64 = 1;
+}
+
 // Entrada del estado RefreshMemory (tabla 82081AD0; +20/+21/+22: limpiando, biblioteca pedida, piezas creadas)
 extern "C" REX_FUNC(sub_82B31770) {
+  g_marcador_entero = false;
   if (!REXCVAR_GET(thecrew_marcador_se_queda)) return __imp__sub_82B31770(ctx, base);
   const PPCContext antes = ctx;
   const uint32_t estado = ctx.r3.u32;
   const uint32_t marcador = MarcadorListo(ctx, base);
   ctx = antes;
+  g_marcador_entero = marcador != 0;
   if (!marcador) {
     REXLOG_INFO("[mapa] el marcador no esta entero: se monta como siempre");
     return __imp__sub_82B31770(ctx, base);

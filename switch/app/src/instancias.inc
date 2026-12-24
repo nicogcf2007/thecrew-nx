@@ -113,13 +113,14 @@ inline void PasaInstancias(const Instancias& a, uint32_t n) {
 }  // namespace crew
 
 // Los datos del bucle, con los registros como estan justo antes de entrar. v4 y v5: centro y radio de la esfera del modelo.
+// n_rN: los registros que registros.py pasa a variables de la funcion
 #define CREW_INST_DATOS(a, n)                                                                                                 \
   crew::Instancias a;                                                                                                         \
-  const uint32_t n = REX_LOAD_U32(ctx.r23.u32 + 32) >> 8;                                                                     \
-  a.entrada = (const uint8_t*)REX_RAW_ADDR(ctx.r11.u32);                                                                      \
+  const uint32_t n = REX_LOAD_U32(n_r23.u32 + 32) >> 8;                                                                     \
+  a.entrada = (const uint8_t*)REX_RAW_ADDR(n_r11.u32);                                                                      \
   a.matrices = (uint8_t*)REX_RAW_ADDR(ctx.r7.u32);                                                                            \
-  a.esferas = (uint8_t*)REX_RAW_ADDR(ctx.r28.u32 & ~0xFu);                                                                    \
-  std::memcpy(a.origen, REX_RAW_ADDR(REX_LOAD_U32(ctx.r23.u32 + 0) & ~0xFu), 16);                                             \
+  a.esferas = (uint8_t*)REX_RAW_ADDR(n_r28.u32 & ~0xFu);                                                                    \
+  std::memcpy(a.origen, REX_RAW_ADDR(REX_LOAD_U32(n_r23.u32 + 0) & ~0xFu), 16);                                             \
   std::memcpy(a.escala_pos, REX_RAW_ADDR(ctx.r3.u32 & ~0xFu), 16);                                                            \
   for (int crew_i = 0; crew_i < 4; ++crew_i) {                                                                                \
     const uint32_t crew_c = __builtin_bswap32(ctx.v4.u32[3 - crew_i]), crew_r = __builtin_bswap32(ctx.v5.u32[3 - crew_i]);    \
@@ -203,13 +204,13 @@ inline void ComparaInstancias() {
     CREW_INST_DATOS(crew_a, crew_n)                                \
     if (CREW_INST_COMPRUEBA()) {                                   \
       CREW_INST_GUARDA(crew_a, crew_n);                            \
-    } else if (crew_n > 1 && ctx.r29.u32 == 0) {                   \
+    } else if (crew_n > 1 && n_r29.u32 == 0) {                   \
       const uint32_t crew_k = crew_n - 1;                          \
       crew::PasaInstancias(crew_a, crew_k);                        \
-      ctx.r29.s64 += crew_k;                                       \
-      ctx.r11.s64 += 28 * int64_t(crew_k);                         \
+      n_r29.s64 += crew_k;                                       \
+      n_r11.s64 += 28 * int64_t(crew_k);                         \
       ctx.r10.s64 += 28 * int64_t(crew_k);                         \
       ctx.r7.s64 += 64 * int64_t(crew_k);                          \
-      ctx.r28.s64 += 16 * int64_t(crew_k);                         \
+      n_r28.s64 += 16 * int64_t(crew_k);                         \
     }                                                              \
   } while (0)

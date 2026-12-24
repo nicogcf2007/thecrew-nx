@@ -58,14 +58,17 @@ powershell -File switch/genera.ps1                 # switch/app/generated, under
 bash switch/tras.sh                                # first passes, in place
 cp -r switch/app/generated switch/app/generated-opt
 bash switch/tras2.sh                               # second passes, on the copy
-python switch/herramientas/pasadas/comprueba_locales.py switch/app/generated-opt    # must say 0 avisos
-python switch/herramientas/pasadas/instancias.py switch/app/generated-opt           # the hand-written loop
-python switch/herramientas/carga_celdas.py switch/app/generated                     # more road pieces per frame while loading
-python switch/herramientas/carga_celdas.py switch/app/generated-opt
-python switch/herramientas/engancha.py switch/app/generated switch/app/generated-opt   # direct calls to the hooked functions
+bash switch/tras3.sh                               # this game's own passes, on the copy, once
 ```
 
-The passes are FH1-nx's, except `espera_cuadro.py`, `comprueba_locales.py` and `instancias.py`. Two of them have changes:
+`tras3.sh` runs, in this order: `comprueba_locales.py` (must say 0 avisos), `instancias.py` (the hand-written loop),
+`carga_celdas.py` (more road pieces per frame while loading), `registros.py` (the registers a call keeps, and those no call
+uses, as local variables instead of memory; it looks through the untouched code for the few places where a caller and a callee
+share one, and passes those by hand), `calientes.py` (moves the 8,236 functions used while playing, `app/calientes.txt`, to
+their own files, so that they can be built with a profile without building the rest again) and `engancha.py` (direct calls to
+the hooked functions).
+
+The passes are FH1-nx's, except those of `tras3.sh` and `espera_cuadro.py`. Two of them have changes:
 `loop_locals.py` (it cut loops in the middle of a `switch`) and `leaf_dead_stores.py`.
 
 ## 5. Shaders
@@ -150,6 +153,17 @@ python switch/herramientas/orden.py switch/app/orden.ld switch/out/nx/thecrew sw
 
 `thecrew_captura_s = 20` in `thecrew.toml` writes what the three busiest threads do during 20 s to
 `logs/rex/captura1.bin`, and once more after the map; `switch/herramientas/captura_consola.py` reads it.
+
+### With a profile
+
+```sh
+powershell -File switch/compila.ps1 perfil         # switch/out/perfil: counts which way the code goes; slow. Play it for 10 minutes
+python switch/herramientas/perfil_junta.py crew_1.stream --elf switch/out/perfil/thecrew     # the file it leaves in perfil/
+powershell -File switch/compila.ps1 lto            # switch/out/lto: built with those counts, and optimised as a whole when linking
+```
+
+Both take the functions that are not used while playing from `switch/out/nx`, which has to be built first. GCC finds each
+function by its file and line: the profile is only good for the same sources in the same folder. From sa2-nx and banjo-nx.
 
 ### Nintendo buttons and texts
 
