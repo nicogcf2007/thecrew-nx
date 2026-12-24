@@ -77,6 +77,10 @@ REXCVAR_DEFINE_BOOL(crew_edram, true, "FH1",
                     "resolves), a depth-only rectangle over a colour target's base clears that colour, and the clears of "
                     "the first predicated tile reach the whole screen. false: FH1's rules")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(crew_hud_nitido, true, "FH1",
+                    "The Crew's HUD and menus drawn at 1292x720 over the enlarged 1120x624 scene. Off, or without the app's part "
+                    "(src/hud.cpp, thecrew_hud_nitido), they are drawn at 1120x624 and enlarged with it")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(fh1_dk_enlace_parcial, true, "FH1",
                     "Bind only the shader stages and texture handles that changed (false: all of them, as before)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -1059,6 +1063,23 @@ bool RenderDk::CalcularEntrada(const PeticionDibujo& p, EntradaVerticesDk& entra
 // up like Direct3D's, and the library is compiled without -fvk-invert-y). viewport = {x, y, width, height, near,
 // far}; the height may come out negative (a flipped target): the recording turns that into a viewport swizzle.
 
+// the-crew-nx: where the HUD starts. The game ends its scene with a full copy of the final picture (hud_listo_), draws it once
+// more, clears the depth and stencil that the Flash masks use, and draws the Flash movies: triangle lists blended without depth.
+// A picture without a scene (loading, the title) has only the last two.
+static inline bool EmpiezaHud(const uint32_t* r, uint32_t tipo, uint32_t modo_edram, bool listo) {
+  if ((r[gr::XE_GPU_REG_RB_COLOR_INFO] & 0xF0FFF) != 0) {
+    return false;
+  }
+  const uint32_t superficie = r[gr::XE_GPU_REG_RB_SURFACE_INFO];
+  if (tipo == 8) {
+    return listo && modo_edram == 5 && (superficie & 0x33FFF) == (0x20000 | kAnchoEscena / 2) &&
+           (r[gr::XE_GPU_REG_RB_DEPTH_INFO] & 0xFFF) != 0;
+  }
+  return tipo == 4 && (superficie & 0x33FFF) == kAnchoEscena && r[gr::XE_GPU_REG_RB_COLOR_MASK] == 0xF &&
+         (r[gr::XE_GPU_REG_RB_DEPTHCONTROL] & 0x3) == 0 && (r[gr::XE_GPU_REG_PA_SC_WINDOW_OFFSET] == 0) &&
+         (r[gr::XE_GPU_REG_RB_BLENDCONTROL0] & 0x1FFF1FFF) != 0x00010001;
+}
+
 uint32_t RenderDk::CalcularEncuadre(const PeticionDibujo& p, uint32_t vte, uint32_t modo_sc, float viewport[6],
                                     EncuadreRenut& renut, DkScissor& tijera) {
   const uint32_t* r = p.registros;
@@ -1080,7 +1101,10 @@ uint32_t RenderDk::CalcularEncuadre(const PeticionDibujo& p, uint32_t vte, uint3
   }
   // PA_SU_VTX_CNTL.pix_center 0 (D3D9's centres at integer coordinates): the GPU's positions are the host's plus half
   // a pixel (banjo_renut_half_pixel_offset).
-  const float centro_pixel = (r[gr::XE_GPU_REG_PA_SU_VTX_CNTL] & 0x1) ? 0.0f : 0.5f;
+  // the-crew-nx: half a pixel of the HUD's target there (the game was told its size).
+  const float centro_pixel = (r[gr::XE_GPU_REG_PA_SU_VTX_CNTL] & 0x1) ? 0.0f
+                             : (g_.pase[0] & kClaveHud)               ? 0.5f / pase_escala_
+                                                                      : 0.5f;
   viewport[4] = std::clamp(centro_z, 0.0f, 1.0f);
   viewport[5] = std::clamp(centro_z + escala_z, 0.0f, 1.0f);
   // Guest pixels; the pass is pase_escala_ times that.
@@ -1967,6 +1991,7 @@ void RenderDk::RefrescarCalientes() {
   hot_.lejanas_sin_veg = REXCVAR_GET(fh1_sombras_lejanas_sin_vegetacion) ? 1 : 0;
   hot_.alias_mascara = REXCVAR_GET(fh1_dk_alias_mascara) ? 1 : 0;
   hot_.crew_edram = REXCVAR_GET(crew_edram) ? 1 : 0;
+  hot_.crew_hud = REXCVAR_GET(crew_edram) && REXCVAR_GET(crew_hud_nitido) && !msaa_ ? 1 : 0;
   hot_.recorte_faros = REXCVAR_GET(fh1_dk_recorte_faros) ? 1 : 0;
   hot_.aplazar_cielo = REXCVAR_GET(fh1_nativo_cielo_aplazado) ? 1 : 0;
   hot_.stencil_inerte = REXCVAR_GET(fh1_dk_stencil_inerte) ? 1 : 0;
@@ -2194,8 +2219,8 @@ void RenderDk::RefrescarCalientes() {
   const bool es_hud = exigir_frescas_;
   // The Crew draws its HUD and its map in plain 8_8_8_8, so the rule above never sees it: Scaleform rewrites its
   // vertex buffers in place every frame and the store gave a tab of the map the vertices of an earlier frame (its
-  // default fill, lime green). These draws have neither depth nor stencil test. Only their geometry: the textures have
-  // their own write watch.
+  // default fill, lime green). These draws have neither depth nor stencil test. Only their geometry: the
+  // glyph caches are checked every frame wherever they are drawn (PrepararTextura).
   static const bool hud_exacto = REXCVAR_GET(crew_hud_exacto);
   geometria_fresca_ = es_hud || (hud_exacto && (r[gr::XE_GPU_REG_RB_DEPTHCONTROL] & 0x3u) == 0);
   if (es_hud) AnotarDibujoHud();
@@ -2338,6 +2363,14 @@ void RenderDk::RefrescarCalientes() {
     bits_estencil_ |= uint8_t(r[gr::XE_GPU_REG_RB_STENCILREFMASK] >> 16);
   }
   const bool en_oclusion = oclusion_.Abierta();
+  if (hot_.crew_hud && !hud_activo_ && (hud_listo_ || !hud_escena_) && EmpiezaHud(r, tipo, modo_edram, hud_listo_) &&
+      hud_fallo_ != fotograma_ + 1) {
+    if (ActivarHud(r[gr::XE_GPU_REG_RB_DEPTH_INFO])) {
+      rt_cache_valido_ = false;
+    } else {
+      hud_fallo_ = fotograma_ + 1;
+    }
+  }
   uint32_t pitch = 0;
   uint64_t claves[5] = {};
   uint32_t mascaras = 0;
@@ -2572,12 +2605,22 @@ void RenderDk::RefrescarCalientes() {
           misma_base |= claves[4] && base == (info_z & 0xFFF);
         }
       }
-      if (claves[4] && !misma_base) {
+      if (claves[4] && !misma_base && !hud_activo_) {
         if (DuenoEdram(info_z & 0xFFF, pitch) == kEdramColor) {
           ColorAProfundidad(info_z & 0xFFF, (info_z >> 16) & 0x1, pitch);
         }
         DuenoEdram(info_z & 0xFFF, pitch) = kEdramProfundidad;
       }
+    }
+    if (pitch == kAnchoEscena) {
+      hud_escena_ |= claves[1] != 0;  // several colour targets: the scene's surfaces
+      hud_luz_ |= (claves[0] >> 24 & 0xFFF) == 0 && DuenoDeFormato(uint32_t(claves[0] >> 16) & 0xF) == kEdram7e3 && claves[0];
+    }
+    if (hud_activo_ && pitch == kAnchoEscena && muestras_pase == 1) {
+      for (uint64_t& clave : claves) {
+        clave |= clave ? kClaveHud : 0;
+      }
+      escala_muestras *= kEscalaHud;
     }
     // Dynamic resolution: the screen-sized targets are escala_dr_ of the guest's size (EscalaDeClase, the one made them),
     // so the pass draws at that scale: viewport, scissor and the shaders' resolution-scale constant.

@@ -2838,8 +2838,9 @@ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch
   // 8_8_8_8 and its gamma variant, and the 7e3 float target as 3 and 12.
   // fh1_msaa: the sample count in bits 14-15 of the key (the pitch has 14 bits): a 2x or 4x image of the same EDRAM
   // range is another image from the 1x one.
+  const bool de_hud = hud_activo_ && pitch == kAnchoEscena && muestras <= 1;
   const uint64_t clave = (uint64_t(base) << 32) | (uint64_t(FormatoDestinoColor(formato)) << 16) |
-                         (muestras > 1 ? (muestras == 2 ? 0x4000u : 0x8000u) : 0u) | pitch;
+                         (muestras > 1 ? (muestras == 2 ? 0x4000u : 0x8000u) : 0u) | pitch | (de_hud ? kClaveHud : 0);
   if (auto it = destinos_.find(clave); it != destinos_.end()) {
     it->second.ultimo_uso_fotograma = fotograma_;
     return &it->second;
@@ -2860,7 +2861,7 @@ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch
     Rechazar(200 + formato, "color target format not supported yet");
     return nullptr;
   }
-  const float escala_dr = EscalaDeClase(pitch, muestras);
+  const float escala_dr = de_hud ? kEscalaHud : EscalaDeClase(pitch, muestras);
   // Port 593 (renut_dynamic_keep_sets): reuse a parked target matching this key & scale before allocating.
   for (auto [it, fin] = destinos_aparcados_.equal_range(clave); it != fin; ++it) {
     if (it->second.escala == escala_dr && it->second.formato == formato_host) {
@@ -2892,8 +2893,10 @@ ImagenDk* RenderDk::DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t
     Rechazar(11, "no depth target (pitch 0)");
     return nullptr;
   }
+  const bool de_hud = hud_activo_ && pitch == kAnchoEscena && muestras <= 1;
   const uint64_t clave = (uint64_t(base) << 20) | (uint64_t(formato) << 16) |
-                         (muestras > 1 ? (muestras == 2 ? 0x4000u : 0x8000u) : 0u) | pitch;  // fh1_msaa: as the color's
+                         (muestras > 1 ? (muestras == 2 ? 0x4000u : 0x8000u) : 0u) | pitch |
+                         (de_hud ? kClaveHud : 0);  // fh1_msaa: as the color's
   if (auto it = profundidades_.find(clave); it != profundidades_.end()) {
     it->second.ultimo_uso_fotograma = fotograma_;
     return &it->second;
@@ -2910,7 +2913,7 @@ ImagenDk* RenderDk::DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t
   // compression: untested on deko3d, and copies broke it on nouveau (HowToDeko3d.md, section 5.10).
   static const uint32_t flags_z =
       DkImageFlags_UsageRender | (REXCVAR_GET(fh1_dk_compresion_profundidad) ? DkImageFlags_HwCompression : 0u);
-  const float escala_dr = EscalaDeClase(pitch, muestras);
+  const float escala_dr = de_hud ? kEscalaHud : EscalaDeClase(pitch, muestras);
   // Port 593 (renut_dynamic_keep_sets): reuse a parked depth target matching this key & scale before allocating.
   for (auto [it, fin] = profundidades_aparcadas_.equal_range(clave); it != fin; ++it) {
     if (it->second.escala == escala_dr) {
@@ -3672,6 +3675,10 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
         resuelta->imagen.sesgo = flotante ? SesgoDeCopia(info_destino) : 0;
       }
     }
+    // the-crew-nx: the scene's final picture (8_8_8_8 at base 0, whole): the HUD is next (EmpiezaHud).
+    hud_listo_ |= hud_luz_ && kms == 1 && pitch == kAnchoEscena && (info_color & 0xF0FFF) == 0 && formato_destino == 6 && banda == 0 &&
+                  !(reg.pa_sc_window_offset & 0x7FFF0000) && x0 == 0 && y0 == 0 && x1 == int32_t(kAnchoEscena) &&
+                  y1 == int32_t(kAltoEscena);
     if (resuelta) {
       // Untiled tiling: this tile's rows of the full-height target are its EDRAM rows plus its band.
       const int32_t fx0 = x0 * kms, fy0 = (y0 + banda) * kms, fy1 = (y1 + banda) * kms;
@@ -6156,7 +6163,7 @@ const DkShader* RenderDk::ShaderRampa(uint32_t variante) {
 }
 
 bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alto_salida, const ImagenDk& origen,
-                            uint32_t ancho, uint32_t alto) {
+                            uint32_t ancho, uint32_t alto, Salida parte) {
   AsegurarTrabajo();
   EmitirCieloPendiente();
   MarcarGpu(kGpuOtros);  // the output pass
@@ -6170,14 +6177,17 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
     return false;
   }
   // A scaled source (dynamic resolution) is sampled with the filter, never texel for texel: it is the upscale.
-  const bool exacta = ancho_salida == ancho && alto_salida == alto && origen.escala == 1.0f;
-  const bool fxaa = fh1::ajustes::AntialiasingFxaa();
-  const bool smaa = fh1::ajustes::AntialiasingSmaa();
-  if (int(fxaa) + 2 * int(smaa) != smaa_anotado_) {
+  const bool bajo_hud = parte == Salida::kEscenaBajoHud, con_hud = parte == Salida::kConHud;
+  const bool exacta = con_hud ? ancho_salida == origen.ancho_h && alto_salida == origen.alto_h
+                              : ancho_salida == ancho && alto_salida == alto && origen.escala == 1.0f;
+  const bool fxaa = fh1::ajustes::AntialiasingFxaa() && !con_hud;
+  const bool smaa = fh1::ajustes::AntialiasingSmaa() && !con_hud;
+  if (!con_hud && int(fxaa) + 2 * int(smaa) != smaa_anotado_) {
     smaa_anotado_ = int(fxaa) + 2 * int(smaa);
     REXLOG_INFO("[deko3d] output antialiasing: {}", smaa ? "SMAA" : fxaa ? "FXAA" : "none");
   }
-  const bool usa_rampa = rampa_gamma_ && !rampa_identidad_;
+  const bool graduacion = graduacion_ && !con_hud;
+  const bool usa_rampa = rampa_gamma_ && !rampa_identidad_ && !bajo_hud;
   // 256x1 RGBA16F gamma ramp LUT (2 KB = 32 cache lines, 100% resident in Maxwell L1 texture cache without
   // evicting SMAA's 720p color/edges/weights buffers from L2).
   if (usa_rampa) {
@@ -6236,7 +6246,7 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
                                    modo_escalado == fh1::ajustes::ModoEscalado::kFsrFull);
   const bool fsr_full = usa_fsr && modo_escalado == fh1::ajustes::ModoEscalado::kFsrFull;
   const float nitidez =
-      (origen.escala != 1.0f && !fxaa && !usa_fsr)
+      ((origen.escala != 1.0f || bajo_hud) && !con_hud && !fxaa && !usa_fsr)
           ? (modo_escalado == fh1::ajustes::ModoEscalado::kNearest
                  ? -1.0f
                  : modo_escalado == fh1::ajustes::ModoEscalado::kBilinear
@@ -6248,7 +6258,7 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
   if (smaa) {
     const uint32_t ancho_in = origen.H(ancho), alto_in = origen.H(alto);
     const bool tamano_exacto_origen = ancho_in == origen.ancho_h && alto_in == origen.alto_h;
-    const bool fusionar = !graduacion_ && !fxaa && !usa_fsr && (exacta || tamano_exacto_origen);
+    const bool fusionar = !graduacion && !fxaa && !usa_fsr && (exacta || tamano_exacto_origen);
     AplicarSmaa(origen, ancho_in, alto_in, fuente, fusionar ? &salida : nullptr, ancho_salida, alto_salida, usa_rampa,
                 nitidez > 0.0f ? nitidez : 0.0f);
     if (!fuente) {
@@ -6327,7 +6337,7 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
         }
       }
     }
-    const uint32_t var_final = (usa_rampa ? 1u : 0u) | (graduacion_ ? 2u : 0u);
+    const uint32_t var_final = (usa_rampa ? 1u : 0u) | (graduacion ? 2u : 0u);
     const DkShader* fs_easu = ShaderFsrEasu(fsr_full ? 0u : var_final);
     const DkShader* fs_rcas = fsr_full ? ShaderFsrRcas(var_final) : nullptr;
     if (fs_easu && (!fsr_full || fs_rcas)) {
@@ -6387,7 +6397,7 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
     }
   }
   const uint32_t flag_rampa = usa_rampa ? kRampaTabla : 0u;
-  const DkShader* fs = ShaderRampa((exacta ? kRampaExacta : 0) | (graduacion_ ? kRampaGraduacion : 0) |
+  const DkShader* fs = ShaderRampa((exacta ? kRampaExacta : 0) | (graduacion ? kRampaGraduacion : 0) |
                                    (fxaa ? kRampaFxaa : 0) | (nitidez != 0.0f ? kRampaNitidez : 0) | flag_rampa);
   if (!fs) {
     fs = ShaderRampa(kRampaExacta | flag_rampa);
@@ -6400,7 +6410,8 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
     return false;
   }
   const int32_t desplazamiento[4] = {0, 0, 0, 0};
-  const float inverso[4] = {1.0f / float(std::max(ancho, 1u)), 1.0f / float(std::max(alto, 1u)), nitidez, 0.0f};
+  const float inverso[4] = {1.0f / float(std::max(bajo_hud ? ancho_salida : ancho, 1u)),
+                            1.0f / float(std::max(bajo_hud ? alto_salida : alto, 1u)), nitidez, 0.0f};
   const float paso_origen[4] = {1.0f / float(std::max(fuente->ancho_h, 1u)),
                                 1.0f / float(std::max(fuente->alto_h, 1u)),
                                 float(std::max(fuente->ancho_h, 1u)) / float(std::max(ancho_salida, 1u)),
@@ -6421,6 +6432,45 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
   rop_sin_barrera_ = true;
   OlvidarEstado();
+  return true;
+}
+
+// ---- The HUD at the screen's resolution (crew_hud_nitido)
+
+// The frame's first Flash draw: the scene, finished, goes antialiased and enlarged into the HUD's target and the Flash movies
+// (whose stencil masks need a depth of the same size) are drawn over it. false: it could not be (no memory for the images).
+bool RenderDk::ActivarHud(uint32_t info_z) {
+  ImagenDk* escena = DestinoColor(0, 0, kAnchoEscena);
+  if (!escena) {
+    return false;
+  }
+  RestaurarContenido(*escena, true);
+  HacerBorradoPendiente(*escena);
+  hud_activo_ = true;
+  ImagenDk* hud = DestinoColor(0, 0, kAnchoEscena);
+  ImagenDk* z = hud ? DestinoProfundidad(info_z & 0xFFF, (info_z >> 16) & 0x1, kAnchoEscena) : nullptr;
+  if (!z) {
+    hud_activo_ = false;
+    return false;
+  }
+  for (ImagenDk* imagen : {hud, z}) {  // what they held is the last frame's
+    AntesDeCambiarDestino(imagen);
+    imagen->contenido_invalido = false;
+    imagen->borrado_pendiente = false;
+    imagen->alto_usado = imagen->alto;
+  }
+  if (!PintarSalida(hud->imagen, hud->ancho_h, hud->alto_h, *escena, kAnchoEscena, kAltoEscena, Salida::kEscenaBajoHud)) {
+    hud_activo_ = false;
+    return false;
+  }
+  Escribio(*hud);
+  z->borrado_z = 0.0f;
+  z->borrado_estencil = 0;
+  z->borrado_pendiente = true;
+  if (!huds_nitidos_++) {
+    REXLOG_INFO("[deko3d] the HUD is drawn at {}x{} over the {}x{} scene (crew_hud_nitido)", hud->ancho_h, hud->alto_h,
+                kAnchoEscena, kAltoEscena);
+  }
   return true;
 }
 
@@ -6578,7 +6628,8 @@ bool RenderDk::Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swa
   else if (presentador && !mantener) {
     const uint32_t w = std::min(ancho ? ancho : ancho_origen, ancho_origen);
     const uint32_t h = std::min(alto ? alto : alto_origen, alto_origen);
-    presentador->RefreshGuestOutput(w, h, 1280, 720, [&](rex::ui::Presenter::GuestOutputRefreshContext& c) {
+    const bool con_hud = origen->escala == kEscalaHud && origen->ancho == kAnchoEscena;
+    presentador->RefreshGuestOutput(con_hud ? origen->ancho_h : w, con_hud ? origen->alto_h : h, 1280, 720, [&](rex::ui::Presenter::GuestOutputRefreshContext& c) {
       llamada = true;
       auto& contexto = static_cast<ContextoSalidaDeko3d&>(c);
       contexto.SetIs8bpc(true);
@@ -6599,7 +6650,8 @@ bool RenderDk::Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swa
           }
         }
       }
-      pintado = fuente && PintarSalida(contexto.imagen(), contexto.ancho(), contexto.alto(), *fuente, w, h);
+      pintado = fuente && PintarSalida(contexto.imagen(), contexto.ancho(), contexto.alto(), *fuente, w, h,
+                                       con_hud ? Salida::kConHud : Salida::kEntera);
       pintado_desde_destino = pintado && desde_destino_esta;
       if (pintado_desde_destino && frontal_.destino && frontal_.resuelta) {
         FrontalDirecto* ranura = nullptr;
@@ -6652,6 +6704,8 @@ bool RenderDk::Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swa
   if (!llamada) {
     CerrarTrabajo();
   }
+  hud_activo_ = hud_escena_ = hud_luz_ = hud_listo_ = false;  // the next frame's scene has its own target again
+  rt_cache_valido_ = false;
   ++fotograma_;
   {
     const uint64_t ahora_cuadro = deko::AhoraNs();

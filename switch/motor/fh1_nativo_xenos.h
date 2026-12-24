@@ -41,6 +41,10 @@ namespace fh1::nativo {
 // fh1_render_targets.cpp, before any pass). The sky deferral recognizes the scene by it.
 // The Crew: la escena es de 1120x624 (dos mosaicos con MSAA 2x); FH1, 1280x720.
 inline constexpr uint32_t kAnchoEscena = 1120, kAltoEscena = 624;
+// the-crew-nx: the HUD's own size (crew_hud_nitido): 720 rows and the scene's shape, 6 columns past each side of the screen. The
+// game is told that its Flash movies are this big (switch/app/src/hud.cpp), so their letters are made for these pixels.
+inline constexpr uint32_t kAnchoHud = 1292, kAltoHud = 720;
+inline constexpr float kEscalaHud = float(kAltoHud) / float(kAltoEscena);
 inline std::atomic<uint32_t> g_ancho_escena{kAnchoEscena};
 
 inline uint32_t CategoriaDeDestino(uint32_t pitch, const uint64_t* claves) {

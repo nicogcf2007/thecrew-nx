@@ -81,6 +81,8 @@ class Dispositivo {
   // Memory blocks and swapchains of every thread are created and destroyed here, under their own lock (deko3d
   // does not say its device is safe to share for that). The log is flushed first: a failure ends the process.
   DkMemBlock CrearBloque(uint32_t bytes, uint32_t flags, const char* nombre);
+  // Null when there is no memory (the plain one ends the process inside deko3d).
+  DkMemBlock CrearBloqueSiCabe(uint32_t bytes, uint32_t flags, const char* nombre);
   void DestruirBloque(DkMemBlock bloque);
   DkSwapchain CrearCadena(NWindow* ventana, const DkImage* const imagenes[], uint32_t cuantas);
   void DestruirCadena(DkSwapchain cadena);
@@ -107,6 +109,7 @@ class Dispositivo {
   DkQueue cola_ = nullptr;
   std::mutex candado_;
   std::mutex creaciones_;
+  std::vector<std::pair<DkMemBlock, void*>> memoria_propia_;  // CrearBloqueSiCabe: deko3d does not free these (creaciones_)
   bool cerrado_ = false;  // CerrarParaSalir
 };
 

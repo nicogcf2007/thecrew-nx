@@ -21,32 +21,38 @@ Seen on a real console:
 - With the CPU at 1785 MHz, the GPU at 614 and the memory at 1600: **15.6 FPS** on average over 207 s, lowest 7.2.
 - Same clocks with the shader cache, the fourth core and the hand-written instance loop: **17.7 FPS** on average over 542 s,
   lowest 11.5.
-- Latest session: **18.5 FPS** on average, lowest 13.2, and a clean exit.
+- Two later sessions: **18.5 FPS** (lowest 13.2) and **17.8 FPS** (lowest 13.9) on average, the second in the city.
+- Nintendo buttons and texts, without the store, code and Uplay entries of the main menu; the language and the player's name
+  are the console's.
+- Closing the map is clearly faster than before (it took several seconds), but the HUD still took too long to come back.
 - The CPU is the limit (about 315 % of the 400 % four cores give, with the main thread the longest); the GPU needs about 36 ms
   per frame and waits another 16.
 
 Done and checked on the PC, not on the console yet:
 
-- **Map.** Closing it took about 9 s with the console's speed imitated on the PC, and now takes about 2.4 s: the camera's
-  way down is shorter, the road pieces around the car are put together in a few frames instead of 0.5 ms per frame, and the
-  HUD is no longer thrown away and built again. The game files it reads again and again stay in the memory that is left over.
-- **Nintendo buttons and texts** on the screen, without the store, code and Uplay entries of the main menu. The language and
-  the player's name are the console's.
-- **A start that sometimes stopped with "Disc Read Error".** Freeing physical memory in the SDK left a moment in which another
-  thread could be given the same pages and then lose them. 2 of 48 starts failed on the PC before, none of 136 after.
-- **Hot code together.** The 7,200 functions used while driving were spread over 93 MB of program. They are now next to each
-  other: the main thread spends 95 % of its time in 785 pages of 4 KB instead of 2,775. What it gains is still to be measured.
+- **Sharp HUD.** The HUD and the menus are drawn at 1280x720 on top of the enlarged picture, instead of being enlarged with it.
+- **Texts that arrived late.** The renderer looked at the HUD's letter textures every 39 frames, almost 2 s on the console. It
+  now looks every frame. This is what kept the HUD waiting after the map.
+- **Green or black blocks in the videos.** The game decodes each video into two buffers that take turns and copies them later;
+  at a low frame rate it wrote on the one still being copied. It now waits: 0 broken planes of 5,400, from 40 of 2,200.
+- **A crash when leaving the headquarters.** On the console the memory had run out: the game's 48 threads had stacks of 16 MB
+  each, and use less than 100 KB. They now have 1 MB. The PC showed another one in the same place, a race of the game itself: its
+  traffic AI reads objects another thread has just deleted. Those are now skipped, and a read of memory that does not exist
+  no longer ends the game.
+- **Interior camera.** The game has one and never offers it; the camera button now goes through it.
+- **No co-op or versus entries** in the menus of missions and events, and the Uplay news panel no longer opens by itself when
+  a save is loaded.
+- **World files in memory.** The console had no room left for three of the files the map reads again every time it is closed
+  (about 2,500 reads from the card). Room is now kept for them, out of what the thread stacks took.
 
 Known problems:
 
-- Closing the map takes several seconds in the version tested on the console (see above).
-- Short freezes: 102 frames of 0.1 s or more in the last 10-minute session, a few of 0.5 s and one of 1.7 s. None compiled a
-  shader on the spot (that was the earlier cause; a cache made on the PC with 29,664 shaders fixed it). The cause of the ones
-  left is still unknown; the program now samples every thread during a frame of more than 250 ms to find it.
+- Short freezes: 102 frames of 0.1 s or more in a 10-minute session, a few of 0.5 s and one of 1.7 s. None compiled a
+  shader on the spot (that was the earlier cause; a cache made on the PC with 29,664 shaders fixed it).
 - Some parts of the HUD turned green while the map was open: the renderer reused vertices of an earlier frame. Fixed on the
-  PC (22 green frames before, none after, in the same sequence); not yet checked on the console.
-- After closing the game, the console's power menu froze once and the console had to be forced off. The cause is unknown. The
-  program now leaves the GPU idle and stops the sound before it ends; whether that helps is not known yet.
+  PC (22 green frames before, none after, in the same sequence); not confirmed on the console.
+- After closing the game, or after the crash above, the console's power menu froze twice and the console had to be forced off.
+  The cause is unknown. On a normal exit the program now leaves the GPU idle and stops the sound first.
 - Once, on the PC, the sound engine asked for a thread with a corrupt stack size. There is a guard for it; the cause is
   unknown.
 
@@ -113,13 +119,14 @@ la consola, y lo que manda a la gráfica se dibuja con deko3d. Sin emulador y si
 falta tu propia copia, una Switch con homebrew y compilarlo tú.
 
 **Estado:** se juega, pero va lento. En consola: 12,6 FPS de media en portátil con los relojes normales y 15,6 con la CPU
-a 1785 MHz; con la caché de shaders y el cuarto núcleo, 17,7 y 18,5. Quedan tirones cortos sin causa conocida, un fallo de
-partes verdes del HUD con el mapa abierto (corregido en el PC, falta verlo en la consola) y, una vez, el menú de apagado de
-la consola se congeló tras cerrar el juego. Solo se ha probado con una partida ya empezada.
+a 1785 MHz; con la caché de shaders y el cuarto núcleo, entre 17,7 y 18,5. Botones y textos de Nintendo. Quedan tirones
+cortos, un fallo de partes verdes del HUD con el mapa abierto (corregido en el PC, sin confirmar en la consola) y el menú de
+apagado de la consola se congeló dos veces tras cerrarse el juego. Solo se ha probado con una partida ya empezada.
 
-**Última versión, comprobada en el PC y pendiente de la consola:** cerrar el mapa pasa de unos 9 s a unos 2,4; botones y
-textos de Nintendo, sin la tienda ni Uplay en el menú principal, con el idioma y el nombre de la consola; y las funciones
-que se usan al conducir van juntas dentro del programa, para que el procesador falle menos al buscarlas.
+**Última versión, comprobada en el PC y pendiente de la consola:** HUD y textos nítidos, a 1280x720; el HUD ya no tarda en
+volver tras el mapa por las letras; vídeos sin bloques verdes ni negros; corregidas dos caídas al salir de la guarida; cámara
+interior con el botón de cambiar de cámara; menús de eventos sin cooperativo ni jugador contra jugador; el panel de Uplay ya no
+se abre solo al cargar la partida; y los archivos del mundo que el mapa relee al cerrarse, en memoria.
 
 Los pasos para compilar están en [docs/BUILD.md](docs/BUILD.md). Está basado en
 [FH1-nx](https://github.com/KazekiKitten/fh1-nx) (GPL-3.0), modificado para este juego; no es una versión oficial suya.

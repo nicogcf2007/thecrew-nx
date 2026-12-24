@@ -192,10 +192,50 @@ DkMemBlock Dispositivo::CrearBloque(uint32_t bytes, uint32_t flags, const char* 
   return bloque;
 }
 
+// ram_store.cpp: frees archives kept in RAM; returns the bytes given back
+extern "C" __attribute__((weak)) uint64_t RexIoAlmacenSuelta(uint64_t bytes);
+
+DkMemBlock Dispositivo::CrearBloqueSiCabe(uint32_t bytes, uint32_t flags, const char* nombre) {
+  bytes = Alinear(bytes, DK_MEMBLOCK_ALIGNMENT);
+#if defined(__SWITCH__)
+  // The free heap may be in pieces: only asking for the memory tells whether it is there.
+  void* memoria = memalign(DK_MEMBLOCK_ALIGNMENT, bytes);
+  if (!memoria && RexIoAlmacenSuelta && RexIoAlmacenSuelta(uint64_t(bytes) * 2)) {
+    memoria = memalign(DK_MEMBLOCK_ALIGNMENT, bytes);
+  }
+  if (!memoria) {
+    Registro("[dk] no memory for: %s, %u KiB", nombre, bytes >> 10);
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> cerrojo(creaciones_);
+  DkMemBlockMaker m;
+  dkMemBlockMakerDefaults(&m, dispositivo_, bytes);
+  m.flags = flags;
+  m.storage = memoria;
+  const DkMemBlock bloque = dkMemBlockCreate(&m);
+  if (!bloque) {
+    free(memoria);
+    return nullptr;
+  }
+  memoria_propia_.push_back({bloque, memoria});
+  Registro("[dk] created: %s, %u KiB", nombre, bytes >> 10);
+  return bloque;
+#else
+  return CrearBloque(bytes, flags, nombre);
+#endif
+}
+
 void Dispositivo::DestruirBloque(DkMemBlock bloque) {
   if (bloque) {
     std::lock_guard<std::mutex> cerrojo(creaciones_);
     dkMemBlockDestroy(bloque);
+    for (auto it = memoria_propia_.begin(); it != memoria_propia_.end(); ++it) {
+      if (it->first == bloque) {
+        free(it->second);
+        memoria_propia_.erase(it);
+        break;
+      }
+    }
   }
 }
 
@@ -683,29 +723,20 @@ bool Nucleo::AnadirTrozo(uint32_t bytes) {
     }
     return false;
   }
-  // deko3d ends the process when its memalign finds no room: with the heap's top and every free piece together under what the
-  // chunk needs (plus a margin for the CPU side), the creation fails softly instead (the caller skips the draw).
-  const uint64_t sitio_heap = SitioEnElHeap();
-  if (sitio_heap < uint64_t(bytes) + (uint64_t(64) << 20)) {
-    const struct mallinfo mi = mallinfo();  // under malloc's lock (a few ms): only when the top is nearly gone
-    const uint64_t libre_malloc = uint64_t(mi.fordblks);
-    Registro("[dk] heap before image chunk %zu (%u KiB): %llu MB at the top, %llu MB free in malloc's pieces (largest unknown)", sitio,
-             bytes >> 10, (unsigned long long)(sitio_heap >> 20), (unsigned long long)(libre_malloc >> 20));
-    if (sitio_heap + libre_malloc < uint64_t(bytes) + (uint64_t(24) << 20)) {
-      static bool avisado_heap = false;
-      if (!avisado_heap) {
-        avisado_heap = true;
-        Registro("[dk] the heap has no room for image chunk %zu: images are not made (soft failure, no abort)", sitio);
-      }
-      return false;
-    }
-  } else {
-    Registro("[dk] heap before image chunk %zu: %llu MB at the top", sitio, (unsigned long long)(sitio_heap >> 20));
+  // deko3d ends the process when its memalign finds no room (it happened leaving the garage, console test 8):
+  // CrearBloqueSiCabe asks for the memory itself, and a failure here only leaves the image unmade.
+  static int fallos = 0;
+  if (fallos > 64) {
+    return false;
   }
   char nombre[48];
   std::snprintf(nombre, sizeof(nombre), "image chunk %zu", sitio);
   Trozo t;
-  t.bloque = CrearBloque(bytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, nombre);
+  t.bloque = disp_->CrearBloqueSiCabe(bytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, nombre);
+  if (!t.bloque) {
+    ++fallos;
+    return false;
+  }
   t.bytes = bytes;
   t.max_libre = bytes;
   t.libres.push_back({0, bytes});

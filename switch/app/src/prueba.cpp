@@ -26,6 +26,11 @@ extern "C" {
 }
 extern "C" unsigned RexSwitchProcessCoreMask(void);  // threading_switch.h
 extern "C" int RexSwitchSetCoreLayout(int layout);
+extern "C" void RexSwitchSetLockSpin(unsigned microseconds);
+extern "C" void RexSwitchStackUse(char* out, size_t out_len, unsigned count);  // switch_perf.cpp
+extern "C" char* fake_heap_end;
+#include <malloc.h>
+#include <unistd.h>
 #include "fh1_dk_graphics.h"  // Deko3dActivo: con motor grafico la pantalla es suya
 #endif
 
@@ -48,6 +53,11 @@ REXCVAR_DEFINE_INT32(thecrew_acelera, 255, "The Crew", "Acelerador cuando conduc
 REXCVAR_DEFINE_BOOL(thecrew_compara_nucleos, false, "The Crew",
                     "Si la consola concede 4 nucleos: mientras se conduce, prueba los tres repartos (5 s cada vez, 12 rondas) "
                     "y se queda con el que da mas FPS. En la prueba 6 gano repartir todos los hilos (19,1 FPS frente a 17,6): es lo fijo")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(thecrew_compara_candados, false, "The Crew",
+                    "Mientras se conduce, prueba tres formas de esperar un candado ocupado (dormir enseguida, mirar 5 us o 15 us; "
+                    "5 s cada vez, 12 rondas) y se queda con la que da mas FPS")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_STRING(thecrew_dibuja_en, "", "The Crew",
@@ -248,13 +258,20 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
   double nuc_s[3] = {}, nuc_c[3] = {};
   auto nuc_reparto = [](int paso) { return (2 + paso / 3 + (paso % 3) * (paso / 3 % 2 ? 2 : 1)) % 3; };
 #if defined(__SWITCH__)
-  if (RexSwitchProcessCoreMask() == 0xF && REXCVAR_GET(thecrew_compara_nucleos)) nuc_paso = 0;
+  const bool candados = REXCVAR_GET(thecrew_compara_candados);  // el mismo turno, para los candados
+  if (candados || (RexSwitchProcessCoreMask() == 0xF && REXCVAR_GET(thecrew_compara_nucleos))) nuc_paso = 0;
   auto nucleos = [&](int n) {
+    if (candados) {
+      constexpr unsigned kEspera[] = {0, 5, 15};
+      RexSwitchSetLockSpin(kEspera[n]);
+      return;
+    }
     const int k = RexSwitchSetCoreLayout(n);
     escribe("--- nucleos: reparto " + std::to_string(n) + " (" + std::to_string(k) + " hilos cambiados) ---\n");
   };
   escribe("Nucleos concedidos: " + std::to_string(__builtin_popcount(RexSwitchProcessCoreMask())) + "\n");
 #else
+  constexpr bool candados = false;
   auto nucleos = [](int) {};
 #endif
 #if defined(__SWITCH__)
@@ -308,6 +325,18 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
                   (unsigned long long)de_ram, (unsigned long long)(alm[2] >> 20),
                   r.empty() ? "arrancando" : r.substr(0, 400).c_str(), archivos);
     escribe(t);
+#if defined(__SWITCH__)
+    // Memoria: lo que queda por estrenar y, cada minuto, los huecos de malloc y las pilas mas hondas
+    if (static int vez = 0; ++vez % 12 == 3) {
+      char pilas[400] = "";
+      RexSwitchStackUse(pilas, sizeof pilas, 6);
+      const struct mallinfo mi = mallinfo();
+      char x[560];
+      std::snprintf(x, sizeof x, "--- memoria: %lld MB sin estrenar, %zu MB en huecos; pilas: %s ---\n",
+                    (long long)(fake_heap_end - static_cast<char*>(sbrk(0))) >> 20, size_t(mi.fordblks) >> 20, pilas);
+      escribe(x);
+    }
+#endif
     {
       const std::lock_guard<std::mutex> g(avisos_m);
       if (!avisos.empty()) escribe(avisos);
@@ -361,7 +390,8 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
         for (int k = 0; k < 3; ++k) f3[k] = nuc_c[k] / nuc_s[k];
         const int mejor = int(std::max_element(f3, f3 + 3) - f3);
         char x[160];
-        std::snprintf(x, sizeof x, "--- nucleos: 0 (sistema) %.2f FPS, 1 (solo sonido) %.2f, 2 (todos) %.2f: se queda el %d ---\n",
+        std::snprintf(x, sizeof x, candados ? "--- candados: 0 us %.2f FPS, 5 us %.2f, 15 us %.2f: se queda el %d ---\n"
+                                            : "--- nucleos: 0 (sistema) %.2f FPS, 1 (solo sonido) %.2f, 2 (todos) %.2f: se queda el %d ---\n",
                       f3[0], f3[1], f3[2], mejor);
         escribe(x);
         nucleos(mejor);

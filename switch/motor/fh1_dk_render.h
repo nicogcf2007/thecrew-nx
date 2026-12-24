@@ -593,8 +593,21 @@ class RenderDk final : public DestinosNativos {
   const DkShader* ShaderRampa(uint32_t variante);
   const DkShader* ShaderFsrEasu(uint32_t variante);
   const DkShader* ShaderFsrRcas(uint32_t variante);
+  // kEscenaBajoHud: the scene goes into the HUD's target (antialiased and enlarged, the gamma ramp left for the end);
+  // kConHud: the picture with its HUD goes out (ramp only: the letters are never smoothed).
+  enum class Salida : uint8_t { kEntera, kEscenaBajoHud, kConHud };
   bool PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alto_salida, const ImagenDk& origen, uint32_t ancho,
-                    uint32_t alto);
+                    uint32_t alto, Salida parte = Salida::kEntera);
+  // the-crew-nx: the HUD at the screen's resolution (crew_hud_nitido, fh1_dk_dibujos.cpp). From the frame's first Flash draw to
+  // its Swap, the scene's final target and its depth are images of kAnchoHud x kAltoHud (kClaveHud in the keys).
+  bool ActivarHud(uint32_t info_z);
+  static constexpr uint64_t kClaveHud = uint64_t(1) << 48;
+  bool hud_activo_ = false;
+  bool hud_escena_ = false;  // this frame has drawn a scene
+  bool hud_luz_ = false;     // then lit it (7e3 floats at base 0)
+  bool hud_listo_ = false;   // and it is finished: its final picture was resolved whole
+  uint64_t hud_fallo_ = 0;  // the frame where it could not start (+1): the rest of it is drawn as before
+  uint64_t huds_nitidos_ = 0;
   // Port 730 (renut_ms_layer_resolve): 3D-engine direct-to-cube-face resolve with scale (zero DkBarrier_Full).
   struct CaraCubo3D {
     uint32_t nivel = 0;
@@ -984,6 +997,7 @@ class RenderDk final : public DestinosNativos {
     uint8_t lejanas_sin_veg = 0;
     uint8_t alias_mascara = 1;
     uint8_t crew_edram = 1;
+    uint8_t crew_hud = 1;
     uint8_t recorte_faros = 1;
     uint8_t aplazar_cielo = 1;
     uint8_t stencil_inerte = 1;

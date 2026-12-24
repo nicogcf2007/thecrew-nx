@@ -1,3 +1,17 @@
+diff --git a/cmake/rexglue_switch.cmake b/cmake/rexglue_switch.cmake
+index 6bffd65..a8343fa 100644
+--- a/cmake/rexglue_switch.cmake
++++ b/cmake/rexglue_switch.cmake
+@@ -92,7 +92,8 @@ if(NOT TARGET rexglue_switch_startup)
+         "LINKER:--wrap=nvFenceWait,--wrap=nvGpuChannelKickoff,--wrap=nvMapCreate"
+         "LINKER:--wrap=nvAddressSpaceAllocFixed,--wrap=nvioctlNvhostAsGpu_MapBufferEx"
+         "LINKER:--wrap=armDCacheClean,--wrap=nwindowQueueBuffer,--wrap=bqDequeueBuffer"
+-        "LINKER:--wrap=svcSleepThread,--wrap=svcSetThreadCoreMask")
++        "LINKER:--wrap=svcSleepThread,--wrap=svcSetThreadCoreMask"
++        "LINKER:--wrap=mutexLock,--wrap=rmutexLock")
+ endif()
+ 
+ function(rexglue_switch_configure_target target_name)
 diff --git a/include/rex/codegen/function_graph.h b/include/rex/codegen/function_graph.h
 index b9fe2dc..bad4def 100644
 --- a/include/rex/codegen/function_graph.h
@@ -436,6 +450,127 @@ index 4729e61..fc4d149 100644
    /// Called after path defaults are computed, before Runtime is constructed.
    /// Override to adjust game/user/update data paths programmatically.
    virtual void OnConfigurePaths(PathConfig& paths) { (void)paths; }
+diff --git a/include/rex/system/arm64_salta.h b/include/rex/system/arm64_salta.h
+new file mode 100644
+index 0000000..29f8103
+--- /dev/null
++++ b/include/rex/system/arm64_salta.h
+@@ -0,0 +1,60 @@
++/**
++ * The Crew NX: decodes any AArch64 load or store of general or vector registers just enough to skip it
++ * (which registers it would have written). Pure, so that the PC tests can check it against the assembler.
++ */
++#pragma once
++
++#include <cstdint>
++
++namespace rex::runtime {
++
++struct Arm64Access {
++  bool is_load;
++  bool vector;        // rt / rt2 are V registers
++  int rt;             // 31 = zero register if not vector
++  int rt2;            // -1 if it is not a pair
++  int base;           // 31 = SP
++  bool writeback;
++  int32_t writeback_offset;
++};
++
++inline bool DecodeArm64Access(uint32_t i, Arm64Access& out) {
++  out = {};
++  out.rt = int(i & 31);
++  out.rt2 = -1;
++  out.base = int((i >> 5) & 31);
++  out.vector = (i >> 26) & 1;
++  const uint32_t opc = (i >> 22) & 3;
++  if ((i & 0x3A000000) == 0x38000000) {
++    // LDR / STR of one register
++    if (!out.vector && (i >> 30) == 3 && opc >= 2) return false;  // PRFM and unallocated
++    out.is_load = out.vector ? (opc & 1) : opc != 0;
++    if ((i >> 24) & 1) return true;  // unsigned offset
++    const uint32_t mode = (i >> 10) & 3;
++    if ((i >> 21) & 1) return mode == 2;  // register offset; the rest are atomics
++    if (mode & 1) {
++      out.writeback = true;
++      out.writeback_offset = int32_t(i << 11) >> 23;
++    }
++    return true;
++  }
++  if ((i & 0x3A000000) == 0x28000000) {
++    // LDP / STP
++    const uint32_t size = i >> 30;
++    if (size == 3) return false;
++    out.is_load = opc & 1;
++    out.rt2 = int((i >> 10) & 31);
++    if ((i >> 23) & 1) {
++      const uint32_t mode = (i >> 23) & 3;
++      if (mode == 1 || mode == 3) {
++        const int scale = out.vector ? int(4u << size) : (size == 2 ? 8 : 4);
++        out.writeback = true;
++        out.writeback_offset = (int32_t(i << 10) >> 25) * scale;
++      }
++    }
++    return true;
++  }
++  return false;
++}
++
++}  // namespace rex::runtime
+diff --git a/include/rex/system/util/object_table.h b/include/rex/system/util/object_table.h
+index df9bad4..e26d517 100644
+--- a/include/rex/system/util/object_table.h
++++ b/include/rex/system/util/object_table.h
+@@ -79,13 +79,39 @@ class ObjectTable {
+   void PurgeAllObjects();  // Purges the object table of all guest objects
+ 
+  private:
++  // the-crew-nx: each entry has its own lock, held for a few instructions, so looking a handle up, retaining it and
++  // releasing it (thousands of times a frame, from every thread) no longer queue on the global critical region. The
++  // global region still covers what adds or removes entries, and is always taken before an entry's lock.
+   struct ObjectTableEntry {
+     int handle_ref_count = 0;
++    std::atomic<uint32_t> lock{0};
+     XObject* object = nullptr;
+   };
++  class EntryLock {
++   public:
++    explicit EntryLock(ObjectTableEntry& entry) : entry_(entry) {
++      if (entry_.lock.exchange(1, std::memory_order_acquire)) {
++        Contended();
++      }
++    }
++    ~EntryLock() { entry_.lock.store(0, std::memory_order_release); }
++    EntryLock(const EntryLock&) = delete;
++    EntryLock& operator=(const EntryLock&) = delete;
++
++   private:
++    void Contended();
++    ObjectTableEntry& entry_;
++  };
++  // The table grows by whole blocks that never move, so an entry's address stays good without a lock.
++  static constexpr uint32_t kBlockEntries = 4096;
++  static constexpr uint32_t kMaxBlocks = 256;
++  ObjectTableEntry& Entry(uint32_t slot) const {
++    return blocks_[slot / kBlockEntries].load(std::memory_order_acquire)[slot % kBlockEntries];
++  }
+ 
+   ObjectTableEntry* LookupTable(X_HANDLE handle);
+   XObject* LookupObject(X_HANDLE handle, bool already_locked);
++  void FinishRemoval(X_HANDLE handle, XObject* object);
+   void GetObjectsByType(XObject::Type type, std::vector<object_ref<XObject>>* results);
+ 
+   X_HANDLE TranslateHandle(X_HANDLE handle);
+@@ -97,8 +123,8 @@ class ObjectTable {
+ 
+   rex::thread::global_critical_region global_critical_region_;
+   std::mutex name_mutex_;
+-  uint32_t table_capacity_ = 0;
+-  ObjectTableEntry* table_ = nullptr;
++  std::atomic<uint32_t> table_capacity_{0};
++  std::array<std::atomic<ObjectTableEntry*>, kMaxBlocks> blocks_{};
+   uint32_t last_free_entry_ = 0;
+   std::unordered_map<string::string_key_case, X_HANDLE> name_table_;
+ };
 diff --git a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
 index 83d8928..0526f4b 100644
 --- a/src/codegen/function_graph.cpp
@@ -599,6 +734,28 @@ index f3da777..d6b1adf 100644
  
    for (uint32_t addr : toRemove) {
      graph.removeFunction(addr);
+diff --git a/src/core/guest_memory_switch.cpp b/src/core/guest_memory_switch.cpp
+index 6452737..121ba97 100644
+--- a/src/core/guest_memory_switch.cpp
++++ b/src/core/guest_memory_switch.cpp
+@@ -17,6 +17,8 @@
+ 
+ #include <rex/logging.h>
+ 
++extern "C" __attribute__((weak)) uint64_t RexIoAlmacenSuelta(uint64_t bytes);  // ram_store.cpp
++
+ namespace {
+ 
+ constexpr size_t kPageSize  = 0x1000;
+@@ -542,6 +544,8 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
+                                  ? kBlockSize : kPageSize;
+ 
+         void* backing = memalign(align, sz);
++        /* the-crew-nx: the archives kept in RAM go before the game runs out of memory */
++        if (!backing && RexIoAlmacenSuelta && RexIoAlmacenSuelta(sz + kBlockSize)) backing = memalign(align, sz);
+         if (!backing) {
+             s.last_result = REX_GM_ERR_NOMEM;
+             return false;
 diff --git a/src/core/logging.cpp b/src/core/logging.cpp
 index 6dab542..618ac68 100644
 --- a/src/core/logging.cpp
@@ -618,8 +775,25 @@ index 6dab542..618ac68 100644
      sink->set_level(spdlog::level::trace);
      sink->set_pattern(config.file_pattern);
      g_file_sink = sink;
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index 7b86a64..4fd189d 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -933,9 +933,9 @@ bool g_joining = false;             // Loop has taken an item and not joined it
+  * comes back here instead of to the heap. At most PoolBlocks() blocks and PoolMaxBytes() are kept; any other block
+  * goes back to the heap.
+  */
+-// Only the guest threads' 16 MB stacks. The SDK's own threads (4 MB by default, long-lived) stay with libnx as
+-// before, and their blocks never take the pool's places.
+-constexpr size_t kPoolMinStack = size_t(8) << 20;
++// The guest threads' stacks (the-crew-nx: 1 MB, guest_thread_host_stack_kb) and the SDK's 4 MB ones; smaller stacks
++// stay with libnx.
++constexpr size_t kPoolMinStack = size_t(1) << 20;
+ // sa2-nx (2026-10-20): switch_thread_stack_pool blocks (4 before), each a guest stack of 16 MB with its TLS.
+ constexpr size_t kPoolMaxBlocks = 64;
+ size_t PoolBlocks() {
 diff --git a/src/core/threading_switch.cpp b/src/core/threading_switch.cpp
-index 840fdd8..609b26b 100644
+index 840fdd8..e1fca40 100644
 --- a/src/core/threading_switch.cpp
 +++ b/src/core/threading_switch.cpp
 @@ -28,7 +28,9 @@
@@ -632,7 +806,51 @@ index 840fdd8..609b26b 100644
  #include <rex/cvar.h>
  
  #include <sys/stat.h>
-@@ -526,6 +528,40 @@ int RexSwitchInitSystemCore(void) {
+@@ -495,6 +497,43 @@ struct IdleSample {
+ IdleSample g_idle[4];
+ }  // namespace
+ 
++/*
++ * the-crew-nx: a short spin before a mutex sleeps in the kernel.
++ *
++ * libnx's mutexLock goes to svcArbitrateLock at once when the mutex is taken, and the kernel then hands the mutex to that
++ * thread directly: until it runs again (tens of microseconds) nobody else can take it, so the next one sleeps too, and
++ * locks held for 100 ns turn into queues. In The Crew the main thread spent 14 % of its time there and RenderThread 10 %
++ * (console, 2026-12-23). A thread now looks at the mutex for a few microseconds first; a mutex that stays taken longer
++ * goes to the kernel as before, with its priority inheritance. RexSwitchSetLockSpin(0) is libnx's behaviour.
++ */
++namespace {
++std::atomic<u32> g_lock_spin_ticks{96};  // system ticks, 19.2 per microsecond
++}
++void RexSwitchSetLockSpin(unsigned microseconds) {
++  g_lock_spin_ticks.store(std::min(microseconds, 200u) * 192 / 10, std::memory_order_relaxed);
++}
++void __real_mutexLock(Mutex* m);
++void __wrap_mutexLock(Mutex* m) {
++  if (mutexTryLock(m)) return;
++  if (const u32 ticks = g_lock_spin_ticks.load(std::memory_order_relaxed)) {
++    const u64 start = armGetSystemTick();
++    do {
++      for (int i = 0; i < 16; ++i) {
++        __asm__ __volatile__("yield");
++        if (__atomic_load_n(m, __ATOMIC_RELAXED) == INVALID_HANDLE && mutexTryLock(m)) return;
++      }
++    } while (armGetSystemTick() - start < ticks);
++  }
++  __real_mutexLock(m);
++}
++// As libnx's, through the function above (its own object calls mutexLock too, but this saves the detour).
++void __wrap_rmutexLock(RMutex* m) {
++  if (!mutexIsLockedByCurrentThread(&m->lock)) {
++    __wrap_mutexLock(&m->lock);
++  }
++  m->counter++;
++}
++
+ Result __real_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affinity_mask);
+ Result __wrap_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affinity_mask) {
+   EnsureSystemCore();
+@@ -526,6 +565,40 @@ int RexSwitchInitSystemCore(void) {
    return g_system_core.load(std::memory_order_relaxed);
  }
  
@@ -673,7 +891,7 @@ index 840fdd8..609b26b 100644
  unsigned RexSwitchProcessCoreMask(void) {
    EnsureSystemCore();
    return g_process_mask.load(std::memory_order_relaxed);
-@@ -618,6 +654,19 @@ int RexSwitchEnsureForwarderNpdm(void) {
+@@ -618,6 +691,19 @@ int RexSwitchEnsureForwarderNpdm(void) {
    std::memcpy(npdm + kForwarderNpdmAci0 + 0x10, &program, 8);
    std::memcpy(npdm + kForwarderNpdmAcid + 0x210, &program, 8);
    std::memcpy(npdm + kForwarderNpdmAcid + 0x218, &program, 8);
@@ -694,10 +912,10 @@ index 840fdd8..609b26b 100644
    std::snprintf(dir, sizeof(dir), "sdmc:/atmosphere/contents/%016llX/exefs", (unsigned long long)program);
    std::snprintf(path, sizeof(path), "%s/main.npdm", dir);
 diff --git a/src/core/threading_switch.h b/src/core/threading_switch.h
-index 205e19c..fac303c 100644
+index 205e19c..5fe3ef8 100644
 --- a/src/core/threading_switch.h
 +++ b/src/core/threading_switch.h
-@@ -182,6 +182,10 @@ bool RexSwitchPinCurrentThreadToCore(int core);
+@@ -182,6 +182,12 @@ bool RexSwitchPinCurrentThreadToCore(int core);
  int RexSwitchInitSystemCore(void);        /* after the toml is read: applies the settings, returns the system core or -1 */
  unsigned RexSwitchProcessCoreMask(void);  /* InfoType_CoreMask, 0x7 if the kernel does not say */
  int RexSwitchSystemCore(void);
@@ -705,6 +923,8 @@ index 205e19c..fac303c 100644
 + * core; 1: the threads pinned to it (audio) there, the rest on the others; 2: as 1 and the rest on every core. Returns how
 + * many threads changed (0 with three cores). */
 +int RexSwitchSetCoreLayout(int layout);
++/* How long a thread looks at a taken mutex before it sleeps in the kernel, in microseconds (0: not at all, libnx's way). */
++void RexSwitchSetLockSpin(unsigned microseconds);
  int RexSwitchSystemCoreMode(void);
  unsigned RexSwitchAppCoreMask(void);
  bool RexSwitchMoveCurrentThreadToSystemCore(int priority);  /* priority -1: unchanged. False without a system core */
@@ -1020,10 +1240,10 @@ index 1799938..28e5bb0 100644
     * And here what just arrived is stored. None of this happens with a shared lock held: the read
 diff --git a/src/filesystem/devices/ram_store.cpp b/src/filesystem/devices/ram_store.cpp
 new file mode 100644
-index 0000000..a19efcf
+index 0000000..b3fdfb3
 --- /dev/null
 +++ b/src/filesystem/devices/ram_store.cpp
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,268 @@
 +// the-crew-nx: whole data archives kept in RAM. See ram_store.h.
 +#include "ram_store.h"
 +
@@ -1056,6 +1276,11 @@ index 0000000..a19efcf
 +REXCVAR_DEFINE_INT32(sa2_io_store_mb, 1000, "Filesystem", "Cap of the archives kept in RAM, in MB");
 +REXCVAR_DEFINE_INT32(sa2_io_store_margin_mb, 700, "Filesystem",
 +                     "Switch only: heap that must stay free after each archive, in MB (the graphics memory comes from it)");
++REXCVAR_DEFINE_INT32(sa2_io_store_reserve_mb, 0, "Filesystem",
++                     "Switch only: the archives after a '|' in the list also leave this much, for those before it that the "
++                     "game opens later, in MB");
++REXCVAR_DEFINE_INT32(sa2_io_store_test_heap_mb, 0, "Filesystem",
++                     "Not on the Switch, for tests: pretends that the store starts with this much heap, in MB (0 = no limit)");
 +REXCVAR_DEFINE_INT32(sa2_io_store_piece_kb, 512, "Filesystem", "Size of each read of the store's thread, in KB");
 +REXCVAR_DEFINE_INT32(sa2_io_store_quiet_ms, 4, "Filesystem",
 +                     "The store's thread waits until the game has not read from the disk for this long (at most 40 ms)");
@@ -1070,7 +1295,10 @@ index 0000000..a19efcf
 +  std::string name;
 +  uint64_t size = 0;
 +  size_t order = 0;
++  bool last_resort = false;            // after the '|' of the list
 +  uint8_t* data = nullptr;             // written by the thread before `ready` leaves 0
++  std::atomic<uint32_t> readers{0};    // copies going on (GiveBack waits for them)
++  bool loading = false;                // the store's thread is writing it (the lock)
 +  std::atomic<uint64_t> ready{0};      // bytes from the start that are in RAM
 +  bool done = false;                   // loaded or given up (the lock)
 +};
@@ -1080,10 +1308,12 @@ index 0000000..a19efcf
 +  std::mutex lock;
 +  std::list<File> files;  // never removed: the records are handed out as plain pointers
 +  std::vector<std::string> wanted;
++  size_t last_resort_from = SIZE_MAX;  // index in `wanted`
 +  bool started = false;
 +  std::atomic<int64_t> last_disk_read{0};
 +  std::atomic<uint64_t> hits{0}, bytes_served{0}, bytes_loaded{0};
 +  std::atomic<uint32_t> files_loaded{0}, files_seen{0};
++  std::atomic<bool> given_back{false};  // memory ran short once: nothing else is loaded
 +};
 +State& G() {
 +  static State* s = new State();  // the thread outlives static destruction
@@ -1105,11 +1335,13 @@ index 0000000..a19efcf
 +#if REX_PLATFORM_SWITCH
 +  const char* const top = static_cast<const char*>(sbrk(0));
 +  const uint64_t room = fake_heap_end > top ? uint64_t(fake_heap_end - top) : 0;
-+  return room >= bytes + (uint64_t(std::max(0, REXCVAR_GET(sa2_io_store_margin_mb))) << 20);
 +#else
-+  (void)bytes;
-+  return true;
++  const uint64_t loaded = G().bytes_loaded.load(std::memory_order_relaxed);
++  const uint64_t heap = uint64_t(std::max(0, REXCVAR_GET(sa2_io_store_test_heap_mb))) << 20;
++  if (!heap) return true;
++  const uint64_t room = heap > loaded ? heap - loaded : 0;
 +#endif
++  return room >= bytes + (uint64_t(std::max(0, REXCVAR_GET(sa2_io_store_margin_mb))) << 20);
 +}
 +
 +void WaitForQuiet() {
@@ -1163,13 +1395,22 @@ index 0000000..a19efcf
 +      std::this_thread::sleep_for(std::chrono::milliseconds(200));
 +      continue;
 +    }
-+    if (reserved + next->size > cap || !RoomFor(next->size)) {
++    const uint64_t reserve = next->last_resort ? uint64_t(std::max(0, REXCVAR_GET(sa2_io_store_reserve_mb))) << 20 : 0;
++    if (reserved + next->size > cap || !RoomFor(next->size + reserve) || g.given_back.load(std::memory_order_relaxed)) {
 +      REXFS_INFO("[io] store: '{}' ({} MB) stays on the disk: no room ({} MB of {} used)", next->name, next->size >> 20,
 +                 reserved >> 20, cap >> 20);
 +      continue;
 +    }
 +    const auto t0 = Clock::now();
++    {
++      const std::lock_guard<std::mutex> l(g.lock);
++      next->loading = true;
++    }
 +    const bool ok = Load(*next);
++    {
++      const std::lock_guard<std::mutex> l(g.lock);
++      next->loading = false;
++    }
 +    if (next->data) reserved += next->size;
 +    if (ok) g.files_loaded.fetch_add(1, std::memory_order_relaxed);
 +    const double s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -1186,8 +1427,9 @@ index 0000000..a19efcf
 +  if (g.wanted.empty()) {
 +    const std::string list = REXCVAR_GET(sa2_io_store_files);
 +    for (size_t i = 0; i < list.size();) {
-+      const size_t j = std::min(list.find(',', i), list.size());
++      const size_t j = std::min(list.find_first_of(",|", i), list.size());
 +      if (j > i) g.wanted.push_back(Lower(list.substr(i, j - i)));
++      if (j < list.size() && list[j] == '|') g.last_resort_from = g.wanted.size();
 +      i = j + 1;
 +    }
 +    if (g.wanted.empty()) return nullptr;
@@ -1202,6 +1444,7 @@ index 0000000..a19efcf
 +  f.name = name;
 +  f.size = size;
 +  f.order = size_t(it - g.wanted.begin());
++  f.last_resort = f.order >= g.last_resort_from;
 +  g.files_seen.fetch_add(1, std::memory_order_relaxed);
 +  if (!g.started) {
 +    g.started = true;
@@ -1215,13 +1458,40 @@ index 0000000..a19efcf
 +}
 +
 +bool Read(const File* file, uint64_t offset, std::span<uint8_t> out) {
-+  const uint64_t ready = file->ready.load(std::memory_order_acquire);
-+  if (out.empty() || offset >= ready || out.size() > ready - offset) return false;
-+  std::memcpy(out.data(), file->data + offset, out.size());
++  if (out.empty() || !file->ready.load(std::memory_order_relaxed)) return false;
++  auto& readers = const_cast<File*>(file)->readers;
++  readers.fetch_add(1);
++  const uint64_t ready = file->ready.load();
++  const bool here = offset < ready && out.size() <= ready - offset;
++  if (here) std::memcpy(out.data(), file->data + offset, out.size());
++  readers.fetch_sub(1);
++  if (!here) return false;
 +  State& g = G();
 +  g.hits.fetch_add(1, std::memory_order_relaxed);
 +  g.bytes_served.fetch_add(out.size(), std::memory_order_relaxed);
 +  return true;
++}
++
++uint64_t GiveBack(uint64_t bytes) {
++  State& g = G();
++  g.given_back.store(true, std::memory_order_relaxed);
++  uint64_t freed = 0;
++  const std::lock_guard<std::mutex> l(g.lock);
++  while (freed < bytes) {
++    // The least wanted first: the last ones on the list
++    File* last = nullptr;
++    for (File& f : g.files) {
++      if (f.data && !f.loading && f.ready.load() && (!last || f.order > last->order)) last = &f;
++    }
++    if (!last) break;
++    last->ready.store(0);
++    while (last->readers.load()) std::this_thread::yield();
++    std::free(last->data);
++    last->data = nullptr;
++    freed += last->size;
++    REXFS_WARN("[io] store: '{}' ({} MB) leaves the RAM: something else needs the memory", last->name, last->size >> 20);
++  }
++  return freed;
 +}
 +
 +void NoteDiskRead() { G().last_disk_read.store(NowMs(), std::memory_order_relaxed); }
@@ -1233,6 +1503,8 @@ index 0000000..a19efcf
 +
 +}  // namespace rex::filesystem::ram_store
 +
++extern "C" uint64_t RexIoAlmacenSuelta(uint64_t bytes) { return rex::filesystem::ram_store::GiveBack(bytes); }
++
 +extern "C" void RexIoAlmacen(uint64_t salida[4]) {
 +  const auto e = rex::filesystem::ram_store::ReadStats();
 +  salida[0] = e.hits;
@@ -1242,10 +1514,10 @@ index 0000000..a19efcf
 +}
 diff --git a/src/filesystem/devices/ram_store.h b/src/filesystem/devices/ram_store.h
 new file mode 100644
-index 0000000..fc1b80c
+index 0000000..427e30f
 --- /dev/null
 +++ b/src/filesystem/devices/ram_store.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,43 @@
 +/**
 + * the-crew-nx: whole data archives kept in RAM (sa2_io_store_files).
 + *
@@ -1272,6 +1544,10 @@ index 0000000..fc1b80c
 +// Copies the range when all of it is in RAM; false: read it from the disk.
 +bool Read(const File* file, uint64_t offset, std::span<uint8_t> out);
 +
++// Memory is short: frees whole archives, the least wanted first, until `bytes` are back (or none is left), and loads no
++// more. Returns how many bytes. Those archives are read from the disk again.
++uint64_t GiveBack(uint64_t bytes);
++
 +// The game just read from the disk: the thread waits a little before its next piece.
 +void NoteDiskRead();
 +
@@ -1285,6 +1561,19 @@ index 0000000..fc1b80c
 +Stats ReadStats();
 +
 +}  // namespace rex::filesystem::ram_store
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 862cc49..000f1ab 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -288,7 +288,7 @@ const std::vector<ScriptedPress>& InputScript() {
+       static const std::pair<const char*, uint16_t> kButtons[] = {
+           {"UP", 0x0001},   {"DOWN", 0x0002}, {"LEFT", 0x0004}, {"RIGHT", 0x0008}, {"START", 0x0010},
+           {"BACK", 0x0020}, {"LB", 0x0100},   {"RB", 0x0200},   {"A", 0x1000},     {"B", 0x2000},
+-          {"X", 0x4000},    {"Y", 0x8000}};
++          {"X", 0x4000},    {"Y", 0x8000},    {"LS", 0x0040},  {"RS", 0x0080}};
+       bool known = false;
+       for (const auto& [button, bits] : kButtons)
+         if (name == button) p.buttons = bits, known = true;
 diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
 index 1ac4dd0..a5d5e40 100644
 --- a/src/kernel/xam/xam_ui.cpp
@@ -1445,6 +1734,515 @@ index 59d3c25..a5a6929 100644
    REX_FATAL(
        "M3_TRACE indirect.unregistered target=0x{:08X} lr=0x{:08X} ctr=0x{:08X} "
        "r1=0x{:08X} r3=0x{:08X} r4=0x{:08X}",
+diff --git a/src/system/mmio_handler.cpp b/src/system/mmio_handler.cpp
+index 8443578..ceb6223 100644
+--- a/src/system/mmio_handler.cpp
++++ b/src/system/mmio_handler.cpp
+@@ -10,11 +10,13 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstring>
+ #include <string>
+ #include <utility>
+ 
+ #include <rex/assert.h>
++#include <rex/cvar.h>
+ #include <rex/exception_handler.h>
+ #include <rex/logging.h>
+ #include <rex/memory.h>
+@@ -22,6 +24,7 @@
+ #if REX_PLATFORM_LINUX && !REX_PLATFORM_SWITCH
+ #include <dlfcn.h>
+ #endif
++#include <rex/system/arm64_salta.h>
+ #include <rex/system/mmio_handler.h>
+ #include <rex/types.h>
+ 
+@@ -29,6 +32,9 @@
+ #include <windows.h>
+ #endif
+ 
++REXCVAR_DEFINE_INT32(guest_bad_access_tolerated, 20000, "Memory",
++                     "How many guest accesses to unmapped memory are skipped (reads give 0) before one ends the game; 0 = none");
++
+ namespace {
+ // " (module.exe+0xRVA)" for a host code address, so a crash under ASLR can be symbolized afterwards
+ // (llvm-symbolizer --obj=module.exe 0x<preferred base + RVA>). Empty where the platform has no lookup.
+@@ -417,6 +423,59 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+   }
+   void* fault_host_address = reinterpret_cast<void*>(ex->fault_address());
+ 
++  // The Crew NX: a guest access to unmapped memory that nobody handles (the game itself reads objects that another
++  // of its threads has just freed) is skipped instead of ending the game: a read gives 0 and a write is lost. The
++  // limit is there so that a loop fed by zeros ends with a report instead of hanging.
++  const auto skip_bad_access = [&]() -> bool {
++    static std::atomic<int32_t> skipped{0};
++    const int32_t n = skipped.fetch_add(1, std::memory_order_relaxed);
++    if (n >= REXCVAR_GET(guest_bad_access_tolerated)) {
++      return false;
++    }
++#if REX_ARCH_ARM64
++    Arm64Access access;
++    if (!DecodeArm64Access(*reinterpret_cast<const uint32_t*>(ex->pc()), access)) {
++      return false;
++    }
++    uint64_t base_address = 0;
++    if (access.writeback) {
++      if (access.base == 31) {
++        return false;  // the host stack is never guest memory
++      }
++      base_address = ex->thread_context()->x[access.base] + int64_t(access.writeback_offset);
++    }
++    if (access.is_load) {
++      for (const int reg : {access.rt, access.rt2}) {
++        if (reg < 0) {
++          continue;
++        }
++        if (access.vector) {
++          ex->ModifyVRegister(uint32_t(reg)) = {};
++        } else if (reg != 31) {
++          ex->ModifyXRegister(uint32_t(reg)) = 0;
++        }
++      }
++    }
++    if (access.writeback) {
++      ex->ModifyXRegister(uint32_t(access.base)) = base_address;
++    }
++    ex->set_resume_pc(ex->pc() + 4);
++#else
++    DecodedLoadStore access;
++    if (!TryDecodeLoadStore(reinterpret_cast<const uint8_t*>(ex->pc()), access)) {
++      return false;
++    }
++    if (access.is_load) {
++      ex->ModifyIntRegister(access.value_reg) = 0;
++    }
++    ex->set_resume_pc(ex->pc() + access.length);
++#endif
++    if (n < 20 || n % 1000 == 0) {
++      REXSYS_WARN("Guest {} of unmapped memory skipped (number {})", is_write ? "write" : "read", n + 1);
++    }
++    return true;
++  };
++
+   // Access violations are pretty rare, so we can do a linear search here.
+   // Only check if in the virtual range, as we only support virtual ranges.
+   const MMIORange* range = nullptr;
+@@ -456,6 +515,9 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+       memory::QueryProtect(fault_host_address, unhandled_length, unhandled_access);
+       const bool handled = unhandled_access != memory::PageAccess::kNoAccess &&
+                            (!is_write || unhandled_access != memory::PageAccess::kReadOnly);
++      if (!handled && unhandled_access == memory::PageAccess::kNoAccess && skip_bad_access()) {
++        return true;
++      }
+       if (!handled) {
+         // Where the faulting access was, as a library and offset to
+         // symbolize: the guest link register only names the last guest
+@@ -492,6 +554,9 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+     if (access_violation_callback_) {
+       const bool handled = access_violation_callback_(
+           std::move(lock), access_violation_callback_context_, fault_host_address, is_write);
++      if (!handled && cur_access == memory::PageAccess::kNoAccess && skip_bad_access()) {
++        return true;
++      }
+       if (!handled) {
+         REXLOG_ERROR("Unhandled guest access violation at host PC {:p}{}",
+                      reinterpret_cast<const void*>(ex->pc()), DescribeHostCode(ex->pc()));
+diff --git a/src/system/util/object_table.cpp b/src/system/util/object_table.cpp
+index b43b6c0..038ea2d 100644
+--- a/src/system/util/object_table.cpp
++++ b/src/system/util/object_table.cpp
+@@ -10,7 +10,10 @@
+  */
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstring>
++#include <new>
++#include <thread>
+ 
+ #include <rex/logging.h>
+ #include <rex/stream.h>
+@@ -20,6 +23,31 @@
+ 
+ namespace rex::system::util {
+ 
++namespace {
++inline void CpuRelax() {
++#if defined(__aarch64__)
++  __asm__ __volatile__("yield");
++#elif defined(__x86_64__) || defined(_M_X64)
++  __builtin_ia32_pause();
++#endif
++}
++}  // namespace
++
++void ObjectTable::EntryLock::Contended() {
++  // The holder only runs a few instructions. If it takes longer it was preempted: sleeping lets it finish even when
++  // its priority is lower than this thread's.
++  for (uint32_t n = 0;; ++n) {
++    if (!entry_.lock.load(std::memory_order_relaxed) && !entry_.lock.exchange(1, std::memory_order_acquire)) {
++      return;
++    }
++    if (n < 256) {
++      CpuRelax();
++    } else {
++      std::this_thread::sleep_for(std::chrono::microseconds(20));
++    }
++  }
++}
++
+ ObjectTable::ObjectTable() {}
+ 
+ ObjectTable::~ObjectTable() {
+@@ -30,8 +58,9 @@ void ObjectTable::Reset() {
+   auto global_lock = global_critical_region_.Acquire();
+ 
+   // Release all objects.
+-  for (uint32_t n = 0; n < table_capacity_; n++) {
+-    ObjectTableEntry& entry = table_[n];
++  const uint32_t capacity = table_capacity_;
++  for (uint32_t n = 0; n < capacity; n++) {
++    ObjectTableEntry& entry = Entry(n);
+     if (entry.object) {
+       entry.object->Release();
+     }
+@@ -39,8 +68,9 @@ void ObjectTable::Reset() {
+ 
+   table_capacity_ = 0;
+   last_free_entry_ = 0;
+-  free(table_);
+-  table_ = nullptr;
++  for (auto& block : blocks_) {
++    delete[] block.exchange(nullptr);
++  }
+ }
+ 
+ X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot) {
+@@ -48,7 +78,7 @@ X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot) {
+   uint32_t slot = last_free_entry_;
+   uint32_t scan_count = 0;
+   while (scan_count < table_capacity_) {
+-    ObjectTableEntry& entry = table_[slot];
++    ObjectTableEntry& entry = Entry(slot);
+     if (!entry.object) {
+       *out_slot = slot;
+       return X_STATUS_SUCCESS;
+@@ -63,7 +93,7 @@ X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot) {
+   }
+ 
+   // Table out of slots, expand.
+-  uint32_t new_table_capacity = std::max(16 * 1024u, table_capacity_ * 2);
++  uint32_t new_table_capacity = std::max(16 * 1024u, table_capacity_.load() * 2);
+   if (!Resize(new_table_capacity)) {
+     return X_STATUS_NO_MEMORY;
+   }
+@@ -76,22 +106,25 @@ X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot) {
+ }
+ 
+ bool ObjectTable::Resize(uint32_t new_capacity) {
+-  uint32_t new_size = new_capacity * sizeof(ObjectTableEntry);
+-  uint32_t old_size = table_capacity_ * sizeof(ObjectTableEntry);
+-  auto new_table = reinterpret_cast<ObjectTableEntry*>(realloc(table_, new_size));
+-  if (!new_table) {
++  const uint32_t capacity = table_capacity_;
++  const uint32_t blocks = (new_capacity + kBlockEntries - 1) / kBlockEntries;
++  if (blocks > kMaxBlocks) {
++    REXSYS_ERROR("Object table: no room for {} handles", new_capacity);
+     return false;
+   }
+-
+-  // Zero out new entries.
+-  if (new_size > old_size) {
+-    std::memset(reinterpret_cast<uint8_t*>(new_table) + old_size, 0, new_size - old_size);
++  for (uint32_t i = 0; i < blocks; ++i) {
++    if (!blocks_[i].load(std::memory_order_relaxed)) {
++      auto* const block = new (std::nothrow) ObjectTableEntry[kBlockEntries];
++      if (!block) {
++        return false;
++      }
++      blocks_[i].store(block, std::memory_order_release);
++    }
++  }
++  if (blocks * kBlockEntries > capacity) {
++    last_free_entry_ = capacity;
++    table_capacity_.store(blocks * kBlockEntries, std::memory_order_release);
+   }
+-
+-  last_free_entry_ = table_capacity_;
+-  table_capacity_ = new_capacity;
+-  table_ = new_table;
+-
+   return true;
+ }
+ 
+@@ -108,14 +141,15 @@ X_STATUS ObjectTable::AddHandle(XObject* object, X_HANDLE* out_handle) {
+ 
+     // Stash.
+     if (XSUCCEEDED(result)) {
+-      ObjectTableEntry& entry = table_[slot];
+-      entry.object = object;
+-      entry.handle_ref_count = 1;
+       handle = XObject::kHandleBase + (slot << 2);
+       object->handles().push_back(handle);
+ 
+       // Retain so long as the object is in the table.
+       object->Retain();
++      ObjectTableEntry& entry = Entry(slot);
++      const EntryLock lock(entry);
++      entry.object = object;
++      entry.handle_ref_count = 1;
+ 
+       REXSYS_NOISY_DEBUG("Added handle:{:08X} for {}", handle, typeid(*object).name());
+     }
+@@ -146,28 +180,42 @@ X_STATUS ObjectTable::DuplicateHandle(X_HANDLE handle, X_HANDLE* out_handle) {
+ }
+ 
+ X_STATUS ObjectTable::RetainHandle(X_HANDLE handle) {
+-  auto global_lock = global_critical_region_.Acquire();
+-
+   ObjectTableEntry* entry = LookupTable(handle);
+   if (!entry) {
+     return X_STATUS_INVALID_HANDLE;
+   }
+ 
++  const EntryLock lock(*entry);
+   entry->handle_ref_count++;
+   return X_STATUS_SUCCESS;
+ }
+ 
+ X_STATUS ObjectTable::ReleaseHandle(X_HANDLE handle) {
+-  auto global_lock = global_critical_region_.Acquire();
+-
+   ObjectTableEntry* entry = LookupTable(handle);
+   if (!entry) {
+     return X_STATUS_INVALID_HANDLE;
+   }
+ 
+-  if (--entry->handle_ref_count == 0) {
+-    // No more references. Remove it from the table.
+-    return RemoveHandle(handle);
++  {
++    const EntryLock lock(*entry);
++    if (entry->handle_ref_count > 1) {
++      --entry->handle_ref_count;
++      return X_STATUS_SUCCESS;
++    }
++  }
++  // It looks like the last reference: decided again with the global region held, as every removal.
++  auto global_lock = global_critical_region_.Acquire();
++  XObject* object = nullptr;
++  {
++    const EntryLock lock(*entry);
++    if (--entry->handle_ref_count == 0) {
++      // No more references. Remove it from the table.
++      object = entry->object;
++      entry->object = nullptr;
++    }
++  }
++  if (object) {
++    FinishRemoval(TranslateHandle(handle), object);
+   }
+ 
+   // FIXME: Return a status code telling the caller it wasn't released
+@@ -183,37 +231,45 @@ X_STATUS ObjectTable::RemoveHandle(X_HANDLE handle) {
+     return X_STATUS_INVALID_HANDLE;
+   }
+ 
+-  // The global lock first: the entry pointer stays valid only while it is
+-  // held (Resize moves the table).
+   auto global_lock = global_critical_region_.Acquire();
+   ObjectTableEntry* entry = LookupTable(handle);
+   if (!entry) {
+     return X_STATUS_INVALID_HANDLE;
+   }
+ 
+-  if (entry->object) {
+-    auto object = entry->object;
+-    entry->object = nullptr;
+-    assert_zero(entry->handle_ref_count);
+-    entry->handle_ref_count = 0;
+-
+-    // Walk the object's handles and remove this one.
+-    auto handle_entry = std::find(object->handles().begin(), object->handles().end(), handle);
+-    if (handle_entry != object->handles().end()) {
+-      object->handles().erase(handle_entry);
++  XObject* object = nullptr;
++  {
++    const EntryLock lock(*entry);
++    object = entry->object;
++    if (object) {
++      entry->object = nullptr;
++      assert_zero(entry->handle_ref_count);
++      entry->handle_ref_count = 0;
+     }
++  }
++  if (object) {
++    FinishRemoval(handle, object);
++  }
+ 
+-    REXSYS_NOISY_DEBUG("Removed handle:{:08X} for {}", handle, typeid(*object).name());
++  return X_STATUS_SUCCESS;
++}
+ 
+-    // Remove object name from mapping to prevent naming collision.
+-    if (!object->name().empty()) {
+-      RemoveNameMapping(object->name());
+-    }
+-    // Release now that the object has been removed from the table.
+-    object->Release();
++// What is left once the entry is empty. With the global region held, not the entry's lock: the object may be destroyed here.
++void ObjectTable::FinishRemoval(X_HANDLE handle, XObject* object) {
++  // Walk the object's handles and remove this one.
++  auto handle_entry = std::find(object->handles().begin(), object->handles().end(), handle);
++  if (handle_entry != object->handles().end()) {
++    object->handles().erase(handle_entry);
+   }
+ 
+-  return X_STATUS_SUCCESS;
++  REXSYS_NOISY_DEBUG("Removed handle:{:08X} for {}", handle, typeid(*object).name());
++
++  // Remove object name from mapping to prevent naming collision.
++  if (!object->name().empty()) {
++    RemoveNameMapping(object->name());
++  }
++  // Release now that the object has been removed from the table.
++  object->Release();
+ }
+ 
+ std::vector<object_ref<XObject>> ObjectTable::GetAllObjects() {
+@@ -221,7 +277,7 @@ std::vector<object_ref<XObject>> ObjectTable::GetAllObjects() {
+   std::vector<object_ref<XObject>> results;
+ 
+   for (uint32_t slot = 0; slot < table_capacity_; slot++) {
+-    auto& entry = table_[slot];
++    auto& entry = Entry(slot);
+     if (entry.object && std::find(results.begin(), results.end(), entry.object) == results.end()) {
+       entry.object->Retain();
+       results.push_back(object_ref<XObject>(entry.object));
+@@ -234,12 +290,18 @@ std::vector<object_ref<XObject>> ObjectTable::GetAllObjects() {
+ void ObjectTable::PurgeAllObjects() {
+   auto lock = global_critical_region_.Acquire();
+   for (uint32_t slot = 0; slot < table_capacity_; slot++) {
+-    auto& entry = table_[slot];
+-    if (entry.object && !entry.object->is_host_object()) {
+-      entry.handle_ref_count = 0;
+-      entry.object->Release();
+-
+-      entry.object = nullptr;
++    auto& entry = Entry(slot);
++    XObject* object = nullptr;
++    {
++      const EntryLock lock(entry);
++      if (entry.object && !entry.object->is_host_object()) {
++        entry.handle_ref_count = 0;
++        object = entry.object;
++        entry.object = nullptr;
++      }
++    }
++    if (object) {
++      object->Release();
+     }
+   }
+ }
+@@ -250,12 +312,10 @@ ObjectTable::ObjectTableEntry* ObjectTable::LookupTable(X_HANDLE handle) {
+     return nullptr;
+   }
+ 
+-  auto global_lock = global_critical_region_.Acquire();
+-
+   // Lower 2 bits are ignored.
+   uint32_t slot = GetHandleSlot(handle);
+-  if (slot < table_capacity_) {
+-    return &table_[slot];
++  if (slot < table_capacity_.load(std::memory_order_acquire)) {
++    return &Entry(slot);
+   }
+ 
+   return nullptr;
+@@ -270,43 +330,24 @@ object_ref<XObject> ObjectTable::LookupObject<XObject>(X_HANDLE handle) {
+ }
+ 
+ XObject* ObjectTable::LookupObject(X_HANDLE handle, bool already_locked) {
+-  handle = TranslateHandle(handle);
+-  if (!handle) {
++  (void)already_locked;
++  ObjectTableEntry* const entry = LookupTable(handle);
++  if (!entry) {
+     return nullptr;
+   }
+-
+-  XObject* object = nullptr;
+-  if (!already_locked) {
+-    global_critical_region_.LockCounted(rex::thread::LockSource::kObjectLookup);
+-  }
+-
+-  // Lower 2 bits are ignored.
+-  uint32_t slot = GetHandleSlot(handle);
+-
+-  // Verify slot.
+-  if (slot < table_capacity_) {
+-    ObjectTableEntry& entry = table_[slot];
+-    if (entry.object) {
+-      object = entry.object;
+-    }
+-  }
+-
+-  // Retain the object pointer.
++  // The table's own reference keeps the object alive while its entry is locked.
++  const EntryLock lock(*entry);
++  XObject* const object = entry->object;
+   if (object) {
+     object->Retain();
+   }
+-
+-  if (!already_locked) {
+-    global_critical_region_.mutex().unlock();
+-  }
+-
+   return object;
+ }
+ 
+ void ObjectTable::GetObjectsByType(XObject::Type type, std::vector<object_ref<XObject>>* results) {
+   auto global_lock = global_critical_region_.Acquire();
+   for (uint32_t slot = 0; slot < table_capacity_; ++slot) {
+-    auto& entry = table_[slot];
++    auto& entry = Entry(slot);
+     if (entry.object) {
+       if (entry.object->type() == type) {
+         entry.object->Retain();
+@@ -376,9 +417,9 @@ X_STATUS ObjectTable::GetObjectByName(const std::string_view name, X_HANDLE* out
+ }
+ 
+ bool ObjectTable::Save(stream::ByteStream* stream) {
+-  stream->Write<uint32_t>(table_capacity_);
++  stream->Write<uint32_t>(table_capacity_.load());
+   for (uint32_t i = 0; i < table_capacity_; i++) {
+-    auto& entry = table_[i];
++    auto& entry = Entry(i);
+     stream->Write<int32_t>(entry.handle_ref_count);
+   }
+ 
+@@ -388,7 +429,7 @@ bool ObjectTable::Save(stream::ByteStream* stream) {
+ bool ObjectTable::Restore(stream::ByteStream* stream) {
+   Resize(stream->Read<uint32_t>());
+   for (uint32_t i = 0; i < table_capacity_; i++) {
+-    auto& entry = table_[i];
++    auto& entry = Entry(i);
+     // entry.object = nullptr;
+     entry.handle_ref_count = stream->Read<int32_t>();
+   }
+@@ -401,7 +442,7 @@ X_STATUS ObjectTable::RestoreHandle(X_HANDLE handle, XObject* object) {
+   assert_true(table_capacity_ > slot);
+ 
+   if (table_capacity_ > slot) {
+-    auto& entry = table_[slot];
++    auto& entry = Entry(slot);
+     entry.object = object;
+     object->Retain();
+   }
 diff --git a/src/system/xfile.cpp b/src/system/xfile.cpp
 index 49e374a..8d6621f 100644
 --- a/src/system/xfile.cpp
@@ -1509,8 +2307,33 @@ index 9b7b913..fc6463d 100644
  }
  
  bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
+diff --git a/src/system/xobject.cpp b/src/system/xobject.cpp
+index 90f2dfa..0accbe1 100644
+--- a/src/system/xobject.cpp
++++ b/src/system/xobject.cpp
+@@ -370,11 +370,18 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
+   // We identify this by setting wait_list_flink to a magic value. When set,
+   // wait_list_blink will hold a handle to our object.
+ 
++  auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
++
++  // the-crew-nx: already initialized (almost every call). StashHandle writes the handle before the signature, so
++  // seeing the signature is enough to use the handle without the global region.
++  if (header->wait_list_flink == kXObjSignature) {
++    std::atomic_thread_fence(std::memory_order_acquire);
++    return kernel_state->object_table()->LookupObject<XObject>(header->wait_list_blink);
++  }
++
+   auto global_lock =
+       rex::thread::global_critical_region::AcquireDirect(rex::thread::LockSource::kNativeObject);
+ 
+-  auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
+-
+   if (as_type == -1) {
+     as_type = header->type;
+   }
 diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
-index ee8ff6a..673080d 100644
+index ee8ff6a..86de84a 100644
 --- a/src/system/xthread.cpp
 +++ b/src/system/xthread.cpp
 @@ -62,6 +62,7 @@ REXCVAR_DEFINE_STRING(switch_guest_priority_entries, "", "Switch",
@@ -1534,7 +2357,25 @@ index ee8ff6a..673080d 100644
  REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
                      "Ignores game-specified thread affinities");
  
-@@ -560,21 +567,29 @@ namespace {
+@@ -135,8 +142,17 @@ thread_local uint8_t t_guest_kind = 0;
+ }  // namespace
+ #endif
+ 
++REXCVAR_DEFINE_INT32(guest_thread_host_stack_kb, 16384, "Kernel",
++                     "Host stack of each guest thread, in KB. The guest's own stack is in guest memory: this one only holds "
++                     "the recompiled functions' frames (The Crew: 41 KB at most). The SDK's threads get 4 MB or this, the larger");
++
+ namespace rex::system {
+ 
++static size_t HostStackBytes(bool guest) {
++  const size_t bytes = size_t(std::clamp(REXCVAR_GET(guest_thread_host_stack_kb), 256, 16384)) << 10;
++  return guest ? bytes : std::max<size_t>(bytes, size_t(4) << 20);
++}
++
+ // sa2-nx (2026-10-20): RexSetGuestThreadCoreLayout's layout applied by the calling thread to itself, once per layout
+ // (a guest thread's own svcSetThreadCoreMask: it never waits for another thread). Called at every guest wait.
+ void ApplyGuestCoreLayoutAtWait() {
+@@ -560,21 +576,29 @@ namespace {
  // the GPU and the kernel's own workers. This is the scheme MarathonRecomp-NX
  // ships with. Host threads are told apart by the name their owner gives them
  // before Create().
@@ -1570,9 +2411,12 @@ index ee8ff6a..673080d 100644
  }
  
  // switch_audio_avoid_core: an audio thread (by name) leaves that core; anything else is unchanged.
-@@ -711,7 +726,16 @@ X_STATUS XThread::Create() {
+@@ -709,9 +733,18 @@ X_STATUS XThread::Create() {
+   RetainHandle();
+ 
    rex::thread::Thread::CreationParameters params;
-   params.stack_size = 16_MiB;  // Allocate a big host stack.
+-  params.stack_size = 16_MiB;  // Allocate a big host stack.
++  params.stack_size = HostStackBytes(guest_thread_);
    params.create_suspended = true;
 -  thread_ = rex::thread::Thread::Create(params, [this]() {
 +  uint32_t real_entry = creation_params_.start_address, real_argument = creation_params_.start_context;
@@ -1588,7 +2432,7 @@ index ee8ff6a..673080d 100644
      rex::initialize_seh_thread();
  #if REX_PLATFORM_SWITCH
      RexSwitchSetCurrentThreadPriority(SwitchPriorityFor(guest_thread_, thread_name_));
-@@ -728,8 +752,11 @@ X_STATUS XThread::Create() {
+@@ -728,8 +761,11 @@ X_STATUS XThread::Create() {
      } else {
        AvoidCoreForAudio(thread_name_);
      }
@@ -1602,7 +2446,7 @@ index ee8ff6a..673080d 100644
      }
      // sa2-nx (2026-10-20): known to the pthread layer by its kernel handle, so another thread can set its cores
      // (RexSetGuestThreadCoreLayout: the registry was empty, and setting another thread's mask failed quietly).
-@@ -782,15 +809,15 @@ X_STATUS XThread::Create() {
+@@ -782,15 +818,15 @@ X_STATUS XThread::Create() {
    // and maps to the generated function, and log how the title created them.
    if (thread_name_.empty()) {
      if (guest_thread_) {
@@ -1621,6 +2465,15 @@ index ee8ff6a..673080d 100644
          creation_params_.xapi_thread_startup, creation_params_.stack_size,
          creation_params_.creation_flags, cpu_index);
    }
+@@ -1803,7 +1839,7 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state, stream::ByteStre
+ 
+     rex::thread::Thread::CreationParameters params;
+     params.create_suspended = true;  // Not done restoring yet.
+-    params.stack_size = 16_MiB;
++    params.stack_size = HostStackBytes(state.is_running);
+     thread->thread_ = rex::thread::Thread::Create(params, [thread, state]() {
+       // Set thread ID override. This is used by logging.
+       rex::thread::set_current_thread_id(thread->handle());
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
 index 67d74ff..60fb0f3 100644
 --- a/src/ui/rex_app.cpp
@@ -1634,10 +2487,18 @@ index 67d74ff..60fb0f3 100644
    rex::FlushLogging();
  #if REX_PLATFORM_SWITCH
 diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
-index 3f96915..11099cf 100644
+index 3f96915..0ca7aba 100644
 --- a/src/ui/switch_perf.cpp
 +++ b/src/ui/switch_perf.cpp
-@@ -55,6 +55,19 @@
+@@ -44,6 +44,7 @@
+ #include <cinttypes>
+ #include <cstdio>
+ #include <cstring>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -55,6 +56,19 @@
  
  #include <string_view>
  
@@ -1657,7 +2518,46 @@ index 3f96915..11099cf 100644
  // The cvar registry, by name only (rex/cvar.h needs include paths this file is not built with).
  namespace rex::cvar {
  std::string GetFlagByName(std::string_view name);
-@@ -307,6 +320,71 @@ void Unregister(Handle h) {
+@@ -123,6 +137,8 @@ std::string ReportPath() {
+ struct Slot {
+   std::atomic<u32> handle{0};
+   char name[32]{};
++  std::atomic<const u64*> stack{nullptr};  // lowest address; null: not a thread made here, or gone
++  size_t stack_bytes = 0;
+   // Only the profiler thread touches these:
+   u32 seen = 0;
+   u64 last_ticks = 0;
+@@ -280,7 +296,9 @@ void LimitOfMapping(u64* used_mb, u64* cap_mb, u64* process_mb, u64* total_mb) {
+ u64 g_base = 0, g_text_lo = 0, g_text_hi = 0;
+ Thread g_thread;
+ 
+-void Register(Handle h) {
++std::mutex g_stacks_mutex;  // a stack is not unmapped while RexSwitchStackUse reads it
++
++void Register(Handle h, const void* stack = nullptr, size_t stack_bytes = 0) {
+   if (!h) {
+     return;
+   }
+@@ -288,6 +306,8 @@ void Register(Handle h) {
+     u32 expected = 0;
+     if (s.handle.compare_exchange_strong(expected, h)) {
+       s.name[0] = 0;
++      s.stack_bytes = stack_bytes;
++      s.stack.store(static_cast<const u64*>(stack), std::memory_order_release);
+       return;
+     }
+   }
+@@ -297,7 +317,9 @@ void Unregister(Handle h) {
+   if (!h) {
+     return;
+   }
++  const std::lock_guard<std::mutex> lock(g_stacks_mutex);
+   for (auto& s : g_slots) {
++    if (s.handle.load() == h) s.stack.store(nullptr);
+     u32 expected = h;
+     if (s.handle.compare_exchange_strong(expected, 0)) {
+       return;
+@@ -307,6 +329,71 @@ void Unregister(Handle h) {
  
  bool InText(u64 addr) { return addr >= g_text_lo && addr < g_text_hi; }
  
@@ -1729,7 +2629,7 @@ index 3f96915..11099cf 100644
  void PrintAddr(FILE* f, u64 addr) {
    if (InText(addr)) {
      std::fprintf(f, "image+0x%" PRIx64, addr - g_base);
-@@ -1029,9 +1107,14 @@ void ProfilerMain(void*) {
+@@ -1029,9 +1116,14 @@ void ProfilerMain(void*) {
    size_t rr = 0;
    size_t mode_index = 0;
    while (true) {
@@ -1747,3 +2647,51 @@ index 3f96915..11099cf 100644
        const size_t idx = rr;
        rr = (rr + 1) % kMaxThreads;
        Slot& s = g_slots[idx];
+@@ -1120,7 +1212,7 @@ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_m
+                            size_t stack_sz, int prio, int cpuid) {
+   const Result rc = __real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid);
+   if (R_SUCCEEDED(rc) && t) {
+-    Register(t->handle);
++    Register(t->handle, t->stack_mirror, t->stack_sz);
+   }
+   return rc;
+ }
+@@ -1294,6 +1386,38 @@ bool RexSwitchPerfSkip(unsigned bit) {
+   return (g_skip_mask.load(std::memory_order_relaxed) & bit) != 0;
+ }
+ 
++/*
++ * the-crew-nx: how much stack each thread has ever used (from its top down to the lowest word that is not 0), the deepest
++ * first: "name used/size KB". Memory the heap had given to something else before can count as used: an upper bound.
++ */
++void RexSwitchStackUse(char* out, size_t out_len, unsigned count) {
++  struct Use {
++    char name[32];
++    size_t used, size;
++  };
++  std::vector<Use> uses;
++  {
++    const std::lock_guard<std::mutex> lock(g_stacks_mutex);
++    for (auto& s : g_slots) {
++      const u64* const low = s.stack.load(std::memory_order_acquire);
++      if (!low || !s.handle.load()) continue;
++      const size_t words = s.stack_bytes / 8;
++      size_t i = 0;
++      while (i < words && !low[i]) ++i;
++      Use u{{}, (words - i) * 8, s.stack_bytes};
++      std::memcpy(u.name, s.name, sizeof(u.name) - 1);
++      uses.push_back(u);
++    }
++  }
++  std::sort(uses.begin(), uses.end(), [](const Use& a, const Use& b) { return a.used > b.used; });
++  size_t at = 0;
++  for (size_t i = 0; i < uses.size() && i < count && at + 1 < out_len; ++i) {
++    const int n = std::snprintf(out + at, out_len - at, "%s%s %zu/%zu KB", i ? "; " : "", uses[i].name, uses[i].used >> 10, uses[i].size >> 10);
++    if (n < 0) break;
++    at += size_t(n);
++  }
++}
++
+ void RexSwitchPerfSetThreadName(u32 handle, const char* name) {
+   if (!handle || !name) {
+     return;

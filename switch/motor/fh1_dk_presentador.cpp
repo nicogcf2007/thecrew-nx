@@ -393,7 +393,10 @@ class PresentadorDeko3d final : public Presenter {
       const float y1 = 1 - float(flujo.output_y + int32_t(salida_alto)) / float(alto) * 2;
       const float u1 = float(propiedades.frontbuffer_width) / float(s.ancho);
       const float v1 = float(propiedades.frontbuffer_height) / float(s.alto);
-      const float datos[8] = {x0, y0, x1, y1, 0, 0, u1, v1};
+      // the-crew-nx: an output as tall as the screen and wider (kAnchoHud) goes pixel for pixel, its sides out of it.
+      const bool a_medida = cubre_todo && propiedades.frontbuffer_height == alto && propiedades.frontbuffer_width > ancho;
+      const float u0 = a_medida ? float((propiedades.frontbuffer_width - ancho) / 2) / float(s.ancho) : 0.0f;
+      const float datos[8] = {x0, y0, x1, y1, u0, 0, u1 - u0, v1};
       const Subida ubo = nucleo_.Reservar(sizeof(datos), DK_UNIFORM_BUF_ALIGNMENT);
       if (ubo) {
         std::memcpy(ubo.cpu, datos, sizeof(datos));

@@ -62,6 +62,7 @@ python switch/herramientas/pasadas/comprueba_locales.py switch/app/generated-opt
 python switch/herramientas/pasadas/instancias.py switch/app/generated-opt           # the hand-written loop
 python switch/herramientas/carga_celdas.py switch/app/generated                     # more road pieces per frame while loading
 python switch/herramientas/carga_celdas.py switch/app/generated-opt
+python switch/herramientas/engancha.py switch/app/generated switch/app/generated-opt   # direct calls to the hooked functions
 ```
 
 The passes are FH1-nx's, except `espera_cuadro.py`, `comprueba_locales.py` and `instancias.py`. Two of them have changes:

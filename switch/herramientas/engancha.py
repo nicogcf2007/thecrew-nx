@@ -1,0 +1,17 @@
+"""El C++ generado llama directamente a la funcion original (__imp__sub_X), asi que un gancho de la app (sub_X) solo se ve en
+las llamadas por tabla. Aqui las llamadas directas a las funciones de la lista pasan por el gancho. Va al final, tras tras2.sh.
+Uso: engancha.py CARPETA...   (app/generated app/generated-opt)"""
+import re, sys, pathlib
+# Llamadas directas que tiene que haber: siguiente camara (camara.cpp), copia de un plano de video, su orden y BinkDoFrame (video.cpp),
+# obstaculos de la IA (guarida.cpp), sesion en linea (online.cpp)
+FUNCIONES = {'8270F468': 2, '8355CFF0': 4, '8355CE30': 1, '83A1EC08': 4, '83593AF8': 6, '824CEA00': 4}
+for carpeta in sys.argv[1:]:
+    hechas = dict.fromkeys(FUNCIONES, 0)
+    for f in sorted(pathlib.Path(carpeta).glob('thecrew_recomp.*.cpp')):
+        t = f.read_bytes(); n = t
+        for x in FUNCIONES:
+            n = re.sub(rb'(?<=\t)__imp__sub_' + x.encode() + rb'\(ctx, base\);', b'sub_' + x.encode() + b'(ctx, base);', n)
+            hechas[x] += len(re.findall(rb'\tsub_' + x.encode() + rb'\(ctx, base\);', n))
+        if n != t: f.write_bytes(n); print(f)
+    assert hechas == FUNCIONES, (carpeta, hechas)
+    print(carpeta, 'bien')

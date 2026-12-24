@@ -15,9 +15,16 @@ switch_guest_priority_entries = "83243AE8:38"
 
 # El juego relee sin parar los mismos trozos pequenos (sonidos): que salgan de la memoria y no de la tarjeta
 sa2_io_ranges_min_kb = 1
-sa2_io_ranges_mb = 128
-# Archivos enteros en la memoria que sobra (unos 2 GB), por orden: al cerrar el mapa el juego relee el mundo entero
-sa2_io_store_files = "gui.dat,global.dat,global_db.dat,localization.dat,world.dat,citycentralplains2.dat,citycentralplains.dat,centralplains.dat,midatlantic.dat,greatcanyon.dat,cityfarwest.dat,citynewengland.dat,citysouthatlantic.dat,citysouthpacific.dat,northpacific.dat,southatlantic.dat,southpacific.dat,newengland.dat,farwest.dat,deepsouth.dat,rockies.dat,global_sounds.dat,vehicles_sounds.dat,startchunk_sounds.dat,common.dat,startchunk.dat"
+sa2_io_ranges_mb = 64
+# La pila de cada hilo del juego en la consola: usan 41 KB como mucho y son 48 hilos (con 16 MB se iban 850 MB)
+guest_thread_host_stack_kb = 1024
+# Archivos enteros en la memoria que sobra, por orden: al cerrar el mapa el juego relee el mundo entero. Siempre quedan
+# sa2_io_store_margin_mb libres para lo que crece despues (en la prueba 8 fueron unos 760 MB en 12 minutos)
+sa2_io_store_margin_mb = 800
+# Los de detras del | se abren al arrancar, antes que los del mundo: ademas dejan sitio para ellos (suman 390 MB, y al arrancar aun falta memoria grafica por pedir). En la prueba 8
+# el mundo se quedo sin sitio y cada cierre del mapa lo releia de la tarjeta
+sa2_io_store_reserve_mb = 600
+sa2_io_store_files = "gui.dat,global.dat,global_db.dat,localization.dat,world.dat,citycentralplains2.dat,citycentralplains.dat,centralplains.dat,midatlantic.dat,greatcanyon.dat,cityfarwest.dat,citynewengland.dat,citysouthatlantic.dat,citysouthpacific.dat,northpacific.dat,southatlantic.dat,southpacific.dat,newengland.dat,farwest.dat,deepsouth.dat,rockies.dat,global_sounds.dat|vehicles_sounds.dat,startchunk_sounds.dat,common.dat,startchunk.dat"
 sa2_io_store_mb = 1300
 
 # "deko3d": motor grafico (switch/motor). "null": prueba sin imagen, solo procesador

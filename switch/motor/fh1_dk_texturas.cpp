@@ -765,9 +765,12 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   const uint64_t clave = HuellaCorta(claves, sizeof(claves));
 #endif
   const uint64_t hash_textura = decltype(cache_texturas_)::HashDe(clave);
+  // The Crew: its linear 8-bit textures are Scaleform's glyph caches, where new letters are written in place. Checked every
+  // frame: with the back-off a letter could take up to 39 frames to show.
+  const bool cambiante = formato_fetch == uint32_t(xenos::TextureFormat::k_8) && !((f[0] >> 31) & 0x1);
   if (!cubo || !puede_ser_resuelta) {
     if (TexturaDk* rapida = cache_texturas_.Buscar(clave, hash_textura);
-        rapida && rapida->imagen.viva &&
+        rapida && rapida->imagen.viva && (!cambiante || rapida->fotograma == fotograma_) &&
         ((forzar && rapida->validado_entero_fotograma == fotograma_) ||
          (!forzar && (rapida->fotograma == fotograma_ ||
                       (rapida->con_contenido && fotograma_ < rapida->siguiente))))) [[likely]] {
@@ -1246,7 +1249,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
     prueba(textura.validado_entero_fotograma == fotograma_);
     return listo();  // already checked this frame (whole when the caller forces freshness)
   }
-  if (!forzar && textura.con_contenido && fotograma_ < textura.siguiente) {
+  if (!forzar && !cambiante && textura.con_contenido && fotograma_ < textura.siguiente) {
     prueba(false);
     return listo();
   }
@@ -1291,7 +1294,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
       // Proven-immutable large BC textures back off up to intervalo_max_huellas_ (default 64, jittered 0..15);
       // dynamic or small/uncompressed textures stay capped at 32 (jittered 0..7).
       auto sin_cambios = [&] {
-        if (forzar) {
+        if (forzar || cambiante) {
           // HUD/UI texture: rechecked whole next frame too.
           textura.intervalo = 1;
           textura.siguiente = fotograma_ + 1;
@@ -1309,7 +1312,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
       // FH1-nx: only large textures (>= 64 KB, excluding dynamic/streamed small BC buffers that rotate in place)
       // use guarded sampled rechecks; any single mismatch marks that texture dynamic and isolates its address without
       // turning off global sampling for the thousands of immutable world textures.
-      const bool con_muestra = muestreo_huellas_ > 0 && !forzar && textura.con_contenido && !textura.dinamica &&
+      const bool con_muestra = muestreo_huellas_ > 0 && !forzar && !cambiante && textura.con_contenido && !textura.dinamica &&
                                textura.intervalo >= 4 && bytes_completa >= 65536 &&
                                bytes_de_muestra * 2 <= bytes_completa &&
                                (bases_sin_muestra_.empty() || !bases_sin_muestra_.count(uint32_t(base)));
@@ -1324,7 +1327,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
         fotograma_huellas_ = fotograma_;
         bytes_huella_fotograma_ = 0;
       }
-      if (!forzar && presupuesto_huellas_ && textura.con_contenido && textura.intervalo >= 8 &&
+      if (!forzar && !cambiante && presupuesto_huellas_ && textura.con_contenido && textura.intervalo >= 8 &&
           textura.aplazamientos < kAplazamientoMax && bytes_huella_fotograma_ > 0 &&
           bytes_huella_fotograma_ + bytes_huella > presupuesto_huellas_) {
         ++textura.aplazamientos;

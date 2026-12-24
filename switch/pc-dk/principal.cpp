@@ -47,8 +47,8 @@ namespace fh1::ajustes {
 Posproceso LeerPosproceso() { return {}; }
 uint64_t VersionPosproceso() { return 0; }
 bool AntialiasingFxaa() { return false; }
-bool AntialiasingSmaa() { return false; }
-ModoEscalado Escalado() { return ModoEscalado(0); }
+bool AntialiasingSmaa() { static const bool s = std::getenv("CREW_SMAA") != nullptr; return s; }
+ModoEscalado Escalado() { static const char* e = std::getenv("CREW_ESCALADO"); return ModoEscalado(e ? std::atoi(e) : 0); }
 float FsrNitidez() { return 1; }
 float FsrPlano() { return 0; }
 int ResplandorCielo() { return 0; }
