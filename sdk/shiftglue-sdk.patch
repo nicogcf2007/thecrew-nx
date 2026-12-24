@@ -452,10 +452,10 @@ index 4729e61..fc4d149 100644
    virtual void OnConfigurePaths(PathConfig& paths) { (void)paths; }
 diff --git a/include/rex/system/arm64_salta.h b/include/rex/system/arm64_salta.h
 new file mode 100644
-index 0000000..29f8103
+index 0000000..d52b653
 --- /dev/null
 +++ b/include/rex/system/arm64_salta.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,68 @@
 +/**
 + * The Crew NX: decodes any AArch64 load or store of general or vector registers just enough to skip it
 + * (which registers it would have written). Pure, so that the PC tests can check it against the assembler.
@@ -475,6 +475,14 @@ index 0000000..29f8103
 +  bool writeback;
 +  int32_t writeback_offset;
 +};
++
++/// The base register of a load or store exclusive (LDXR, LDAXR, STXR, STLXR and their pair, byte and halfword forms) or of
++/// an acquire / release one (LDAR, STLR); -1 if it is none of them or the base is SP.
++inline int Arm64ExclusiveBase(uint32_t i) {
++  if ((i & 0x3F000000) != 0x08000000) return -1;
++  const int base = int((i >> 5) & 31);
++  return base == 31 ? -1 : base;
++}
 +
 +inline bool DecodeArm64Access(uint32_t i, Arm64Access& out) {
 +  out = {};
@@ -1735,7 +1743,7 @@ index 59d3c25..a5a6929 100644
        "M3_TRACE indirect.unregistered target=0x{:08X} lr=0x{:08X} ctr=0x{:08X} "
        "r1=0x{:08X} r3=0x{:08X} r4=0x{:08X}",
 diff --git a/src/system/mmio_handler.cpp b/src/system/mmio_handler.cpp
-index 8443578..ceb6223 100644
+index 8443578..f2d59a1 100644
 --- a/src/system/mmio_handler.cpp
 +++ b/src/system/mmio_handler.cpp
 @@ -10,11 +10,13 @@
@@ -1770,7 +1778,7 @@ index 8443578..ceb6223 100644
  namespace {
  // " (module.exe+0xRVA)" for a host code address, so a crash under ASLR can be symbolized afterwards
  // (llvm-symbolizer --obj=module.exe 0x<preferred base + RVA>). Empty where the platform has no lookup.
-@@ -417,6 +423,59 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+@@ -417,6 +423,70 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
    }
    void* fault_host_address = reinterpret_cast<void*>(ex->fault_address());
  
@@ -1785,7 +1793,18 @@ index 8443578..ceb6223 100644
 +    }
 +#if REX_ARCH_ARM64
 +    Arm64Access access;
-+    if (!DecodeArm64Access(*reinterpret_cast<const uint32_t*>(ex->pc()), access)) {
++    const uint32_t instruction = *reinterpret_cast<const uint32_t*>(ex->pc());
++    if (const int atomic_base = Arm64ExclusiveBase(instruction); atomic_base >= 0) {
++      // lwarx / stwcx.: the load, the compare and the store have to agree, so the whole sequence goes to a word of ours
++      alignas(16) static uint8_t nowhere[16];
++      ex->ModifyXRegister(uint32_t(atomic_base)) = reinterpret_cast<uint64_t>(nowhere);
++      ex->set_resume_pc(ex->pc());
++      if (n < 20 || n % 1000 == 0) {
++        REXSYS_WARN("Guest atomic on unmapped memory sent nowhere (number {})", n + 1);
++      }
++      return true;
++    }
++    if (!DecodeArm64Access(instruction, access)) {
 +      return false;
 +    }
 +    uint64_t base_address = 0;
@@ -1830,7 +1849,7 @@ index 8443578..ceb6223 100644
    // Access violations are pretty rare, so we can do a linear search here.
    // Only check if in the virtual range, as we only support virtual ranges.
    const MMIORange* range = nullptr;
-@@ -456,6 +515,9 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+@@ -456,6 +526,9 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
        memory::QueryProtect(fault_host_address, unhandled_length, unhandled_access);
        const bool handled = unhandled_access != memory::PageAccess::kNoAccess &&
                             (!is_write || unhandled_access != memory::PageAccess::kReadOnly);
@@ -1840,7 +1859,7 @@ index 8443578..ceb6223 100644
        if (!handled) {
          // Where the faulting access was, as a library and offset to
          // symbolize: the guest link register only names the last guest
-@@ -492,6 +554,9 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+@@ -492,6 +565,9 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
      if (access_violation_callback_) {
        const bool handled = access_violation_callback_(
            std::move(lock), access_violation_callback_context_, fault_host_address, is_write);

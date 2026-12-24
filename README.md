@@ -45,6 +45,15 @@ Done and checked on the PC, not on the console yet:
 - **World files in memory.** The console had no room left for three of the files the map reads again every time it is closed
   (about 2,500 reads from the card). Room is now kept for them, out of what the thread stacks took.
 
+- **A crash in the headquarters' help page.** On the console the last version closed twice, at the same instruction, when that
+  page opened. The game turns each menu shape into triangles; a point left out of all of them keeps the colour number 0xFFFF,
+  and the game looks that number up in the colour list without checking its size, 512 KB past the end. It is harmless while
+  that memory is zero. Such points are now skipped (`switch/app/src/formas.cpp`). Forcing the fault on the PC closes the game
+  without the fix and not with it, and the function of the console build, run in an ARM emulator, no longer reads past the
+  list; the exact shape that failed on the console has not been reproduced.
+- **Bad reads by atomic instructions.** The guard that skips the game's reads of memory that does not exist could not skip the
+  exclusive ones (`ldaxr` and `stlxr`). They now run on a scratch buffer. Only the instruction decoder has been tested.
+
 Known problems:
 
 - Short freezes: 102 frames of 0.1 s or more in a 10-minute session, a few of 0.5 s and one of 1.7 s. None compiled a
@@ -126,7 +135,9 @@ apagado de la consola se congeló dos veces tras cerrarse el juego. Solo se ha p
 **Última versión, comprobada en el PC y pendiente de la consola:** HUD y textos nítidos, a 1280x720; el HUD ya no tarda en
 volver tras el mapa por las letras; vídeos sin bloques verdes ni negros; corregidas dos caídas al salir de la guarida; cámara
 interior con el botón de cambiar de cámara; menús de eventos sin cooperativo ni jugador contra jugador; el panel de Uplay ya no
-se abre solo al cargar la partida; y los archivos del mundo que el mapa relee al cerrarse, en memoria.
+se abre solo al cargar la partida; y los archivos del mundo que el mapa relee al cerrarse, en memoria. En la consola esa
+versión se cerraba al abrirse la ficha de ayuda del taller: el juego buscaba el color de un punto fuera de la lista. Está
+corregido y comprobado en el PC provocando el fallo; falta confirmarlo en la consola.
 
 Los pasos para compilar están en [docs/BUILD.md](docs/BUILD.md). Está basado en
 [FH1-nx](https://github.com/KazekiKitten/fh1-nx) (GPL-3.0), modificado para este juego; no es una versión oficial suya.

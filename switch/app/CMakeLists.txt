@@ -49,7 +49,7 @@ foreach(_par IN ITEMS switch:AJUSTES_FIJOS jugador:AJUSTES_JUGADOR)
 endforeach()
 configure_file(src/ajustes_incluidos.h.in "${CMAKE_CURRENT_BINARY_DIR}/ajustes/ajustes_incluidos.h" @ONLY)
 
-add_executable(thecrew WIN32 src/main.cpp src/prueba.cpp src/espera.cpp src/hilos.cpp src/pasadas.cpp src/mapa.cpp src/hud.cpp src/camara.cpp src/video.cpp src/guarida.cpp src/online.cpp src/muestra.cpp)
+add_executable(thecrew WIN32 src/main.cpp src/prueba.cpp src/espera.cpp src/hilos.cpp src/pasadas.cpp src/mapa.cpp src/hud.cpp src/camara.cpp src/video.cpp src/guarida.cpp src/online.cpp src/formas.cpp src/muestra.cpp)
 target_include_directories(thecrew PRIVATE src "${CREW_GENERADO}" "${CMAKE_CURRENT_BINARY_DIR}/ajustes" "${REXSDK_DIR}")
 target_link_libraries(thecrew PRIVATE thecrew_recomp rex::runtime)
 rexglue_configure_target(thecrew GPU_PLUGINS fh1)
@@ -96,7 +96,7 @@ if(WIN32 AND CREW_OBJETOS)
     file(GLOB CREW_ZSTD_FUENTES "${CREW_ZSTD}/common/*.c" "${CREW_ZSTD}/decompress/*.c")
     add_library(crew_zstd STATIC ${CREW_ZSTD_FUENTES})
     target_compile_definitions(crew_zstd PRIVATE ZSTD_DISABLE_ASM)
-    add_executable(thecrew-dk WIN32 src/main.cpp src/prueba.cpp src/espera.cpp src/hilos.cpp src/pasadas.cpp src/mapa.cpp src/hud.cpp src/camara.cpp src/video.cpp src/guarida.cpp src/online.cpp src/muestra.cpp ${CREW_DK_FUENTES}
+    add_executable(thecrew-dk WIN32 src/main.cpp src/prueba.cpp src/espera.cpp src/hilos.cpp src/pasadas.cpp src/mapa.cpp src/hud.cpp src/camara.cpp src/video.cpp src/guarida.cpp src/online.cpp src/formas.cpp src/muestra.cpp ${CREW_DK_FUENTES}
                    "${CREW_PCDK}/dkgl.cpp" "${CREW_PCDK}/compilador_pc.cpp" "${CREW_PCDK}/vivo.cpp" $<TARGET_OBJECTS:rexgpu-fh1>)
     target_compile_definitions(thecrew-dk PRIVATE CREW_DKGL REX_HAS_FIDELITYFX_SDK=1)
     target_compile_options(thecrew-dk PRIVATE -Wno-everything)
