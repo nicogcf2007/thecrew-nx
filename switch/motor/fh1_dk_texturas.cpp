@@ -661,6 +661,9 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
     }
     if (const ImagenDk* resuelta = TexturaResuelta(base_phys)) {
       es_resuelta_out = true;
+      if (z_directa_.fase == ZDirecta::kResuelta && base_phys == z_directa_.textura) [[unlikely]] {
+        RompeZDirecta("its texture was read");
+      }
 #ifndef FH1_REPLAY
       // FH1-nx: shadows off (pinyon_shift_fh1_shadows): the game stopped resolving its mask, whose last contents would
       // stay on screen. Lit, as the mask has it on lit geometry: bytes FF FF 00 00; FF in the last two channels blows

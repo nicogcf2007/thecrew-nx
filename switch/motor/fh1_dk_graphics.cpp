@@ -85,6 +85,7 @@ REXCVAR_DEFINE_BOOL(fh1_capture_resolved, true, "FH1",
 namespace fh1::video_nativo {
 void AlSwap(uint64_t ultimo_gpu_ns);  // fh1_video_nativo.cpp
 }
+extern std::atomic<uint32_t> crew_cuadro_gpu;  // the-crew-nx: swaps processed (switch/app/src/oclusion.cpp)
 REXCVAR_DECLARE(int32_t, fh1_untile_height);
 // The FPS cap (src/renderer/fh1_ajustes_graficos.cpp): "30", "60" or "unlimited".
 REXCVAR_DECLARE(std::string, fh1_limite_fps);
@@ -1181,6 +1182,7 @@ void Deko3dCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   LimitarRitmo();
   ++cuentas_.swaps;
   swaps_atomicos_.store(cuentas_.swaps);
+  crew_cuadro_gpu.store(uint32_t(cuentas_.swaps));
   dibujos_atomicos_.store(cuentas_.dibujos);
   copias_atomicas_.store(cuentas_.copias);
   ultimo_swap_ns_.store(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(

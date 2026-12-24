@@ -5,9 +5,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -56,8 +58,8 @@ REXCVAR_DEFINE_BOOL(thecrew_compara_nucleos, false, "The Crew",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(thecrew_compara_candados, false, "The Crew",
-                    "Mientras se conduce, prueba tres formas de esperar un candado ocupado (dormir enseguida, mirar 5 us o 15 us; "
-                    "5 s cada vez, 12 rondas) y se queda con la que da mas FPS")
+                    "Mientras se conduce, prueba tres formas de esperar un candado ocupado (mirarlo 15, 30 o 60 us antes de dormir; "
+                    "5 s cada vez, 12 rondas) y se queda con la que da mas FPS. En la prueba 10: 0 us 14,8 FPS, 5 us 16,3, 15 us 17,9")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_STRING(thecrew_dibuja_en, "", "The Crew",
@@ -262,7 +264,7 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
   if (candados || (RexSwitchProcessCoreMask() == 0xF && REXCVAR_GET(thecrew_compara_nucleos))) nuc_paso = 0;
   auto nucleos = [&](int n) {
     if (candados) {
-      constexpr unsigned kEspera[] = {0, 5, 15};
+      constexpr unsigned kEspera[] = {15, 30, 60};
       RexSwitchSetLockSpin(kEspera[n]);
       return;
     }
@@ -390,7 +392,7 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
         for (int k = 0; k < 3; ++k) f3[k] = nuc_c[k] / nuc_s[k];
         const int mejor = int(std::max_element(f3, f3 + 3) - f3);
         char x[160];
-        std::snprintf(x, sizeof x, candados ? "--- candados: 0 us %.2f FPS, 5 us %.2f, 15 us %.2f: se queda el %d ---\n"
+        std::snprintf(x, sizeof x, candados ? "--- candados: 15 us %.2f FPS, 30 us %.2f, 60 us %.2f: se queda el %d ---\n"
                                             : "--- nucleos: 0 (sistema) %.2f FPS, 1 (solo sonido) %.2f, 2 (todos) %.2f: se queda el %d ---\n",
                       f3[0], f3[1], f3[2], mejor);
         escribe(x);
@@ -498,6 +500,43 @@ extern "C" REX_FUNC(sub_833AC9C0) {
   __imp__sub_833AC9C0(ctx, base);
 }
 
+#if defined(_WIN32)
+// Pruebas en el PC: CREW_MANDO=archivo. Cada vez que el archivo aparece se lee, se borra y se pulsa lo que dice, una orden
+// por linea: "botones(hex) segundos [gatillo_izq gatillo_der lx ly rx ry]"
+static void MandoVivo(uint8_t* e, PPCContext& ctx) {
+  static const char* archivo = std::getenv("CREW_MANDO");
+  if (!archivo) return;
+  struct Orden { unsigned b = 0; double s = 0; int lt = 0, rt = 0, lx = 0, ly = 0, rx = 0, ry = 0; };
+  static std::vector<Orden> cola;
+  static Reloj::time_point desde;
+  static uint32_t paquete = 0;
+  if (FILE* f = std::fopen(archivo, "rb")) {
+    char l[200];
+    const bool vacia = cola.empty();
+    while (std::fgets(l, sizeof l, f)) {
+      Orden o;
+      if (std::sscanf(l, "%x %lf %d %d %d %d %d %d", &o.b, &o.s, &o.lt, &o.rt, &o.lx, &o.ly, &o.rx, &o.ry) >= 2) cola.push_back(o);
+    }
+    std::fclose(f);
+    std::remove(archivo);
+    if (vacia) desde = Reloj::now();
+  }
+  while (!cola.empty() && std::chrono::duration<double>(Reloj::now() - desde).count() >= cola.front().s) {
+    cola.erase(cola.begin());
+    desde = Reloj::now();
+  }
+  const Orden o = cola.empty() ? Orden{} : cola.front();
+  auto w = [&](int i, int v) { e[i] = uint8_t(v >> 8); e[i + 1] = uint8_t(v); };
+  ++paquete;
+  w(0, int(paquete >> 16)); w(2, int(paquete)); w(4, int(o.b));
+  e[6] = uint8_t(o.lt); e[7] = uint8_t(o.rt);
+  w(8, o.lx); w(10, o.ly); w(12, o.rx); w(14, o.ry);
+  ctx.r3.u64 = 0;
+}
+#endif
+
+void LibreMando(uint8_t* estado);  // camara libre (libre.cpp)
+
 // XInputGetState(usuario, estado): con la prueba activa, el mando virtual
 extern "C" REX_FUNC(sub_838B6730) {
   const uint32_t usuario = ctx.r3.u32, estado = ctx.r4.u32;
@@ -520,6 +559,10 @@ extern "C" REX_FUNC(sub_838B6730) {
       desde.store(0);
     }
   }
+#if defined(_WIN32)
+  if (usuario == 0 && estado) MandoVivo(base + estado, ctx);
+#endif
+  if (usuario == 0 && estado && ctx.r3.u32 == 0) LibreMando(base + estado);
   if (!activa.load(std::memory_order_relaxed) || usuario != 0 || !estado) return;
   const uint32_t p = lecturas.fetch_add(1, std::memory_order_relaxed) + 1;
   const double s = std::chrono::duration<double>(Reloj::now() - inicio).count();

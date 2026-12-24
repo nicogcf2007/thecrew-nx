@@ -801,7 +801,7 @@ index 7b86a64..4fd189d 100644
  constexpr size_t kPoolMaxBlocks = 64;
  size_t PoolBlocks() {
 diff --git a/src/core/threading_switch.cpp b/src/core/threading_switch.cpp
-index 840fdd8..e1fca40 100644
+index 840fdd8..b9ec218 100644
 --- a/src/core/threading_switch.cpp
 +++ b/src/core/threading_switch.cpp
 @@ -28,7 +28,9 @@
@@ -828,7 +828,7 @@ index 840fdd8..e1fca40 100644
 + * goes to the kernel as before, with its priority inheritance. RexSwitchSetLockSpin(0) is libnx's behaviour.
 + */
 +namespace {
-+std::atomic<u32> g_lock_spin_ticks{96};  // system ticks, 19.2 per microsecond
++std::atomic<u32> g_lock_spin_ticks{288};  // system ticks, 19.2 per microsecond. Driving: 0 us 14.8 fps, 5 us 16.3, 15 us 17.9 (test 10)
 +}
 +void RexSwitchSetLockSpin(unsigned microseconds) {
 +  g_lock_spin_ticks.store(std::min(microseconds, 200u) * 192 / 10, std::memory_order_relaxed);

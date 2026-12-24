@@ -187,6 +187,7 @@ REXCVAR_DEFINE_BOOL(fh1_nativo_sin_ps_sin_color, true, "FH1",
 // Defined in fh1_dk_destinos.cpp (the game hooks read them too).
 REXCVAR_DECLARE(bool, fh1_sombras_sin_vegetacion);
 REXCVAR_DECLARE(bool, fh1_sombras_lejanas_sin_vegetacion);
+extern std::atomic<bool> crew_sin_marcador;  // the-crew-nx: the free camera is on (switch/app/src/libre.cpp)
 REXCVAR_DECLARE(bool, fh1_dk_perfil_barrera);
 REXCVAR_DECLARE(bool, fh1_dk_perfil_variantes);
 REXCVAR_DECLARE(int32_t, fh1_dk_volcar_copia);  // fh1_dk_destinos.cpp
@@ -1265,6 +1266,55 @@ bool RenderDk::BorradoRapidoDeColor(const PeticionDibujo& p, uint32_t pitch, boo
   return profundidades_.count((uint64_t(info_z & 0xFFF) << 20) | (uint64_t((info_z >> 16) & 0x1) << 16) | pitch_1x) == 0;
 }
 
+// the-crew-nx: a rectangle that leaves its own depth and stencil in every pixel of the scene: what was there is not needed.
+bool RenderDk::BorraTodaLaZ(const PeticionDibujo& p) {
+  const uint32_t* r = p.registros;
+  // Depth and stencil tests always pass, both are written, the stencil is replaced in all its bits; no alpha test.
+  if ((r[gr::XE_GPU_REG_RB_DEPTHCONTROL] & 0x1C7F7) != 0x8777 ||
+      ((r[gr::XE_GPU_REG_RB_STENCILREFMASK] >> 16) & 0xFF) != 0xFF || (r[gr::XE_GPU_REG_PA_CL_VTE_CNTL] & 0x3F) ||
+      (r[gr::XE_GPU_REG_PA_SC_WINDOW_OFFSET] & 0x7FFF7FFF) || (r[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL] & 0x7FFF7FFF)) {
+    return false;
+  }
+  const uint32_t control_color = ControlColorEfectivo(r[gr::XE_GPU_REG_RB_COLORCONTROL], nullptr);
+  if ((((control_color >> 3) & 0x1) && (control_color & 0x7) != 7) || (p.ps && p.ps->descarta && InfoDe(*p.ps).descarta_glsl)) {
+    return false;
+  }
+  // The scene is cleared as a 4x surface of half its size, its first tile stretched over the others (CalcularEncuadre).
+  const uint32_t muestras = (r[gr::XE_GPU_REG_RB_SURFACE_INFO] >> 16) & 0x3;
+  if (muestras != 0 && muestras != 2) {
+    return false;
+  }
+  const float k[2] = {muestras ? 2.0f : 1.0f, muestras ? (p.primer_mosaico ? 16.0f : 2.0f) : 1.0f};
+  const uint32_t br = r[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
+  const uint32_t f0 = r[0x4800], f1 = r[0x4801];
+  const uint32_t direccion = f0 & 0x1FFFFFFC, palabras = (f1 >> 2) & 0xFFFFFF, paso = palabras / 3;
+  if ((br & 0x7FFF) * k[0] < kAnchoEscena || ((br >> 16) & 0x7FFF) * k[0] < kAltoEscena || (f0 & 0x3) != 3 || paso < 3 || paso > 16 ||
+      uint64_t(direccion) + palabras * 4 > kMemoriaFisica) {
+    return false;
+  }
+  const uint8_t* vertices = memoria_->TranslatePhysical(direccion);
+  float v[3][2];
+  for (uint32_t i = 0; i < 6; ++i) {
+    uint32_t w;
+    std::memcpy(&w, vertices + (i / 2 * paso + i % 2) * 4, 4);
+    w = xenos::GpuSwap(w, static_cast<xenos::Endian>(f1 & 0x3));
+    std::memcpy(&v[i / 2][i % 2], &w, 4);
+  }
+  // Three corners of an upright rectangle: each side of both axes holds one or two of them.
+  for (uint32_t j = 0; j < 2; ++j) {
+    const float a = std::min({v[0][j], v[1][j], v[2][j]}), b = std::max({v[0][j], v[1][j], v[2][j]});
+    if (!(a <= 0.0f) || !((b + 0.5f) * k[j] >= float(j ? kAltoEscena : kAnchoEscena))) {
+      return false;
+    }
+    for (uint32_t i = 0; i < 3; ++i) {
+      if (v[i][j] != a && v[i][j] != b) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // ---- Render targets of a draw. Nothing to close or open: binding others is all a pass change costs.
 
 // fh1_msaa: the pass key's bits 14-15 hold the samples (0: 1x, 1: 2x, 2: 4x).
@@ -1316,6 +1366,9 @@ bool RenderDk::EmpezarPase(const uint64_t claves[5], uint32_t pitch, const DkRes
   // pass, while the shadow minimum applies, gets a pending clear instead).
   uint64_t series_pase[5] = {};
   uint32_t n_series_pase = 0;
+  if (pase_borra_z_ && imagenes[4] && imagenes[4]->ancho == kAnchoEscena && imagenes[4]->alto == kAltoEscena) {
+    imagenes[4]->contenido_invalido = false;
+  }
   for (ImagenDk* imagen : imagenes) {
     if (imagen) {
       AntesDeCambiarDestino(imagen);  // the front buffer still painted from it gets its copy first
@@ -2371,6 +2424,9 @@ void RenderDk::RefrescarCalientes() {
       hud_fallo_ = fotograma_ + 1;
     }
   }
+  if (hud_activo_ && tipo != 8 && crew_sin_marcador.load(std::memory_order_relaxed)) {
+    return true;  // the-crew-nx: the free camera's pictures go without the HUD
+  }
   uint32_t pitch = 0;
   uint64_t claves[5] = {};
   uint32_t mascaras = 0;
@@ -2604,6 +2660,9 @@ void RenderDk::RefrescarCalientes() {
           DuenoEdram(base, pitch) = DuenoDeFormato(formato);
           misma_base |= claves[4] && base == (info_z & 0xFFF);
         }
+      }
+      if (claves[0] && DibujaBytesDeZ(r, claves, pitch, mascaras, cuenta)) {
+        return true;
       }
       if (claves[4] && !misma_base && !hud_activo_) {
         if (DuenoEdram(info_z & 0xFFF, pitch) == kEdramColor) {
@@ -2948,6 +3007,7 @@ void RenderDk::RefrescarCalientes() {
   // A change of scale is a new pass too: the framing cache keys on the pass.
   // Check !g_.pase_valido too in case CambiarDeRanura/CortarTrabajoSiToca/EnviarParcialSiToca reset g_.
   if (!g_.pase_valido || cambio_pase) {
+    pase_borra_z_ = hot_.crew_edram && tipo == 8 && claves[4] && !hud_activo_ && BorraTodaLaZ(p);
     if (!EmpezarPase(claves, pitch, texturas_ptr, n_texturas, texturas_vs.data(), n_texturas_vs)) {
       return false;
     }
@@ -4716,9 +4776,16 @@ void RenderDk::RefrescarCalientes() {
   const bool registrar_escrituras =
       !es_cielo && (peligros_pase_escrito_barrera_ != peligros_.EpocaBarrera() ||
                     peligros_pase_escrito_serie_ != g_.pase_serie);
+  // the-crew-nx: a depth target that a draw only tests keeps its stamp (a copy back of the same depth is not made)
+  const bool escribe_z = (control_profundidad & 0x6) == 0x6 ||
+                         ((control_profundidad & 0x1) &&
+                          ((r[gr::XE_GPU_REG_RB_STENCILREFMASK] | r[gr::XE_GPU_REG_RB_STENCILREFMASK_BF]) & 0xFF0000) &&
+                          ((control_profundidad & 0xFF800) || ((control_profundidad & 0x80) && control_profundidad >> 23)));
   for (ImagenDk* destino : imagenes_pase_) {
     if (destino) {
-      Escribio(*destino);
+      if (!destino->profundidad || escribe_z) {
+        Escribio(*destino);
+      }
       if (registrar_escrituras) {
         peligros_.RegistrarEscrituraNoCopia(destino->serie);
       }

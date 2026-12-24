@@ -3,8 +3,10 @@ las llamadas por tabla. Aqui las llamadas directas a las funciones de la lista p
 Uso: engancha.py CARPETA...   (app/generated app/generated-opt)"""
 import re, sys, pathlib
 # Llamadas directas que tiene que haber: siguiente camara (camara.cpp), copia de un plano de video, su orden y BinkDoFrame (video.cpp),
-# obstaculos de la IA (guarida.cpp), sesion en linea (online.cpp)
-FUNCIONES = {'8270F468': 2, '8355CFF0': 4, '8355CE30': 1, '83A1EC08': 4, '83593AF8': 6, '824CEA00': 4}
+# obstaculos de la IA (guarida.cpp), sesion en linea (online.cpp), cuadro de la pagina de la wiki (wiki.cpp),
+# camara de lo tapado y su uso (oclusion.cpp)
+FUNCIONES = {'8270F468': 2, '8355CFF0': 4, '8355CE30': 1, '83A1EC08': 4, '83593AF8': 6, '824CEA00': 4, '82ACF860': 1,
+             '835D0838': 1, '835D1A98': 1}
 for carpeta in sys.argv[1:]:
     hechas = dict.fromkeys(FUNCIONES, 0)
     for f in sorted(pathlib.Path(carpeta).glob('thecrew_recomp.*.cpp')):

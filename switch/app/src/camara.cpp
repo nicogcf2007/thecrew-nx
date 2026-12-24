@@ -1,6 +1,9 @@
 // Vista desde dentro del coche. El juego la trae (CameraInterior, la numero 6 del gestor de camaras) pero en la 360 el boton
 // de cambiar de camara se la salta a proposito. Aqui entra en la vuelta como una mas.
 #include <cstdint>
+#include <string>
+
+#include <fmt/format.h>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -39,4 +42,50 @@ extern "C" REX_FUNC(sub_8270F468) {
   if (REXCVAR_GET(thecrew_camara_notas)) REXLOG_INFO("[camara] de la {} (orden {}) a la {}", numero, orden, cual);
   if (cual) REX_STORE_U32(salida, cual);
   ctx.r3.u64 = cual != 0;
+}
+
+// Mirar atras desde dentro del coche. El juego pasa al modo 1 (+0x10C) y las demas camaras giran media vuelta, pero en la interior
+// esa parte no se termino: solo cambia el campo de vision (+0x100 = +4) y parece un zoom hacia delante. Aqui tambien se gira.
+REXCVAR_DEFINE_INT32(thecrew_camara_atras, 1, "The Crew", "Mirar atras en la vista interior: 0 como el juego, 1 gira la cabeza");
+namespace {
+float Real(uint8_t* base, uint32_t d) {
+  union { uint32_t u; float f; } x{REX_LOAD_U32(d)};
+  return x.f;
+}
+void Pon(uint8_t* base, uint32_t d, float f) {
+  union { float f; uint32_t u; } x{f};
+  REX_STORE_U32(d, x.u);
+}
+}  // namespace
+extern "C" REX_FUNC(__imp__sub_8270FC80);
+extern "C" REX_FUNC(__imp__sub_8271E350);
+extern "C" REX_FUNC(sub_8271E350) {
+  const uint32_t c = ctx.r3.u32, antes = REX_LOAD_U32(c + 0x10C);
+  __imp__sub_8271E350(ctx, base);
+  const uint32_t modo = REX_LOAD_U32(c + 0x10C);
+  if (REXCVAR_GET(thecrew_camara_atras) && REX_LOAD_U8(c + 0x380) && (modo == 1 || antes == 1)) {
+    const float giro = modo == 1 ? 3.14159265f : 0.f;
+    if (modo == 1 || modo == 0) Pon(base, c + 0x38, giro);
+    Pon(base, c + 0x34, giro);
+    // La cabeza se aparta del asiento hacia el centro del coche: esta funcion del juego lo hace, pero nadie la llamaba
+    PPCContext x = ctx;
+    x.r3.u64 = c;
+    __imp__sub_8270FC80(x, base);
+  }
+  if (!REXCVAR_GET(thecrew_camara_notas)) return;
+  static uint32_t n = 0;
+  if (!n) {  // una vez: quien llama, siguiendo la pila del juego
+    std::string s;
+    for (uint32_t p = REX_LOAD_U32(ctx.r1.u32), i = 0; p && i < 14; ++i, p = REX_LOAD_U32(p)) s += fmt::format(" {:08X}", REX_LOAD_U32(p - 8));
+    REXLOG_INFO("[camara] pila {:08X}{}", uint32_t(ctx.lr), s);
+  }
+  if (antes == modo && ++n % 60) return;
+  auto f = [&](uint32_t d) { return Real(base, c + d); };
+  REXLOG_INFO("[camara] interior {:08X} modo {} suya {} | giro {:.3f} -> {:.3f} | campo {:.3f} base {:.3f} | 33C {:.3f} 344 {:.3f} {:.3f} {:.3f} | 384 {:.3f} {:.3f} {:.3f} | 408 {:.3f} {:.3f} {:.3f} | 414 {:.3f} {:.3f} {:.3f}",
+              c, modo, REX_LOAD_U8(c + 0x380), f(0x34), f(0x38), f(0x100), f(4), f(0x33C), f(0x344), f(0x348), f(0x34C), f(0x384), f(0x388), f(0x38C), f(0x408), f(0x40C), f(0x410), f(0x414), f(0x418), f(0x41C));
+}
+// Su campo de vision: en el modo 1 vuelve al de base, mas estrecho; con el giro no hace falta
+extern "C" REX_FUNC(__imp__sub_82712500);
+extern "C" REX_FUNC(sub_82712500) {
+  if (!REXCVAR_GET(thecrew_camara_atras)) __imp__sub_82712500(ctx, base);
 }

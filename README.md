@@ -22,6 +22,10 @@ Seen on a real console:
 - Same clocks with the shader cache, the fourth core and the hand-written instance loop: **17.7 FPS** on average over 542 s,
   lowest 11.5.
 - Two later sessions: **18.5 FPS** (lowest 13.2) and **17.8 FPS** (lowest 13.9) on average, the second in the city.
+- Latest session: **19.8 FPS** on average while driving (575 s), between 4.5 and 29.7; 17 to 19 in the city.
+- Leaving the headquarters works: the crash in its help page (below) no longer happens.
+- Threads that find a lock taken now look at it for 15 µs before sleeping: 17.9 FPS, against 14.8 when they sleep at once and
+  16.3 with 5 µs (same drive, turns of 5 s).
 - Nintendo buttons and texts, without the store, code and Uplay entries of the main menu; the language and the player's name
   are the console's.
 - Closing the map is clearly faster than before (it took several seconds), but the HUD still took too long to come back.
@@ -30,6 +34,18 @@ Seen on a real console:
 
 Done and checked on the PC, not on the console yet:
 
+- **Free camera.** The game ships the camera its makers used for photos and videos, and nothing ever creates it. While driving,
+  click both sticks to turn it on and off: left stick flies, right stick looks, ZR and ZL go up and down, L and R zoom, the
+  bottom button (B) goes faster, D-pad left and right change the time of day, up stops the time, down is slow motion, and the
+  right button (A) leaves.
+- **Flicker when looking back.** To skip hidden objects the game compared the depth of one frame with the camera of another;
+  after a quick turn, things on screen were dropped for a frame. 6 of 7 turns failed before, 0 of 24 now.
+- **Looking back from the inside** zoomed in instead of turning.
+- **A help window that could not be closed** after leaving the headquarters: it opened before its page had loaded.
+- **Cheaper depth copies.** Copies took 12.7 of the GPU's 42 ms. Twice a frame the game draws its depth as colour, saves it
+  and uses it as depth again: that is now one copy. Depth and stencil are also copied in one pass, as the colour of the same
+  bytes, instead of one pass per stencil bit. That needs uncompressed depth, so with `crew_z_compara = 90` the renderer takes
+  turns with both forms while driving, measures the GPU and keeps the better one.
 - **Sharp HUD.** The HUD and the menus are drawn at 1280x720 on top of the enlarged picture, instead of being enlarged with it.
 - **Texts that arrived late.** The renderer looked at the HUD's letter textures every 39 frames, almost 2 s on the console. It
   now looks every frame. This is what kept the HUD waiting after the map.
@@ -39,7 +55,7 @@ Done and checked on the PC, not on the console yet:
   each, and use less than 100 KB. They now have 1 MB. The PC showed another one in the same place, a race of the game itself: its
   traffic AI reads objects another thread has just deleted. Those are now skipped, and a read of memory that does not exist
   no longer ends the game.
-- **Interior camera.** The game has one and never offers it; the camera button now goes through it.
+- **Interior camera.** The game has one and never offers it; the camera button now goes through it (this one works on the console).
 - **No co-op or versus entries** in the menus of missions and events, and the Uplay news panel no longer opens by itself when
   a save is loaded.
 - **World files in memory.** The console had no room left for three of the files the map reads again every time it is closed
@@ -48,9 +64,7 @@ Done and checked on the PC, not on the console yet:
 - **A crash in the headquarters' help page.** On the console the last version closed twice, at the same instruction, when that
   page opened. The game turns each menu shape into triangles; a point left out of all of them keeps the colour number 0xFFFF,
   and the game looks that number up in the colour list without checking its size, 512 KB past the end. It is harmless while
-  that memory is zero. Such points are now skipped (`switch/app/src/formas.cpp`). Forcing the fault on the PC closes the game
-  without the fix and not with it, and the function of the console build, run in an ARM emulator, no longer reads past the
-  list; the exact shape that failed on the console has not been reproduced.
+  that memory is zero. Such points are now skipped (`switch/app/src/formas.cpp`). Confirmed on the console.
 - **Bad reads by atomic instructions.** The guard that skips the game's reads of memory that does not exist could not skip the
   exclusive ones (`ldaxr` and `stlxr`). They now run on a scratch buffer. Only the instruction decoder has been tested.
 
@@ -132,12 +146,14 @@ a 1785 MHz; con la caché de shaders y el cuarto núcleo, entre 17,7 y 18,5. Bot
 cortos, un fallo de partes verdes del HUD con el mapa abierto (corregido en el PC, sin confirmar en la consola) y el menú de
 apagado de la consola se congeló dos veces tras cerrarse el juego. Solo se ha probado con una partida ya empezada.
 
-**Última versión, comprobada en el PC y pendiente de la consola:** HUD y textos nítidos, a 1280x720; el HUD ya no tarda en
+**Lo último, comprobado en el PC y pendiente de la consola:** cámara libre (los dos sticks a la vez, conduciendo), sin parpadeo
+al mirar atrás, mirar atrás desde dentro del coche, la ventana de ayuda que no se cerraba y copias de profundidad más baratas.
+En la consola ya se sale de la guarida sin que se cierre, y esperar 15 µs a los candados sube de 14,8 a 17,9 FPS.
+
+**La versión anterior trajo:** HUD y textos nítidos, a 1280x720; el HUD ya no tarda en
 volver tras el mapa por las letras; vídeos sin bloques verdes ni negros; corregidas dos caídas al salir de la guarida; cámara
 interior con el botón de cambiar de cámara; menús de eventos sin cooperativo ni jugador contra jugador; el panel de Uplay ya no
-se abre solo al cargar la partida; y los archivos del mundo que el mapa relee al cerrarse, en memoria. En la consola esa
-versión se cerraba al abrirse la ficha de ayuda del taller: el juego buscaba el color de un punto fuera de la lista. Está
-corregido y comprobado en el PC provocando el fallo; falta confirmarlo en la consola.
+se abre solo al cargar la partida; y los archivos del mundo que el mapa relee al cerrarse, en memoria.
 
 Los pasos para compilar están en [docs/BUILD.md](docs/BUILD.md). Está basado en
 [FH1-nx](https://github.com/KazekiKitten/fh1-nx) (GPL-3.0), modificado para este juego; no es una versión oficial suya.

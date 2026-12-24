@@ -402,6 +402,36 @@ using ClaveVista = std::array<uint32_t, 12>;
 static std::map<ClaveVista, Vista> g_vistas;
 static std::map<std::vector<uint32_t>, GLuint> g_marcos;
 static std::recursive_mutex g_mv;  // g_vistas
+// Profundidad escrita como color (crew_z_como_color): OpenGL no deja dar otro formato a una imagen Z24S8. Se dibuja en una
+// RGBA8 aparte que empieza con sus mismos bytes y se devuelve en la barrera siguiente. Lento, pero solo es para probar
+static std::map<GLuint, GLuint> g_sombras;  // de cada Z24S8, su RGBA8
+static Imagen g_alias{};                    // la que se esta escribiendo
+static void PasarAlias(const Imagen& i, bool a_color) {
+  static std::vector<uint32_t> w;
+  w.resize(size_t(i.d.w) * i.d.h);
+  const GLuint sombra = g_sombras[i.tex];
+  const GLsizei n = GLsizei(w.size() * 4);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  if (a_color) {
+    glGetTextureSubImage(i.tex, 0, 0, 0, 0, i.d.w, i.d.h, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, n, w.data());
+    for (uint32_t& x : w) x = (x >> 8) | (x << 24);
+    glTextureSubImage2D(sombra, 0, 0, 0, i.d.w, i.d.h, GL_RGBA, GL_UNSIGNED_BYTE, w.data());
+  } else {
+    glGetTextureSubImage(sombra, 0, 0, 0, 0, i.d.w, i.d.h, 1, GL_RGBA, GL_UNSIGNED_BYTE, n, w.data());
+    for (uint32_t& x : w) x = (x << 8) | (x >> 24);
+    glTextureSubImage2D(i.tex, 0, 0, 0, i.d.w, i.d.h, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, w.data());
+  }
+}
+static bool EsAlias(const Imagen& i, uint32_t formato) {
+  return i.d.formato == DkImageFormat_Z24S8 && formato == DkImageFormat_RGBA8_Unorm;
+}
+static void DevolverAlias() {
+  if (g_alias.tex) PasarAlias(g_alias, false);
+}
+
 // Una imagen nueva ocupa la memoria de otras: esas ya no existen (deko3d no destruye imagenes)
 static void EnterrarDebajo(MemBlock* b, uint64_t desde, uint64_t hasta) {
   const auto suyas = g_vivas.find(b);
@@ -413,6 +443,11 @@ static void EnterrarDebajo(MemBlock* b, uint64_t desde, uint64_t hasta) {
       continue;
     }
     std::vector<GLuint> fuera{it->second.first};
+    if (const auto z = g_sombras.find(it->second.first); z != g_sombras.end()) {
+      fuera.push_back(z->second);
+      if (g_alias.tex == z->first) g_alias = {};
+      g_sombras.erase(z);
+    }
     for (auto v = g_vistas.lower_bound(ClaveVista{it->second.first}); v != g_vistas.end() && v->first[0] == it->second.first;) {
       fuera.push_back(v->second.tex);
       v = g_vistas.erase(v);
@@ -907,6 +942,14 @@ struct Adjunto {
 static Adjunto AdjuntoDe(const DkImageView& v) {
   const Imagen& i = Im(v.pImage);
   if (!v.format || uint32_t(v.format) == i.d.formato) return {i.tex, i.destino, v.mipLevelOffset, v.layerOffset};
+  if (EsAlias(i, v.format)) {
+    GLuint& sombra = g_sombras[i.tex];
+    if (!sombra) {
+      glCreateTextures(GL_TEXTURE_2D, 1, &sombra);
+      glTextureStorage2D(sombra, 1, GL_RGBA8, i.d.w, i.d.h);
+    }
+    return {sombra, GL_TEXTURE_2D, 0, 0};
+  }
   const Vista r = VistaDe(v);
   return {r.tex, r.destino, 0, 0};
 }
@@ -1003,7 +1046,10 @@ void dkCmdBufSignalFence(DkCmdBuf o, DkFence* f, bool) {
 }
 void dkCmdBufWaitFence(DkCmdBuf, DkFence*) {}
 void dkCmdBufBarrier(DkCmdBuf o, DkBarrier, uint32_t) {
-  Grabar(o, [] { glTextureBarrier(); });
+  Grabar(o, [] {
+    DevolverAlias();
+    glTextureBarrier();
+  });
 }
 void dkCmdBufBindShaders(DkCmdBuf o, uint32_t mascara, DkShader const* const s[], uint32_t n) {
   std::vector<Shader*> v;
@@ -1044,7 +1090,15 @@ void dkCmdBufBindSamplerDescriptorSet(DkCmdBuf o, DkGpuAddr a, uint32_t) {
 void dkCmdBufBindRenderTargets(DkCmdBuf o, DkImageView const* const c[], uint32_t n, DkImageView const* z) {
   const std::vector<VistaGrabada> cs(c, c + n);
   const VistaGrabada gz(z);
-  Grabar(o, [=] { E.fbo = MarcoDe(cs, gz); });
+  Grabar(o, [=] {
+    DevolverAlias();
+    g_alias = {};
+    E.fbo = MarcoDe(cs, gz);
+    if (cs.size() == 1 && cs[0].hay && EsAlias(cs[0].i, cs[0].v.format)) {
+      g_alias = cs[0].i;
+      PasarAlias(g_alias, true);
+    }
+  });
 }
 void dkCmdBufBindRasterizerState(DkCmdBuf o, DkRasterizerState const* s) {
   const auto x = *s;
@@ -1527,12 +1581,17 @@ void dkQueuePresentImage(DkQueue, DkSwapchain s, int n) {
     // Pruebas: CREW_PRESENTA=n guarda uno de cada n cuadros presentados en logs/pantalla.ppm (la mitad de lineas y columnas)
     static const int cada = getenv("CREW_PRESENTA") ? atoi(getenv("CREW_PRESENTA")) : 0;
     static int presentados = 0;
-    if (cada && ++presentados % cada == 0) {
+    // y todos, numerados, en logs/rafaga mientras exista el archivo logs/rafaga/si
+    ++presentados;
+    const bool rafaga = cada && GetFileAttributesA((dkgl::g_carpeta + "/rafaga/si").c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (cada && (rafaga || presentados % cada == 0)) {
       std::vector<uint8_t> t(size_t(d.w) * d.h * 4), p;
       glGetTextureSubImage(Im(v.pImage).tex, 0, 0, 0, 0, d.w, d.h, 1, GL_RGBA, GL_UNSIGNED_BYTE, GLsizei(t.size()), t.data());
       for (uint32_t y = 0; y + 1 < d.h; y += 2)
         for (uint32_t x = 0; x + 1 < d.w; x += 2) p.insert(p.end(), &t[(size_t(y) * d.w + x) * 4], &t[(size_t(y) * d.w + x) * 4 + 3]);
-      if (FILE* f = std::fopen((dkgl::g_carpeta + "/pantalla.ppm").c_str(), "wb")) {
+      char numero[32];
+      std::snprintf(numero, sizeof(numero), "/rafaga/%06d.ppm", presentados);
+      if (FILE* f = std::fopen((dkgl::g_carpeta + (rafaga ? numero : "/pantalla.ppm")).c_str(), "wb")) {
         std::fprintf(f, "P6\n%u %u\n255\n", d.w / 2, d.h / 2);
         std::fwrite(p.data(), 1, p.size(), f);
         std::fclose(f);

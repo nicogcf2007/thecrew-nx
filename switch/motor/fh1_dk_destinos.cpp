@@ -67,6 +67,8 @@ REXCVAR_DEFINE_INT32(fh1_nativo_leer_resueltas_texels, 4096, "FH1",
                      "Renderizador nativo: las texturas resueltas de hasta estos texels se copian "
                      "tambien a la memoria del invitado, que el juego lee para su exposicion (0 = "
                      "ninguna; 4096 = 64x64, las que usa la exposicion; 57600 = 320x180)");
+// the-crew-nx: which frame's depth the CPU's occlusion culling is reading (switch/app/src/oclusion.cpp)
+extern std::atomic<uint32_t> crew_cuadro_gpu, crew_profundidad_cuadro;
 REXCVAR_DEFINE_BOOL(crew_leer_profundidad, true, "The Crew",
                     "The Crew reduce la profundidad de la escena a una textura float de 256x128 y su procesador la lee "
                     "para no dibujar lo que queda tapado: se copia a la memoria del juego. false: no la recibe y, con la "
@@ -119,6 +121,15 @@ REXCVAR_DEFINE_BOOL(fh1_dk_borrado_z_aplazado, true, "FH1",
                     "deko3d: el borrado de una profundidad se hace al volver a usarla para dibujar, justo despues de "
                     "enlazarla, para que el ZCULL (que deko3d tira al cambiar de profundidad) empiece el pase valido. "
                     "false = se borra en el acto");
+#ifdef __SWITCH__
+constexpr bool kZComoColor = true;
+#else
+constexpr bool kZComoColor = false;  // the PC's OpenGL has no aliases: dkgl.cpp imitates them, slowly
+#endif
+REXCVAR_DEFINE_BOOL(crew_z_como_color, kZComoColor, "The Crew",
+                    "deko3d: las copias de profundidad de la escena (1120x624, cinco por cuadro) se escriben de una vez, "
+                    "profundidad y plantilla juntas, como si fueran los bytes de un color. Esas imagenes van sin comprimir. Al "
+                    "arrancar se comprueba que la GPU guarda los bytes igual y, si no, se sigue con el camino de siempre");
 REXCVAR_DEFINE_BOOL(fh1_dk_compresion_profundidad, true, "FH1",
                     "deko3d: los destinos de profundidad (y sus texturas resueltas) con compresion por hardware: menos "
                     "ancho de banda en la escena y borrados casi gratis. Sus copias van por el motor 3D. false = sin "
@@ -155,7 +166,7 @@ REXCVAR_DEFINE_BOOL(fh1_dk_desatar_al_cerrar, false, "FH1",
                     "deko3d: al cerrar cada trabajo, antes de su valla, desatar los destinos de render: ni el "
                     "TiledCacheFlush de la valla ni el inicio del trabajo siguiente tocan los destinos del anterior")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(fh1_dk_conservar_resueltas, false, "FH1",
+REXCVAR_DEFINE_BOOL(fh1_dk_conservar_resueltas, true, "FH1",
                     "deko3d: una textura resuelta que otro tamano o formato desplaza de su direccion se guarda y se "
                     "reutiliza cuando vuelve, en vez de destruirla y crear otra imagen (FH1 las alterna cada fotograma)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -1861,6 +1872,19 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
     ++copias_ms_;
   }
   const uint32_t ranura = VistaDe(origen, 0x688, origen.profundidad ? 0 /* RRRR */ : 0x688);
+  // the-crew-nx: the scene's depth written with its stencil in one pass, as the four bytes of a colour (crew_z_como_color)
+  bool z_color = z && z_como_color_ > 0 && hot_.crew_edram && !ms && !estirada && !destino.comprimido &&
+                 destino.ancho == kAnchoEscena && destino.formato == DkImageFormat_Z24S8 &&
+                 (origen.profundidad ? !fs : fs == &fs_color_a_z_) && ShadersDeAlias();
+  if (z_color && origen.profundidad) {
+    ranura_estencil = VistaEstencilDe(origen);
+    z_color = ranura_estencil != 0;
+  }
+  if (z_color) {
+    fs = origen.profundidad ? &fs_z_a_bytes_ : &fs_color_a_bytes_;
+    ++copias_z_color_;
+  }
+  const bool como_color = !z || z_color;
   DkCmdBuf cmd = nucleo_.comandos();
   DesactivarTiledCache(true);
   pase_admite_tiled_cache_ = false;
@@ -1918,7 +1942,12 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
   }
   DkImageView vista;
   dkImageViewDefaults(&vista, &destino.imagen);
-  if (z) {
+  if (z_color) {
+    // Depth and colour go through different caches: nothing of the one may be left when the other writes
+    dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
+    vista.format = DkImageFormat_RGBA8_Unorm;
+  }
+  if (!como_color) {
     dkCmdBufBindRenderTargets(cmd, nullptr, 0, &vista);
   } else {
     dkCmdBufBindRenderTarget(cmd, &vista, nullptr);
@@ -1940,19 +1969,19 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
                                    : ms ? (z ? &fs_copia_profundidad_ms_ : &fs_copia_color_ms_)
                                         : (z ? &fs_copia_profundidad_ : &fs_copia_color_);
   const bool reutilizar_estado = !ms && !fs && copia_epoca_enlazada_ == copia_epoca_ &&
-                                 copia_fs_enlazado_ == fs_enlazado && copia_color_enlazado_ == !z;
+                                 copia_fs_enlazado_ == fs_enlazado && copia_color_enlazado_ == como_color;
   if (!reutilizar_estado) {
     const EstadoCopiaFijo& st = EstadoCopia();
     dkCmdBufBindRasterizerState(cmd, &st.rs);
     dkCmdBufBindColorState(cmd, &st.cs);
-    dkCmdBufBindColorWriteState(cmd, z ? &st.cws_sin_color : &st.cws_color);
-    dkCmdBufBindDepthStencilState(cmd, z ? &st.ds_profundidad : &st.ds_color);
+    dkCmdBufBindColorWriteState(cmd, como_color ? &st.cws_color : &st.cws_sin_color);
+    dkCmdBufBindDepthStencilState(cmd, como_color ? &st.ds_color : &st.ds_profundidad);
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
     const DkShader* shaders[2] = {&vs_salida_, fs_enlazado};
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
     copia_fs_enlazado_ = fs_enlazado;
-    copia_color_enlazado_ = !z;
+    copia_color_enlazado_ = como_color;
     // The token is recorded after this call's closing OlvidarEstado() below (which bumps the epoca):
     // the next copy may skip only if nothing at all bound in between.
   }
@@ -1966,7 +1995,10 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
     CerrarTramoOclusion(false);  // exclude internal 3D restore/blit pixels from the active occlusion query
   }
   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
-  if (z && hot_.crew_edram && !ms && !estirada && destino.ancho == kAnchoEscena && ShadersDeAlias()) {
+  if (z_color) {
+    dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
+    invalidar_zcull_ = true;
+  } else if (z && hot_.crew_edram && !ms && !estirada && destino.ancho == kAnchoEscena && ShadersDeAlias()) {
     // the-crew-nx: its lighting tests the stencil the geometry wrote, through copies of the scene depth.
     if (const uint32_t ranura_s = origen.profundidad ? VistaEstencilDe(origen) : ranura) {
       EscribirEstencil(ranura_s, !origen.profundidad, desplazamiento, tijera);
@@ -2023,7 +2055,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
   copia3d_pendiente_ = true;
   trabajo_3d_sin_barrera_ = true;  // for a copy engine transfer that comes next
   Escribio(destino);  // fh1_nativo_omitir_resueltas_repetidas: the image holds other texels now
-  if (!fs && !ms && !redimensionada) {
+  if ((!fs || fs == &fs_z_a_bytes_) && !ms && !redimensionada) {
     CopiaRepetida(origen, destino, uint32_t(x0), uint32_t(y0), uint32_t(ancho), uint32_t(alto), dx, dy, escala, true);
   }
   OlvidarEstado();
@@ -2058,6 +2090,28 @@ void main() {
   gl_FragDepth = d;
 }
 )";
+// crew_z_como_color: Z24S8's bytes, the depth low to high and the stencil, from a depth image or from what
+// kFsColorAProfundidad reads
+static const char kFsZABytes[] = R"(#version 460
+layout(binding = 0) uniform sampler2D profundidad;
+layout(binding = 1) uniform usampler2D estencil;
+layout(std140, binding = 0) uniform Datos { ivec4 desplazamiento; };
+layout(location = 0) out vec4 salida;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy) + desplazamiento.xy;
+  uint z = uint(round(texelFetch(profundidad, p, 0).r * 16777215.0));
+  salida = vec4(z & 255u, (z >> 8u) & 255u, z >> 16u, texelFetch(estencil, p, 0).r) / 255.0;
+}
+)";
+static std::string FsColorABytes() {
+  std::string f = kFsColorAProfundidad;
+  f.insert(f.find("void main"), "layout(location = 0) out vec4 salida;\n");
+  const std::string fin = "gl_FragDepth = d;";
+  f.replace(f.find(fin), fin.size(),
+            "z = min(uint(round(d * 16777215.0)), 16777215u);\n"
+            "  salida = vec4(z & 255u, (z >> 8u) & 255u, z >> 16u, b.r) / 255.0;");
+  return f;
+}
 // The bits of a 7e3 float target, for a resolve that reads them as k_2_10_10_10 (The Crew resolves its HDR scene so and its
 // shaders decode it): 3 bits of exponent, 7 of mantissa, 0..31.875 (xenia's Float32To7e3).
 static const char kFsBits7e3[] = R"(#version 460
@@ -2096,8 +2150,9 @@ void main() {
 bool RenderDk::ShadersDeAlias() {
   if (!fs_alias_intentado_) {
     fs_alias_intentado_ = true;
+    const std::string color_a_bytes = FsColorABytes();
     const std::pair<const char*, DkShader*> fuentes[] = {
-        {kFsColorAProfundidad, &fs_color_a_z_}, {kFsEstencil, &fs_estencil_}, {kFsEstencilColor, &fs_estencil_color_},
+        {kFsZABytes, &fs_z_a_bytes_}, {color_a_bytes.c_str(), &fs_color_a_bytes_}, {kFsColorAProfundidad, &fs_color_a_z_}, {kFsEstencil, &fs_estencil_}, {kFsEstencilColor, &fs_estencil_color_},
         {kFsBits7e3, &fs_bits_7e3_}};
     fs_alias_valido_ = true;
     for (const auto& [glsl, shader] : fuentes) {
@@ -2109,6 +2164,197 @@ bool RenderDk::ShadersDeAlias() {
     }
   }
   return fs_alias_valido_;
+}
+
+uint32_t RenderDk::FlagsZ(uint32_t ancho, uint32_t muestras) const {
+  const bool comprimida = REXCVAR_GET(fh1_dk_compresion_profundidad) &&
+                          !(z_como_color_ > 0 && ancho == kAnchoEscena && muestras <= 1);
+  return DkImageFlags_UsageRender | (comprimida ? DkImageFlags_HwCompression : 0u);
+}
+
+// crew_z_como_color, once, between two frames: a chequered depth image cleared as depth and then, with other values, as
+// the colour of its same bytes. If the memory is not the same both ways, the copies stay as they were.
+void RenderDk::ProbarZComoColor() {
+  z_como_color_ = -1;
+  if (!REXCVAR_GET(crew_z_como_color)) {
+    return;
+  }
+  constexpr uint32_t kW = 256, kH = 128, kLado = 32, kN = kW * kH / (kLado * kLado), kBytes = kW * kH * 4;
+  ImagenDk imagen;
+  if (!CrearImagen(imagen, DkImageType_2D, DkImageFormat_Z24S8, kW, kH, 1, 1, DkImageFlags_UsageRender,
+                   "depth as colour test")) {
+    return;
+  }
+  AsegurarTrabajo();
+  DkGpuAddr gpu = 0;
+  uint8_t* const cpu = AsegurarBloqueLecturaSincrona(kBytes * 2, gpu);
+  if (!cpu) {
+    DestruirImagen(imagen);
+    return;
+  }
+  std::memset(cpu, 0, kBytes * 2);
+  dkMemBlockFlushCpuCache(lectura_sincrona_bloque_, 0, kBytes * 2);
+  const auto palabra = [](uint32_t vuelta, uint32_t i) {
+    return ((i + 1 + vuelta * 5) * 0x9E3779B1u) ^ (vuelta * 0x5A5A5A5Au);
+  };
+  DkCmdBuf cmd = nucleo_.comandos();
+  const DkImageView completa = VistaCompleta(imagen.imagen);
+  FijarMuestras(1);
+  for (uint32_t vuelta = 0; vuelta < 2; ++vuelta) {
+    DkImageView v;
+    dkImageViewDefaults(&v, &imagen.imagen);
+    dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
+    if (vuelta) {
+      v.format = DkImageFormat_RGBA8_Unorm;
+      dkCmdBufBindRenderTarget(cmd, &v, nullptr);
+      dkCmdBufBindColorWriteState(cmd, &EstadoCopia().cws_color);
+    } else {
+      dkCmdBufBindRenderTargets(cmd, nullptr, 0, &v);
+    }
+    for (uint32_t i = 0; i < kN; ++i) {
+      const DkScissor tijera = {i % (kW / kLado) * kLado, i / (kW / kLado) * kLado, kLado, kLado};
+      const uint32_t w = palabra(vuelta, i);
+      dkCmdBufSetScissors(cmd, 0, &tijera, 1);
+      if (vuelta) {
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, float(w & 255u) / 255.0f, float((w >> 8) & 255u) / 255.0f,
+                                float((w >> 16) & 255u) / 255.0f, float(w >> 24) / 255.0f);
+      } else {
+        dkCmdBufClearDepthStencil(cmd, true, float(w & 0xFFFFFFu) / 16777215.0f, 0xFF, uint8_t(w >> 24));
+      }
+    }
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    const DkImageRect rect = {0, 0, 0, kW, kH, 1};
+    const DkCopyBuf destino = {gpu + vuelta * kBytes, kW * 4, kBytes};
+    dkCmdBufCopyImageToBuffer(cmd, &completa, &rect, &destino, 0);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+  }
+  CerrarTrabajo();
+  nucleo_.EsperarGpu();
+  dkMemBlockFlushCpuCache(lectura_sincrona_bloque_, 0, kBytes * 2);
+  uint32_t mal[2] = {}, visto[2] = {}, esperado[2] = {};
+  for (uint32_t vuelta = 0; vuelta < 2; ++vuelta) {
+    for (uint32_t y = 0; y < kH; ++y) {
+      for (uint32_t x = 0; x < kW; ++x) {
+        uint32_t w;
+        std::memcpy(&w, cpu + vuelta * kBytes + (y * kW + x) * 4, 4);
+        const uint32_t e = palabra(vuelta, y / kLado * (kW / kLado) + x / kLado);
+        // The clear's depth is a float (and so are the PC's uploads): one unit of rounding is not another layout
+        const int32_t dz = int32_t(w & 0xFFFFFFu) - int32_t(e & 0xFFFFFFu);
+        if ((w >> 24) != (e >> 24) || dz > 1 || dz < -1) {
+          if (!mal[vuelta]++) {
+            visto[vuelta] = w;
+            esperado[vuelta] = e;
+          }
+        }
+      }
+    }
+  }
+  DestruirImagen(imagen);
+  OlvidarEstado();
+  z_como_color_ = mal[0] || mal[1] ? -1 : 1;
+  REXLOG_INFO("[deko3d] the-crew-nx: depth copies written as colour: {} (wrong texels: {} cleared as depth, {:08X} for "
+              "{:08X}; {} as colour, {:08X} for {:08X})",
+              z_como_color_ > 0 ? "yes" : "no, the GPU stores them differently", mal[0], visto[0], esperado[0], mal[1],
+              visto[1], esperado[1]);
+}
+
+// crew_z_compara. Copying depth as colour needs it uncompressed, which may cost the scene's draws more than the copies save:
+// only the console can tell. While driving both take turns (A B B A...), the GPU's time decides and the best one stays.
+REXCVAR_DEFINE_INT32(crew_z_compara, 0, "The Crew",
+                     "deko3d: cuadros que dura cada turno al comparar, conduciendo, la profundidad sin comprimir copiada como color "
+                     "con la comprimida; tras 24 turnos se queda la que menos tiempo de GPU gasta. 0: no compara");
+
+void RenderDk::CambiarFormaZ(bool como_color) {
+  z_como_color_ = como_color ? 1 : -1;
+  z_directa_ = {};
+  const auto cambia = [&](ImagenDk& im) {
+    if (!im.viva || !im.profundidad || im.ancho != kAnchoEscena || im.muestras > 1 || im.comprimido != como_color) {
+      return;
+    }
+    ImagenDk otra;
+    const auto it = std::find_if(reserva_z_.begin(), reserva_z_.end(), [&](const ImagenDk& r) {
+      return r.comprimido != im.comprimido && r.alto == im.alto && r.escala == im.escala && r.formato == im.formato;
+    });
+    if (it != reserva_z_.end()) {
+      otra = *it;
+      reserva_z_.erase(it);
+    } else if (!CrearImagen(otra, DkImageType_2D, im.formato, im.ancho, im.alto, 1, 1, FlagsZ(im.ancho, 1), "depth target", 1,
+                            im.escala)) {
+      return;  // it stays as it was: every copy looks at each image's own form
+    }
+    OlvidarBandasDe(&im);
+    std::swap(im.imagen, otra.imagen);
+    std::swap(im.memoria, otra.memoria);
+    std::swap(im.serie, otra.serie);
+    std::swap(im.vista_cache_serie, otra.vista_cache_serie);
+    std::swap(im.vista_cache_swz, otra.vista_cache_swz);
+    std::swap(im.vista_cache_ranura, otra.vista_cache_ranura);
+    std::swap(im.rastrear_peligros, otra.rastrear_peligros);
+    std::swap(im.comprimido, otra.comprimido);
+    im.ultima_copia = otra.ultima_copia = ImagenDk::UltimaCopia{};
+    Escribio(im);
+    reserva_z_.push_back(otra);
+    PrepararDestino(im);  // between two frames nothing in it is still needed
+  };
+  for (auto& [clave, im] : profundidades_) cambia(im);
+  for (auto& [clave, im] : profundidades_aparcadas_) cambia(im);
+  for (auto& [base, r] : resueltas_) cambia(r.imagen);
+  for (auto& [base, r] : resueltas_aparcadas_) cambia(r.imagen);
+  for (auto& [base, c] : compuestas_) cambia(c.imagen);
+  ++generacion_resueltas_;
+  InvalidarResueltasRapida();
+  invalidar_zcull_ = true;
+  OlvidarEstado();
+  CerrarTrabajo();
+}
+
+// Between two frames.
+void RenderDk::CompararFormaZ(int32_t cuadros_por_turno) {
+  constexpr uint32_t kTurnos = 24, kSinContar = 8;  // the GPU's times come some frames late
+  ComparaZ& c = compara_z_;
+  const double ms = double(gpu_ns_ - c.ns) / 1e6, copias = double(gpu_categorias_ns_[kGpuCopias] - c.copias) / 1e6;
+  const uint64_t dibujos = dibujados_ - c.dibujos;
+  c.ns = gpu_ns_;
+  c.copias = gpu_categorias_ns_[kGpuCopias];
+  c.dibujos = dibujados_;
+  if (!c.empezada) {
+    c.empezada = true;
+    c.hecha = z_como_color_ <= 0 || !REXCVAR_GET(fh1_dk_compresion_profundidad);
+    return;
+  }
+  if (!hud_escena_ || dibujos < 800 || ms <= 0.0 || ms > 200.0) {
+    return;  // not driving, or a hitch
+  }
+  const bool color = z_como_color_ > 0;
+  if (++c.cuadros > kSinContar) {
+    c.ms[color] += ms;
+    c.ms_copias[color] += copias;
+    ++c.n[color];
+  }
+  if (c.cuadros < uint32_t(cuadros_por_turno) + kSinContar) {
+    return;
+  }
+  c.cuadros = 0;
+  ++c.turno;
+  bool sigue = ((c.turno + 1) / 2) % 2 == 0;
+  if (c.turno >= kTurnos) {
+    c.hecha = true;
+    const double a = c.ms[1] / std::max(c.n[1], 1u), b = c.ms[0] / std::max(c.n[0], 1u);
+    sigue = a <= b;
+    REXLOG_INFO("[deko3d] the-crew-nx: depth uncompressed and copied as colour: GPU {:.2f} ms per frame (copies {:.2f}, {} frames); "
+                "compressed: {:.2f} ms (copies {:.2f}, {} frames). It stays {}",
+                a, c.ms_copias[1] / std::max(c.n[1], 1u), c.n[1], b, c.ms_copias[0] / std::max(c.n[0], 1u), c.n[0],
+                sigue ? "as colour" : "compressed");
+  }
+  if (sigue != color) {
+    CambiarFormaZ(sigue);
+  }
+  if (c.hecha) {
+    for (ImagenDk& im : reserva_z_) {
+      DestruirImagen(im);
+    }
+    reserva_z_.clear();
+  }
 }
 
 void RenderDk::EscribirEstencil(uint32_t ranura, bool desde_color, const int32_t desplazamiento[2], const DkScissor& tijera) {
@@ -2149,7 +2395,98 @@ void RenderDk::EscribirEstencil(uint32_t ranura, bool desde_color, const int32_t
   }
 }
 
+REXCVAR_DEFINE_BOOL(crew_z_directa, true, "The Crew",
+                    "deko3d: el juego devuelve la profundidad a la EDRAM pintando los bytes de su textura en un color y guardando "
+                    "ese color encima de la textura, dos veces por cuadro. true: visto entero unas cuantas veces, la textura se "
+                    "copia directamente al destino y lo demas no se hace");
+
+void RenderDk::RompeZDirecta(const char* que) {
+  if (z_directa_.saltada && ++z_directa_fallos_ <= 8) {
+    REXLOG_WARN("[deko3d] the-crew-nx: a depth trip skipped but {} (EDRAM {:03X}, texture {:08X}), {} times", que, z_directa_.base,
+                z_directa_.textura, z_directa_fallos_);
+  }
+  z_directa_ = {};
+  z_directa_vistas_ = 0;
+}
+
+// The draw of the trip. True: it is not made.
+bool RenderDk::DibujaBytesDeZ(const uint32_t* r, const uint64_t* claves, uint32_t pitch, uint32_t mascaras, uint32_t cuenta) {
+  const uint32_t base = uint32_t(claves[0] >> 24) & 0xFFF, formato = uint32_t(claves[0] >> 16) & 0xF;
+  if (z_directa_.fase != ZDirecta::kNada && base == z_directa_.base) {
+    RompeZDirecta("something else was drawn on its colour target");
+  }
+  static const bool activa = REXCVAR_GET(crew_z_directa);
+  if (!activa || pitch != kAnchoEscena || !claves[0] || formato != 0 || claves[1] || claves[2] || claves[3] || claves[4] ||
+      mascaras != 0xF || cuenta > 4 || hud_activo_ || (r[gr::XE_GPU_REG_RB_BLENDCONTROL0] & 0x1FFF1FFF) != 0x00010001) {
+    return false;
+  }
+  const uint32_t* f = &r[gr::XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0];
+  const uint32_t textura = f[1] & 0x1FFFF000;
+  if ((f[0] & 0x3) != 2 || (f[1] & 0x3F) != 6) {
+    return false;
+  }
+  const bool hay_z = profundidades_.count((uint64_t(base) << 20) | (1u << 16) | pitch) ||
+                     profundidades_.count((uint64_t(base) << 20) | pitch);
+  const auto it = resueltas_.find(textura);
+  if (!hay_z || it == resueltas_.end() || !it->second.escrita || !it->second.imagen.profundidad ||
+      it->second.imagen.ancho != kAnchoEscena || it->second.imagen.alto != kAltoEscena || it->second.imagen.escala != 1.0f) {
+    return false;
+  }
+  const ImagenDk& im = it->second.imagen;
+  z_directa_ = {ZDirecta::kDibujada, z_directa_vistas_ >= kVecesZDirecta && z_directa_fallos_ < 3, base, pitch, textura,
+                im.serie, im.escritura, dibujados_};
+  return z_directa_.saltada;
+}
+
+// The resolve of the trip's colour. True: it is not made.
+bool RenderDk::ResuelveBytesDeZ(uint32_t base_color, uint32_t pitch, uint32_t textura, bool borra) {
+  if (z_directa_.fase == ZDirecta::kNada || base_color != z_directa_.base) {
+    return false;
+  }
+  if (z_directa_.fase != ZDirecta::kDibujada || pitch != z_directa_.pitch || textura != z_directa_.textura || borra) {
+    RompeZDirecta("its colour went somewhere else");
+    return false;
+  }
+  z_directa_.fase = ZDirecta::kResuelta;
+  if (z_directa_.saltada) {
+    ++generacion_resueltas_;  // a read of the texture has to be noticed (TexturaZDirecta)
+    InvalidarResueltasRapida();
+  }
+  return z_directa_.saltada;
+}
+
 bool RenderDk::ColorAProfundidad(uint32_t base, uint32_t formato_z, uint32_t pitch) {
+  if (z_directa_.fase != ZDirecta::kNada && z_directa_.base == base) {
+    const ZDirecta v = z_directa_;
+    const auto it = resueltas_.find(v.textura);
+    if (v.fase != ZDirecta::kResuelta || pitch != v.pitch) {
+      RompeZDirecta("it was not resolved");
+    } else if (!v.saltada) {
+      z_directa_ = {};
+      ++z_directa_vistas_;
+    } else if (it == resueltas_.end() || it->second.imagen.serie != v.serie || it->second.imagen.escritura != v.escritura) {
+      RompeZDirecta("its texture changed");
+    } else if (ImagenDk* z = DestinoProfundidad(base, formato_z, pitch);
+               z && z->ancho == it->second.imagen.ancho && z->alto == it->second.imagen.alto && z->escala == it->second.imagen.escala) {
+      AsegurarTrabajo();
+      AntesDeCambiarDestino(z);
+      z->contenido_invalido = false;
+      z->borrado_pendiente = false;
+      borrado_previo_.erase(z->serie);
+      z_directa_ = {};
+      if (!Copiar3D(it->second.imagen, 0, 0, z->ancho, z->alto, *z, 0, 0)) {
+        return false;
+      }
+      z->alto_usado = z->alto_borrado = z->alto;
+      z->banda_sucia = false;
+      invalidar_zcull_ = true;
+      Iguala(*z, it->second.imagen);
+      ++z_directas_;
+      return true;
+    } else {
+      RompeZDirecta("its depth target is another size");
+    }
+  }
   const auto it = destinos_.find((uint64_t(base) << 32) | (uint64_t(DkImageFormat_RGBA8_Unorm) << 16) | pitch);
   if (it == destinos_.end() || !ShadersDeAlias()) {
     return false;
@@ -2911,8 +3248,7 @@ ImagenDk* RenderDk::DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t
   ImagenDk imagen;
   // Both guest depth formats (24-bit fixed and float) as D24S8, as the Vulkan path does on the console. No
   // compression: untested on deko3d, and copies broke it on nouveau (HowToDeko3d.md, section 5.10).
-  static const uint32_t flags_z =
-      DkImageFlags_UsageRender | (REXCVAR_GET(fh1_dk_compresion_profundidad) ? DkImageFlags_HwCompression : 0u);
+  const uint32_t flags_z = FlagsZ(ancho_img, muestras);
   const float escala_dr = de_hud ? kEscalaHud : EscalaDeClase(pitch, muestras);
   // Port 593 (renut_dynamic_keep_sets): reuse a parked depth target matching this key & scale before allocating.
   for (auto [it, fin] = profundidades_aparcadas_.equal_range(clave); it != fin; ++it) {
@@ -3069,8 +3405,7 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
   // Color and depth resolved textures both use hardware compression when enabled (lossless Maxwell compression,
   // matching DestinoColor/DestinoProfundidad and keeping resolved color buffers compressed across post-process).
   const uint32_t flags =
-      profundidad ? DkImageFlags_UsageRender |
-                        (REXCVAR_GET(fh1_dk_compresion_profundidad) ? DkImageFlags_HwCompression : 0u)
+      profundidad ? FlagsZ(ancho, 1)
                   : DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine |
                         (REXCVAR_GET(fh1_dk_compresion_color) ? DkImageFlags_HwCompression : 0u);
   if (!CrearImagen(r.imagen, DkImageType_2D, formato_host, ancho, alto, 1, 1, flags, "resolved texture", 1, escala)) {
@@ -3132,8 +3467,7 @@ const ImagenDk* RenderDk::ResueltaCompuesta(uint32_t base, uint32_t ancho, uint3
   }
   if (!c.imagen.viva) {
     const uint32_t flags =
-        primera->profundidad ? DkImageFlags_UsageRender |
-                                   (REXCVAR_GET(fh1_dk_compresion_profundidad) ? DkImageFlags_HwCompression : 0u)
+        primera->profundidad ? FlagsZ(ancho, 1)
                              : DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine |
                                    (REXCVAR_GET(fh1_dk_compresion_color) ? DkImageFlags_HwCompression : 0u);
     if (!CrearImagen(c.imagen, DkImageType_2D, primera->formato, ancho, alto, 1, 1, flags,
@@ -3549,6 +3883,9 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
     return false;
   }
   const int32_t banda = BandaDeMosaico(reg);
+  if (copiar && ResuelveBytesDeZ(info_color & 0xFFF, pitch, reg.rb_copy_dest_base & 0x1FFFFFFF, borrar_color || ((control >> 9) & 0x1))) {
+    return true;
+  }
   // the-crew-nx: a 4x surface is the 1x image of twice the pitch (crew_edram): its rectangle there is twice as large
   // and the resolve averages each 2x2 (the stretching copy's bilinear tap at the middle of the four).
   const int32_t kms = PasoMuestras(reg.rb_surface_info);
@@ -3742,11 +4079,16 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
                            dx == 0 && dy == 0 && ancho == resuelta->imagen.ancho && alto == resuelta->imagen.alto;
       // What the resolve reads must be there: the useful area grows to it, a pending clear is done, the band too.
       // Skip RestaurarContenido on bands 1..N of a non-clearing 3-band swap chain (the full target already swapped on band 0).
+      // the-crew-nx: the game resolves its reflections twice in a row to the same texture: the second one changes nothing.
+      const bool repetida = hot_.crew_edram && !borrar_color && !se_lee && !es_frontal && !ms && !encoger && escala == 1.0f &&
+                            resuelta->escrita && !resuelta->en_cubo_directo && x0 == 0 && fy0 == 0 && dx == 0 && dy == 0 &&
+                            ancho == destino_render->ancho && alto == destino_render->alto &&
+                            SonIguales(*destino_render, resuelta->imagen, base_resuelta);
       const bool cont_sin_borrado =
           !frontal && !encoger && !ms &&
           EsContinuacionIntercambioSinBorrado(*destino_render, resuelta->imagen, uint32_t(x0), uint32_t(fy0), ancho,
                                               alto, dx, dy, escala, borrar_color);
-      if (!cont_sin_borrado) {
+      if (!cont_sin_borrado && !repetida) {
         RestaurarContenido(*destino_render, true);
       }
       if (fy1 > 0) {
@@ -3755,7 +4097,9 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
       }
       HacerBorradoPendiente(*destino_render);
       CompletarBanda(*destino_render, uint32_t(std::max(fy1, 0)), false, 0);
-      if (frontal && uint32_t(x0) < destino_render->ancho && ancho && alto) {
+      if (repetida) {
+        ++z_iguales_;
+      } else if (frontal && uint32_t(x0) < destino_render->ancho && ancho && alto) {
         if (frontal_.pendiente && frontal_.base != base_resuelta) {
           MaterializarFrontal();
         }
@@ -3840,6 +4184,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
             destino_render->contenido_invalido = true;
             destino_render->resuelta_base = base_resuelta;
             destino_render->resuelta_indice_swap = idx_res_color;
+            Iguala(*destino_render, resuelta->imagen);
           }
           if (!resuelta->escrita) {
             resuelta->escrita = true;
@@ -4504,7 +4849,10 @@ void RenderDk::RestaurarContenido(ImagenDk& destino, bool para_resolver) {
   // Learned per resolved texture and per-frame resolve slot: swapping this resolve without a clear forced an immediate
   // full restore copy plus extra ZCULL & texture cache invalidations (e.g. 1DAC5000's mid-scene depth resolve, while
   // its end-of-scene depth resolve can still zero-copy swap cleanly).
-  it->second.no_intercambiar_mascara |= (1u << std::min<uint32_t>(destino.resuelta_indice_swap, 31u));
+  // the-crew-nx: never here: a swap that is given back costs the same one copy, and what one frame needs the next does not.
+  if (!hot_.crew_edram) {
+    it->second.no_intercambiar_mascara |= (1u << std::min<uint32_t>(destino.resuelta_indice_swap, 31u));
+  }
   AsegurarTrabajo();
   EmitirCieloPendiente();
   UnionBorrado(destino.serie, 0, destino.alto);  // the target is written whole
@@ -4529,6 +4877,7 @@ void RenderDk::RestaurarContenido(ImagenDk& destino, bool para_resolver) {
     dkCmdBufCopyImage(nucleo_.comandos(), &origen_vista, &a, &destino_vista, &b, 0);
     MarcarTransferencia(4, &it->second.imagen, &destino, a.width, a.height);
   }
+  Iguala(destino, it->second.imagen);
   borrado_previo_.erase(destino.serie);
   invalidar_zcull_ |= destino.profundidad;
   destino.alto_borrado = destino.alto;  // all of it holds the texture's content now: no band left
@@ -4666,6 +5015,10 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
                       alto == profundidad->alto && resuelta->imagen.ancho == profundidad->ancho &&
                       resuelta->imagen.alto == profundidad->alto && resuelta->imagen.formato == profundidad->formato &&
                       resuelta->imagen.escala == profundidad->escala;
+  if (entero && !borrara && !espera_z && resuelta->escrita && SonIguales(*profundidad, resuelta->imagen, base)) {
+    ++z_iguales_;  // the-crew-nx: the texture already holds exactly this
+    return;
+  }
   if (sin_copia && entero && profundidad->muestras <= 1 && (borrara || sin_borrado_z)) {
     IntercambiarImagenes(*profundidad, resuelta->imagen);
     profundidad->contenido_invalido = true;  // its content is in the texture now
@@ -5117,7 +5470,8 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
   lecturas_diferidas_.push_back({imagen.imagen, imagen.serie, offset, dx, dy, ancho, alto});
   l.pendientes.push_back({offset, reg.rb_copy_dest_base, x0, y0, ancho, alto, reg.rb_copy_dest_pitch & 0x3FFF,
                           (reg.rb_copy_dest_pitch >> 16) & 0x3FFF, reg.rb_copy_dest_info,
-                          dr_lecturas_congeladas_ != 0});  // just after a change of scale the game does not get it (no flash)
+                          dr_lecturas_congeladas_ != 0,  // just after a change of scale the game does not get it (no flash)
+                          imagen.formato == DkImageFormat_R32_Float ? crew_cuadro_gpu.load() + 1 : 0});
   if (lecturas_hechas_++ == 0) {
     REXLOG_INFO("[deko3d] read-back of resolved textures of up to {} texels (the first: {:08X}, {}x{})",
                 REXCVAR_GET(fh1_nativo_leer_resueltas_texels), reg.rb_copy_dest_base, ancho, alto);
@@ -5428,6 +5782,9 @@ void RenderDk::EscribirLecturas(uint32_t ranura) {
       escribir_todos([b0, b1, b2, b3](const uint8_t* s) {
         return uint32_t(s[b0]) | (uint32_t(s[b1]) << 8) | (uint32_t(s[b2]) << 16) | (uint32_t(s[b3]) << 24);
       });
+    }
+    if (p.cuadro) {
+      crew_profundidad_cuadro.store(p.cuadro);  // whose depth the game's memory holds now
     }
     ++lecturas_escritas_;
   }
@@ -6704,6 +7061,12 @@ bool RenderDk::Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swa
   if (!llamada) {
     CerrarTrabajo();
   }
+  if (!z_como_color_) {
+    ProbarZComoColor();
+  }
+  if (static const int32_t turno = REXCVAR_GET(crew_z_compara); turno > 0 && !compara_z_.hecha) {
+    CompararFormaZ(turno);
+  }
   hud_activo_ = hud_escena_ = hud_luz_ = hud_listo_ = false;  // the next frame's scene has its own target again
   rt_cache_valido_ = false;
   ++fotograma_;
@@ -7106,6 +7469,11 @@ void RenderDk::InformePeriodico() {
                        oc.tramos_contados, oc.tramos_sin_espacio, oc.consultas_publicadas,
                        oc.consultas_publicadas ? double(oc.muestras_publicadas) / double(oc.consultas_publicadas) : 0.0,
                        oc.max_muestras);
+  }
+  if (z_directas_ || z_iguales_) {
+    FH1_INFORME_ANILLO("[deko3d] the-crew-nx, in total: {} depth trips through colour made as one copy ({} broken), {} resolves "
+                       "skipped because the texture already held it, {} swaps and {} given back",
+                       z_directas_, z_directa_fallos_, z_iguales_, intercambios_, restauraciones_);
   }
   FH1_INFORME_ANILLO(
       "[deko3d] per frame: {:.1f} copy draws on the 3D engine ({:.2f} Mpx), {:.1f} experimental copy-engine transfers "

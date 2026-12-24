@@ -33,6 +33,7 @@ def acc(b, p, z, cp):
             elif a == 0x81: t = "gotoFrame %d" % struct.unpack("<H", x)
             elif a == 0x8C: t = "gotoLabel " + x[:-1].decode("latin-1")
             elif a == 0x87: t = "reg%d=" % x[0]
+            elif a == 0x83: t = "url " + x.replace(b"\0", b" ").decode("latin-1")
         except (IndexError, ValueError, struct.error): t += " ?"
         sal.append("%06X %s" % (p, t)); p = q
 def tags(p, z, donde):

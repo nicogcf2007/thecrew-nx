@@ -95,6 +95,9 @@ struct ImagenDk {
   // a target, a clear, a copy into it). It only ever goes up; 0 = never written. A copy whose source has not moved
   // since the previous one into the same image is the same copy twice.
   uint64_t escritura = 0;
+  // the-crew-nx: a target filled with a texture, or whose image was given to it: the texture's image and both write
+  // stamps then. While they hold, target and texture are the same and resolving one to the other does nothing.
+  uint64_t igual_serie = 0, igual_escritura = 0, igual_propia = 0;
   // The last copy made into this image: if the guest asks for the same region of the same source again and nothing has
   // written either image since, the image already holds those pixels and the copy is not repeated (Copiar3D).
   using UltimaCopia = fh1::nativo::UltimaCopia;
@@ -404,9 +407,44 @@ class RenderDk final : public DestinosNativos {
   uint64_t transitorias_miradas_ = 0, transitorias_viejas_ = 0;  // crew_mira_transitorias
   uint64_t colores_a_profundidad_ = 0;
   DkShader fs_color_a_z_{}, fs_estencil_{}, fs_estencil_color_{}, fs_bits_7e3_{};
+  // crew_z_como_color: depth copies written as colour. 0 not tried yet, 1 yes, -1 no
+  DkShader fs_z_a_bytes_{}, fs_color_a_bytes_{};
+  int8_t z_como_color_ = 0;
+  uint64_t copias_z_color_ = 0;
+  uint32_t FlagsZ(uint32_t ancho, uint32_t muestras) const;
+  // crew_z_directa: The Crew puts its scene depth back in EDRAM by drawing the depth texture's bytes on a colour target at
+  // the depth's base, and resolves that target over the same texture, which nobody reads before the next depth resolve.
+  // Seen whole a few times (kVecesZDirecta), neither the draw nor the resolve is made: the texture is copied to the target.
+  static constexpr uint32_t kVecesZDirecta = 4;
+  struct ZDirecta {
+    enum : uint8_t { kNada, kDibujada, kResuelta } fase = kNada;
+    bool saltada = false;                    // this time neither was made
+    uint32_t base = 0, pitch = 0, textura = 0;  // EDRAM base and pitch, address of the depth texture
+    uint64_t serie = 0, escritura = 0;       // the texture's image when it was drawn
+    uint64_t dibujo = 0;
+  } z_directa_;
+  uint32_t z_directa_vistas_ = 0;   // whole trips seen in a row
+  uint32_t z_directa_fallos_ = 0;   // a skipped one that did not end as expected: three and it is left alone
+  uint64_t z_directas_ = 0, z_iguales_ = 0;
+  bool DibujaBytesDeZ(const uint32_t* r, const uint64_t* claves, uint32_t pitch, uint32_t mascaras, uint32_t cuenta);
+  bool ResuelveBytesDeZ(uint32_t base_color, uint32_t pitch, uint32_t textura, bool borra);
+  void RompeZDirecta(const char* que);
+  void ProbarZComoColor();
+  // crew_z_compara: the scene's depth without compression and copied as colour, or compressed and copied as depth.
+  struct ComparaZ {
+    bool empezada = false, hecha = false;
+    uint32_t turno = 0, cuadros = 0, n[2] = {};
+    uint64_t ns = 0, copias = 0, dibujos = 0;
+    double ms[2] = {}, ms_copias[2] = {};
+  } compara_z_;
+  std::vector<ImagenDk> reserva_z_;  // the images of the form not in use
+  void CompararFormaZ(int32_t cuadros_por_turno);
+  void CambiarFormaZ(bool como_color);
   bool fs_alias_intentado_ = false, fs_alias_valido_ = false;
   bool ShadersDeAlias();
   bool BorradoRapidoDeColor(const PeticionDibujo& p, uint32_t pitch, bool cuatro_muestras);
+  bool BorraTodaLaZ(const PeticionDibujo& p);
+  bool pase_borra_z_ = false;  // the draw that opens the pass overwrites its whole depth target
   void CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool borrara);
   // fh1_nativo_omitir_resueltas_repetidas: true when `destino` already holds this exact copy (same source region, same
   // place, same scale, and neither image written since it was made); `guardar` remembers it as the destination's last
@@ -573,6 +611,7 @@ class RenderDk final : public DestinosNativos {
     uint32_t pitch = 0, alto_destino = 0;  // RB_COPY_DEST_PITCH
     uint32_t info = 0;                     // RB_COPY_DEST_INFO
     bool congelada = false;                // recorded just after a change of scale: measured and logged, not written to the game
+    uint32_t cuadro = 0;                   // the-crew-nx: swap count when resolved (only the culling's depth; 0: another one)
   };
   struct LecturasRanura {
     std::vector<LecturaDk> pendientes;
@@ -1367,6 +1406,13 @@ class RenderDk final : public DestinosNativos {
   uint64_t escrituras_ = 0;
   // Every write into an image goes through this one (a draw, a clear, a copy, a swap): the stamp is what invalidates ImagenDk::ultima_copia.
   void Escribio(ImagenDk& imagen) { imagen.escritura = ++escrituras_; }
+  static void Iguala(ImagenDk& destino, const ImagenDk& textura) {
+    destino.igual_serie = textura.serie, destino.igual_escritura = textura.escritura, destino.igual_propia = destino.escritura;
+  }
+  static bool SonIguales(const ImagenDk& destino, const ImagenDk& textura, uint32_t base) {
+    return destino.igual_serie == textura.serie && destino.igual_escritura == textura.escritura && !destino.borrado_pendiente &&
+           (destino.contenido_invalido ? destino.resuelta_base == base : destino.igual_propia == destino.escritura);
+  }
   // The 3D engine copies by shape since the last report (Copiar3D): flat 32-entry table (Port 638b, zero unordered_map).
   static constexpr uint32_t kMaxFormasCopia = 32;
   std::array<uint64_t, kMaxFormasCopia> censo_copias_forma_{};
