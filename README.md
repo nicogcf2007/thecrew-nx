@@ -22,25 +22,30 @@ Seen on a real console:
 - Same clocks with the shader cache, the fourth core and the hand-written instance loop: **17.7 FPS** on average over 542 s,
   lowest 11.5.
 - Two later sessions: **18.5 FPS** (lowest 13.2) and **17.8 FPS** (lowest 13.9) on average, the second in the city.
-- Latest session: **19.8 FPS** on average while driving (575 s), between 4.5 and 29.7; 17 to 19 in the city.
+- The one before the last: **19.8 FPS** on average while driving (575 s), between 4.5 and 29.7; 17 to 19 in the city.
+- **Latest session (24 December 2026): 24.3 FPS** on average (326 s), lowest 15.4: 30, the game's own limit, in the country and
+  18 to 20 in the city. CPU at 1785 MHz.
+- No flicker when looking back or with the nitro in the outside cameras. **It still happens when looking back from the inside
+  camera**; we are on it.
+- After closing the map the HUD is back at once; the loading sign stays 1 or 2 s and there are 2 or 3 s of hitches. Fast travel
+  works well.
 - Leaving the headquarters works: the crash in its help page (below) no longer happens.
 - Threads that find a lock taken now look at it for 15 µs before sleeping: 17.9 FPS, against 14.8 when they sleep at once and
   16.3 with 5 µs (same drive, turns of 5 s).
 - Nintendo buttons and texts, without the store, code and Uplay entries of the main menu; the language and the player's name
   are the console's.
-- Closing the map is clearly faster than before (it took several seconds), but the HUD still took too long to come back.
 - The CPU is the limit (about 315 % of the 400 % four cores give, with the main thread the longest); the GPU needs about 36 ms
   per frame and waits another 16.
 
-Done and checked on the PC, not on the console yet:
+Done and checked on the PC; on the console only where it says so:
 
 - **Free camera.** The game ships the camera its makers used for photos and videos, and nothing ever creates it. While driving,
   click both sticks to turn it on and off: left stick flies, right stick looks, ZR and ZL go up and down, L and R zoom, the
   bottom button (B) goes faster, D-pad left and right change the time of day, up stops the time, down is slow motion, and the
   right button (A) leaves.
-- **Flicker when looking back.** To skip hidden objects the game compared the depth of one frame with the camera of another;
+- **Flicker when looking back** (confirmed on the console for the outside cameras). To skip hidden objects the game compared the depth of one frame with the camera of another;
   after a quick turn, things on screen were dropped for a frame. 6 of 7 turns failed before, 0 of 24 now.
-- **Looking back from the inside** zoomed in instead of turning.
+- **Looking back from the inside** zoomed in instead of turning (confirmed on the console).
 - **A help window that could not be closed** after leaving the headquarters: it opened before its page had loaded.
 - **Cheaper depth copies.** Copies took 12.7 of the GPU's 42 ms. Twice a frame the game draws its depth as colour, saves it
   and uses it as depth again: that is now one copy. Depth and stencil are also copied in one pass, as the colour of the same
@@ -142,12 +147,13 @@ la consola, y lo que manda a la gráfica se dibuja con deko3d. Sin emulador y si
 falta tu propia copia, una Switch con homebrew y compilarlo tú.
 
 **Estado:** se juega, pero va lento. En consola: 12,6 FPS de media en portátil con los relojes normales y 15,6 con la CPU
-a 1785 MHz; con la caché de shaders y el cuarto núcleo, entre 17,7 y 18,5. Botones y textos de Nintendo. Quedan tirones
+a 1785 MHz; en la última prueba (24 de diciembre de 2026), **24,3 de media**: 30 en el campo, que es el tope del juego, y de 18 a
+20 en la ciudad. Al cerrar el mapa quedan 2 o 3 s de tirones, y mirando atrás desde dentro del coche aún parpadean cosas. Botones y textos de Nintendo. Quedan tirones
 cortos, un fallo de partes verdes del HUD con el mapa abierto (corregido en el PC, sin confirmar en la consola) y el menú de
 apagado de la consola se congeló dos veces tras cerrarse el juego. Solo se ha probado con una partida ya empezada.
 
-**Lo último, comprobado en el PC y pendiente de la consola:** cámara libre (los dos sticks a la vez, conduciendo), sin parpadeo
-al mirar atrás, mirar atrás desde dentro del coche, la ventana de ayuda que no se cerraba y copias de profundidad más baratas.
+**Lo último.** Visto en la consola: sin parpadeo al mirar atrás en las cámaras de fuera ni con el nitro, y mirar atrás desde dentro
+del coche. Comprobado solo en el PC: cámara libre (los dos sticks a la vez, conduciendo), la ventana de ayuda que no se cerraba y copias de profundidad más baratas.
 En la consola ya se sale de la guarida sin que se cierre, y esperar 15 µs a los candados sube de 14,8 a 17,9 FPS.
 
 **La versión anterior trajo:** HUD y textos nítidos, a 1280x720; el HUD ya no tarda en
