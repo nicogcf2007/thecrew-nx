@@ -32,6 +32,7 @@ extern "C" int RexSwitchSetCoreLayout(int layout);
 // Lecturas de archivos del juego: numero, bytes, microsegundos y la mas larga desde la llamada anterior (host_path_file.cpp)
 extern "C" void RexIoLecturas(uint64_t salida[4]);
 extern "C" void RexIoArchivos(char* salida, size_t tam);
+extern "C" void RexIoAlmacen(uint64_t salida[4]);  // leidas de RAM, bytes, bytes cargados, archivos enteros
 
 REXCVAR_DEFINE_INT32(thecrew_frena_ms, 0, "The Crew",
                      "Solo para pruebas en el PC: milisegundos que duerme cada cuadro, para ir a los FPS de la consola")
@@ -54,6 +55,7 @@ REXCVAR_DEFINE_STRING(thecrew_dibuja_en, "", "The Crew",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 #if defined(__SWITCH__)
 extern std::atomic<bool> crew_muestrea_pilas;  // switch_perf.cpp: solo mientras conduce sola
+extern std::atomic<unsigned> crew_captura_ms;   // idem: captura corta de los tres hilos que marcan el ritmo
 extern std::atomic<unsigned long long> crew_ultimo_cuadro;  // switch_perf.cpp: que hace cada hilo en los cuadros largos
 extern std::atomic<unsigned> crew_cuadro_largo_ms;
 extern "C" void RexSwitchPerfHitch(unsigned long start, unsigned long end);
@@ -63,6 +65,11 @@ REXCVAR_DEFINE_INT32(thecrew_tirones_ms, 250, "The Crew",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 #endif
 std::atomic<bool> crew_sin_dibujar{false};  // lo mira el motor en cada dibujo
+
+REXCVAR_DEFINE_INT32(thecrew_captura_s, 0, "The Crew",
+                     "Switch: segundos que apunta que hacen los hilos principales: una vez tras 60 s conduciendo y otra "
+                     "40 s despues de cerrar el mapa (0: nunca)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_INT32(thecrew_ia_negro_ms, 60, "The Crew",
                      "Mientras se recoloca el coche con la pantalla en negro, milisegundos por cuadro para preparar las rutas "
@@ -223,6 +230,8 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
 #endif
   };
   escribe("The Crew: medida cada 5 s. En cada linea, lecturas de la tarjeta: cuantas, MB, ms sumados y la mas larga.\n\n");
+  std::string estado_ultimo;
+  auto estado_desde = Reloj::now();
   auto t0 = Reloj::now();
   uint32_t c0 = 0;
   double conduciendo = 0, suma = 0, minimo = 1e9;
@@ -248,8 +257,25 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
 #else
   auto nucleos = [](int) {};
 #endif
+#if defined(__SWITCH__)
+  int capturas = 0;
+  double cap_drive = 0;
+  bool mapa_visto = false;
+#endif
   while (!para.load()) {
-    for (int i = 0; i < 50 && !para.load() && !pide_salir.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for (int i = 0; i < 50 && !para.load() && !pide_salir.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      // Cada cambio de estado con su hora, para saber cuanto tarda en abrir y cerrar el mapa, reaparecer, etc.
+      if (std::string e = Ruta(); e != estado_ultimo) {
+        const auto ya = Reloj::now();
+        char x[500];
+        std::snprintf(x, sizeof x, "  %6.1f s cuadro %u, tras %.1f s: %s\n", std::chrono::duration<double>(ya - inicio).count(),
+                      cuadros.load(), std::chrono::duration<double>(ya - estado_desde).count(), e.substr(0, 400).c_str());
+        estado_ultimo = std::move(e);
+        estado_desde = ya;
+        escribe(x);
+      }
+    }
     const auto t1 = Reloj::now();
     const double s = std::chrono::duration<double>(t1 - t0).count();
     const uint32_t c1 = cuadros.load(), dc = c1 - c0;
@@ -271,9 +297,15 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
     RexIoLecturas(io);
     char t[900], archivos[240];
     RexIoArchivos(archivos, sizeof archivos);
-    std::snprintf(t, sizeof t, "%5.0f s %5.1f FPS cuadro %u mando %u lee %llu/%.1f/%.0f/%.0f %s | %s\n",
+    uint64_t alm[4];
+    RexIoAlmacen(alm);
+    static uint64_t alm_antes = 0;
+    const uint64_t de_ram = alm[0] - alm_antes;
+    alm_antes = alm[0];
+    std::snprintf(t, sizeof t, "%5.0f s %5.1f FPS cuadro %u mando %u lee %llu/%.1f/%.0f/%.0f ram %llu/%llu MB %s | %s\n",
                   std::chrono::duration<double>(t1 - inicio).count(), fps, c1, lecturas.load(),
                   (unsigned long long)io[0], double(io[1]) / 1048576.0, double(io[2]) / 1000.0, double(io[3]) / 1000.0,
+                  (unsigned long long)de_ram, (unsigned long long)(alm[2] >> 20),
                   r.empty() ? "arrancando" : r.substr(0, 400).c_str(), archivos);
     escribe(t);
     {
@@ -299,6 +331,22 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
         }
       }
     }
+#if defined(__SWITCH__)
+    if (const int cap = REXCVAR_GET(thecrew_captura_s); cap > 0 && !activa.load() && capturas < 2) {
+      if (r.find("Navigate") != std::string::npos) {
+        mapa_visto = capturas > 0;
+        cap_drive = 0;
+      } else if (mundo && r.find("Drive") != std::string::npos) {
+        cap_drive += s;
+      }
+      if (capturas ? mapa_visto && cap_drive >= 40 : cap_drive >= 60) {
+        ++capturas;
+        cap_drive = 0;
+        crew_captura_ms.store(unsigned(cap) * 1000);
+        escribe("--- captura " + std::to_string(capturas) + ": " + std::to_string(cap) + " s ---\n");
+      }
+    }
+#endif
     if (nuc_paso >= 0 && !activa.load()) {
       const bool sirve = mundo && r.find("Drive") != std::string::npos;
       if (nuc_puesto && sirve) {  // los 5 s que acaban de pasar fueron enteros con este reparto

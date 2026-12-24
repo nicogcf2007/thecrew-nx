@@ -11,6 +11,30 @@ index b9fe2dc..bad4def 100644
    MemoryReader memoryReader_;
  
    // Notify all PENDING functions that a new function was added
+diff --git a/include/rex/filesystem/devices/host_path_file.h b/include/rex/filesystem/devices/host_path_file.h
+index 26b28a7..f95cb50 100644
+--- a/include/rex/filesystem/devices/host_path_file.h
++++ b/include/rex/filesystem/devices/host_path_file.h
+@@ -74,6 +74,10 @@ struct StatsRanges {
+ };
+ StatsRanges ReadStatsRanges();
+ 
++namespace ram_store {
++struct File;
++}
++
+ class HostPathFile : public File {
+  public:
+   HostPathFile(uint32_t file_access, HostPathEntry* entry,
+@@ -148,6 +152,8 @@ class HostPathFile : public File {
+   uint32_t cache_id_ = 0;
+   // Tag in the startup trace (0 = not traced). See startup_trace.cpp.
+   uint32_t trace_tag_ = 0;
++  // the-crew-nx: this file in the store of whole archives in RAM (nullptr = not kept there). See ram_store.h.
++  ram_store::File* store_ = nullptr;
+ };
+ 
+ }  // namespace rex::filesystem
 diff --git a/include/rex/ppc/float_be.h b/include/rex/ppc/float_be.h
 new file mode 100644
 index 0000000..918ae0c
@@ -684,11 +708,23 @@ index 205e19c..fac303c 100644
  int RexSwitchSystemCoreMode(void);
  unsigned RexSwitchAppCoreMask(void);
  bool RexSwitchMoveCurrentThreadToSystemCore(int priority);  /* priority -1: unchanged. False without a system core */
+diff --git a/src/filesystem/CMakeLists.txt b/src/filesystem/CMakeLists.txt
+index 9385f6c..1b1dd7f 100644
+--- a/src/filesystem/CMakeLists.txt
++++ b/src/filesystem/CMakeLists.txt
+@@ -15,6 +15,7 @@ add_library(rexfilesystem OBJECT
+     devices/null_file.cpp
+     devices/pack_device.cpp
+     devices/pack_storage_switch.cpp
++    devices/ram_store.cpp
+     devices/startup_trace.cpp
+     devices/stfs_container_device.cpp
+     devices/stfs_container_entry.cpp
 diff --git a/src/filesystem/devices/host_path_file.cpp b/src/filesystem/devices/host_path_file.cpp
-index 1799938..769d92c 100644
+index 1799938..28e5bb0 100644
 --- a/src/filesystem/devices/host_path_file.cpp
 +++ b/src/filesystem/devices/host_path_file.cpp
-@@ -9,6 +9,12 @@
+@@ -9,15 +9,24 @@
   * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
   */
  
@@ -701,7 +737,8 @@ index 1799938..769d92c 100644
  #include <rex/filesystem/devices/host_path_device.h>
  #include <rex/filesystem/devices/host_path_entry.h>
  #include <rex/filesystem/devices/host_path_file.h>
-@@ -16,8 +22,10 @@
++#include "ram_store.h"
+ #include "startup_trace.h"
  
  #include <algorithm>
  #include <atomic>
@@ -712,7 +749,7 @@ index 1799938..769d92c 100644
  #include <memory>
  #include <mutex>
  #include <new>
-@@ -69,6 +77,10 @@ REXCVAR_DEFINE_INT32(sa2_io_windows_max, 16, "Filesystem",
+@@ -69,6 +78,10 @@ REXCVAR_DEFINE_INT32(sa2_io_windows_max, 16, "Filesystem",
   * loading screens there is no correlation between slow reads and stutters. It is on because it
   * bounds the worst case and fixes short reads, not because a gain is expected.
   */
@@ -723,7 +760,7 @@ index 1799938..769d92c 100644
  REXCVAR_DEFINE_INT32(sa2_io_chunk_mb, 4, "Filesystem",
                       "Splits large direct reads into pieces of this many MB (0 = in a single call).");
  
-@@ -379,26 +391,34 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
+@@ -379,26 +392,34 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
   * ================================================================================================
   * The exact-range cache. See sa2_io_ranges_mb above.
   *
@@ -769,7 +806,7 @@ index 1799938..769d92c 100644
  uint64_t g_ranges_bytes = 0;
  bool g_ranges_no_memory = false;  // turned itself off for lack of RAM: not retried
  
-@@ -477,13 +497,12 @@ bool IsSweepAndNote(uint32_t id, uint64_t displacement, uint32_t request) {
+@@ -477,13 +498,12 @@ bool IsSweepAndNote(uint32_t id, uint64_t displacement, uint32_t request) {
  std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t displacement,
                                                          uint32_t request) {
    std::lock_guard lock(g_ranges_mutex);
@@ -788,7 +825,7 @@ index 1799938..769d92c 100644
  }
  
  /*
-@@ -522,6 +541,7 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
+@@ -522,6 +542,7 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
        std::lock_guard lock(g_ranges_mutex);
        had = g_ranges_bytes >> 20;
        g_ranges_no_memory = true;
@@ -796,7 +833,7 @@ index 1799938..769d92c 100644
        g_ranges.clear();
        g_ranges_bytes = 0;
      }
-@@ -535,30 +555,19 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
+@@ -535,30 +556,19 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
  
    const size_t cap = size_t(REXCVAR_GET(sa2_io_ranges_mb)) * 1024u * 1024u;
    std::lock_guard lock(g_ranges_mutex);
@@ -836,7 +873,25 @@ index 1799938..769d92c 100644
      g_ranges_evictions.fetch_add(1, std::memory_order_relaxed);
    }
    g_ranges_inputs.store(g_ranges.size(), std::memory_order_relaxed);
-@@ -778,8 +787,72 @@ X_STATUS HostPathFile::DirectRead(std::span<uint8_t> buffer, size_t byte_offset,
+@@ -627,6 +637,9 @@ HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
+   if (file_handle_ && entry && entry->is_read_only() && !wants_write) {
+     trace_tag_ = startup_trace::OnOpen(static_cast<HostPathDevice*>(entry->device()), entry->path());
+   }
++  if (file_handle_ && entry && entry->is_read_only() && !wants_write) {
++    store_ = ram_store::OnOpen(entry->host_path(), entry->size());
++  }
+   if (file_handle_ && kb > 0 && entry && entry->is_read_only() && !wants_write) {
+     const int64_t max = REXCVAR_GET(sa2_io_windows_max);
+     if (g_live_windows.fetch_add(1, std::memory_order_relaxed) < max) {
+@@ -694,6 +707,7 @@ bool HostPathFile::FillWindow(size_t byte_offset, size_t request, std::span<uint
+ 
+   size_t read = 0;
+   ++filled_window_;
++  ram_store::NoteDiskRead();
+   g_filled.fetch_add(1, std::memory_order_relaxed);
+   if (!file_handle_->Read(byte_offset, window_.data(), window_size_, &read)) {
+     // Real error. The window is turned off and the normal path answers.
+@@ -778,8 +792,73 @@ X_STATUS HostPathFile::DirectRead(std::span<uint8_t> buffer, size_t byte_offset,
    return X_STATUS_SUCCESS;
  }
  
@@ -867,7 +922,8 @@ index 1799938..769d92c 100644
 +  uint32_t repetidas = 0;
 +  for (const auto& x : v) repetidas += x.second.second;
 +  size_t n = size_t(std::snprintf(salida, tam, "repe %u", repetidas));
-+  for (size_t i = 0; i < v.size() && i < 3 && n < tam; ++i) {
++  for (size_t i = 0; i < v.size() && n < tam; ++i) {
++    if (i >= 3 && v[i].first.find("voices") == std::string::npos) continue;  // las voces siempre: van por idioma
 +    n += size_t(std::snprintf(salida + n, tam - n, " %s %u/%u", v[i].first.c_str(), v[i].second.first, v[i].second.second));
 +  }
 +}
@@ -909,7 +965,29 @@ index 1799938..769d92c 100644
    // No handle means a directory (see HostPathEntry::Open). A directory is enumerated, not read.
    if (!file_handle_) {
      return X_STATUS_FILE_IS_A_DIRECTORY;
-@@ -849,6 +922,16 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+@@ -801,6 +880,21 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+     }
+     return X_STATUS_SUCCESS;
+   }
++  // the-crew-nx: the archives that are whole in RAM (ram_store.h)
++  if (store_ && ram_store::Read(store_, byte_offset, buffer)) {
++    *out_bytes_read = request;
++    if (REXCVAR_GET(io_test_check_ranges)) {
++      static std::atomic<uint64_t> good{0}, bad{0};
++      std::vector<uint8_t> again(request);
++      size_t got = 0;
++      const X_STATUS st = DirectRead(again, byte_offset, &got);
++      const bool same = st == X_STATUS_SUCCESS && got == request && !std::memcmp(again.data(), buffer.data(), request);
++      if (!same) REXLOG_ERROR("[io] store: WRONG data at {} +{}", byte_offset, request);
++      const uint64_t k = (same ? good : bad).fetch_add(1) + 1;
++      if (k == 1 || k % 1000 == 0) REXLOG_INFO("[io] store checked: {} reads right, {} wrong", good.load(), bad.load());
++    }
++    return X_STATUS_SUCCESS;
++  }
+   if (active_window_ && request && request <= window_size_ / kSubmissionMaxFraction) {
+     // The request falls entirely within what is already in RAM.
+     if (window_bytes_ && byte_offset >= window_start_ &&
+@@ -849,6 +943,16 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
      if (auto data = SearchRange(cache_id_, byte_offset, uint32_t(request))) {
        const size_t n = std::min(data->size(), request);
        std::memcpy(buffer.data(), data->data(), n);
@@ -926,7 +1004,7 @@ index 1799938..769d92c 100644
        *out_bytes_read = n;
        g_ranges_hits.fetch_add(1, std::memory_order_relaxed);
        g_ranges_bytes_ram.fetch_add(n, std::memory_order_relaxed);
-@@ -866,6 +949,9 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+@@ -866,8 +970,13 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
      }
    }
  
@@ -934,8 +1012,279 @@ index 1799938..769d92c 100644
 +    std::this_thread::sleep_for(std::chrono::microseconds(delay));
 +  }
    g_direct.fetch_add(1, std::memory_order_relaxed);
++  ram_store::NoteDiskRead();
    const X_STATUS state = DirectRead(buffer, byte_offset, out_bytes_read);
++  ram_store::NoteDiskRead();
  
+   /*
+    * And here what just arrived is stored. None of this happens with a shared lock held: the read
+diff --git a/src/filesystem/devices/ram_store.cpp b/src/filesystem/devices/ram_store.cpp
+new file mode 100644
+index 0000000..a19efcf
+--- /dev/null
++++ b/src/filesystem/devices/ram_store.cpp
+@@ -0,0 +1,216 @@
++// the-crew-nx: whole data archives kept in RAM. See ram_store.h.
++#include "ram_store.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <list>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include <rex/cvar.h>
++#include <rex/filesystem.h>
++#include <rex/logging.h>
++#include <rex/platform.h>
++#include <rex/string.h>
++
++#if REX_PLATFORM_SWITCH
++#include <unistd.h>
++extern "C" char* fake_heap_end;
++extern "C" void RexSwitchSetCurrentThreadPriority(int priority);
++#endif
++
++REXCVAR_DEFINE_STRING(sa2_io_store_files, "", "Filesystem",
++                      "Archives copied whole to RAM, by file name, in this order, separated by commas (empty = off). "
++                      "Only those the game opens, and only read-only data.");
++REXCVAR_DEFINE_INT32(sa2_io_store_mb, 1000, "Filesystem", "Cap of the archives kept in RAM, in MB");
++REXCVAR_DEFINE_INT32(sa2_io_store_margin_mb, 700, "Filesystem",
++                     "Switch only: heap that must stay free after each archive, in MB (the graphics memory comes from it)");
++REXCVAR_DEFINE_INT32(sa2_io_store_piece_kb, 512, "Filesystem", "Size of each read of the store's thread, in KB");
++REXCVAR_DEFINE_INT32(sa2_io_store_quiet_ms, 4, "Filesystem",
++                     "The store's thread waits until the game has not read from the disk for this long (at most 40 ms)");
++REXCVAR_DEFINE_INT32(sa2_io_store_priority, 58, "Filesystem", "Switch only: Horizon priority of the store's thread");
++
++namespace rex::filesystem::ram_store {
++
++using Clock = std::chrono::steady_clock;
++
++struct File {
++  std::filesystem::path path;
++  std::string name;
++  uint64_t size = 0;
++  size_t order = 0;
++  uint8_t* data = nullptr;             // written by the thread before `ready` leaves 0
++  std::atomic<uint64_t> ready{0};      // bytes from the start that are in RAM
++  bool done = false;                   // loaded or given up (the lock)
++};
++
++namespace {
++struct State {
++  std::mutex lock;
++  std::list<File> files;  // never removed: the records are handed out as plain pointers
++  std::vector<std::string> wanted;
++  bool started = false;
++  std::atomic<int64_t> last_disk_read{0};
++  std::atomic<uint64_t> hits{0}, bytes_served{0}, bytes_loaded{0};
++  std::atomic<uint32_t> files_loaded{0}, files_seen{0};
++};
++State& G() {
++  static State* s = new State();  // the thread outlives static destruction
++  return *s;
++}
++
++int64_t NowMs() {
++  return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
++}
++
++std::string Lower(std::string s) {
++  for (auto& c : s) {
++    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
++  }
++  return s;
++}
++
++bool RoomFor(uint64_t bytes) {
++#if REX_PLATFORM_SWITCH
++  const char* const top = static_cast<const char*>(sbrk(0));
++  const uint64_t room = fake_heap_end > top ? uint64_t(fake_heap_end - top) : 0;
++  return room >= bytes + (uint64_t(std::max(0, REXCVAR_GET(sa2_io_store_margin_mb))) << 20);
++#else
++  (void)bytes;
++  return true;
++#endif
++}
++
++void WaitForQuiet() {
++  const int64_t quiet = REXCVAR_GET(sa2_io_store_quiet_ms);
++  for (int i = 0; i < 20 && NowMs() - G().last_disk_read.load(std::memory_order_relaxed) < quiet; ++i) {
++    std::this_thread::sleep_for(std::chrono::milliseconds(2));
++  }
++}
++
++// Reads the whole file. Its record is usable from the first piece on.
++bool Load(File& f) {
++  State& g = G();
++  auto handle = FileHandle::OpenExisting(f.path, FileAccess::kGenericRead);
++  if (!handle) return false;
++  uint8_t* const data = static_cast<uint8_t*>(std::malloc(size_t(f.size)));
++  if (!data) return false;
++  f.data = data;
++  const size_t piece = size_t(std::max(64, REXCVAR_GET(sa2_io_store_piece_kb))) << 10;
++  uint64_t at = 0;
++  while (at < f.size) {
++    WaitForQuiet();
++    size_t n = 0;
++    if (!handle->Read(size_t(at), data + at, size_t(std::min<uint64_t>(piece, f.size - at)), &n) || !n) {
++      return false;  // what is already in RAM is good and stays
++    }
++    at += n;
++    f.ready.store(at, std::memory_order_release);
++    g.bytes_loaded.fetch_add(n, std::memory_order_relaxed);
++    std::this_thread::yield();
++  }
++  return true;
++}
++
++void Loop() {
++  State& g = G();
++#if REX_PLATFORM_SWITCH
++  RexSwitchSetCurrentThreadPriority(REXCVAR_GET(sa2_io_store_priority));
++#endif
++  const uint64_t cap = uint64_t(std::max(0, REXCVAR_GET(sa2_io_store_mb))) << 20;
++  uint64_t reserved = 0;
++  for (;;) {
++    File* next = nullptr;
++    {
++      const std::lock_guard<std::mutex> l(g.lock);
++      for (File& f : g.files) {
++        if (!f.done && (!next || f.order < next->order)) next = &f;
++      }
++      if (next) next->done = true;
++    }
++    if (!next) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(200));
++      continue;
++    }
++    if (reserved + next->size > cap || !RoomFor(next->size)) {
++      REXFS_INFO("[io] store: '{}' ({} MB) stays on the disk: no room ({} MB of {} used)", next->name, next->size >> 20,
++                 reserved >> 20, cap >> 20);
++      continue;
++    }
++    const auto t0 = Clock::now();
++    const bool ok = Load(*next);
++    if (next->data) reserved += next->size;
++    if (ok) g.files_loaded.fetch_add(1, std::memory_order_relaxed);
++    const double s = std::chrono::duration<double>(Clock::now() - t0).count();
++    REXFS_INFO("[io] store: {} {} ({:.1f} MB in {:.1f} s, {} MB in all)", rex::path_to_utf8(next->path), ok ? "in RAM" : "FAILED",
++               double(next->ready.load()) / 1048576.0, s, reserved >> 20);
++  }
++}
++}  // namespace
++
++File* OnOpen(const std::filesystem::path& host_path, uint64_t size) {
++  State& g = G();
++  const std::string name = Lower(rex::path_to_utf8(host_path.filename()));
++  const std::lock_guard<std::mutex> l(g.lock);
++  if (g.wanted.empty()) {
++    const std::string list = REXCVAR_GET(sa2_io_store_files);
++    for (size_t i = 0; i < list.size();) {
++      const size_t j = std::min(list.find(',', i), list.size());
++      if (j > i) g.wanted.push_back(Lower(list.substr(i, j - i)));
++      i = j + 1;
++    }
++    if (g.wanted.empty()) return nullptr;
++  }
++  const auto it = std::find(g.wanted.begin(), g.wanted.end(), name);
++  if (it == g.wanted.end() || !size) return nullptr;
++  for (File& f : g.files) {
++    if (f.path == host_path) return f.size == size ? &f : nullptr;
++  }
++  File& f = g.files.emplace_back();
++  f.path = host_path;
++  f.name = name;
++  f.size = size;
++  f.order = size_t(it - g.wanted.begin());
++  g.files_seen.fetch_add(1, std::memory_order_relaxed);
++  if (!g.started) {
++    g.started = true;
++    try {
++      new std::thread(Loop);  // leaked on purpose: on the Switch detach() throws
++    } catch (const std::exception& e) {
++      REXFS_WARN("[io] store: no thread: {}", e.what());
++    }
++  }
++  return &f;
++}
++
++bool Read(const File* file, uint64_t offset, std::span<uint8_t> out) {
++  const uint64_t ready = file->ready.load(std::memory_order_acquire);
++  if (out.empty() || offset >= ready || out.size() > ready - offset) return false;
++  std::memcpy(out.data(), file->data + offset, out.size());
++  State& g = G();
++  g.hits.fetch_add(1, std::memory_order_relaxed);
++  g.bytes_served.fetch_add(out.size(), std::memory_order_relaxed);
++  return true;
++}
++
++void NoteDiskRead() { G().last_disk_read.store(NowMs(), std::memory_order_relaxed); }
++
++Stats ReadStats() {
++  State& g = G();
++  return Stats{g.hits.load(), g.bytes_served.load(), g.bytes_loaded.load(), g.files_loaded.load(), g.files_seen.load()};
++}
++
++}  // namespace rex::filesystem::ram_store
++
++extern "C" void RexIoAlmacen(uint64_t salida[4]) {
++  const auto e = rex::filesystem::ram_store::ReadStats();
++  salida[0] = e.hits;
++  salida[1] = e.bytes_served;
++  salida[2] = e.bytes_loaded;
++  salida[3] = e.files_loaded;
++}
+diff --git a/src/filesystem/devices/ram_store.h b/src/filesystem/devices/ram_store.h
+new file mode 100644
+index 0000000..fc1b80c
+--- /dev/null
++++ b/src/filesystem/devices/ram_store.h
+@@ -0,0 +1,39 @@
++/**
++ * the-crew-nx: whole data archives kept in RAM (sa2_io_store_files).
++ *
++ * The Crew reads its archives in thousands of small pieces, and reads the same pieces again every time the map closes: on
++ * the Switch each one costs 0.7 ms at the SD card. The console has about 2 GB of heap that the game never uses, so a low
++ * priority thread copies the listed archives there while the game shows its menus, and the reads that fall in the part
++ * already copied are a memcpy. Only files of read-only devices opened without write access: their bytes never change.
++ */
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <filesystem>
++#include <span>
++#include <string>
++
++namespace rex::filesystem::ram_store {
++
++struct File;
++
++// The store's record of this file, or nullptr when its name is not on the list. Starts the thread the first time.
++File* OnOpen(const std::filesystem::path& host_path, uint64_t size);
++
++// Copies the range when all of it is in RAM; false: read it from the disk.
++bool Read(const File* file, uint64_t offset, std::span<uint8_t> out);
++
++// The game just read from the disk: the thread waits a little before its next piece.
++void NoteDiskRead();
++
++struct Stats {
++  uint64_t hits = 0;
++  uint64_t bytes_served = 0;
++  uint64_t bytes_loaded = 0;
++  uint32_t files_loaded = 0;
++  uint32_t files_seen = 0;
++};
++Stats ReadStats();
++
++}  // namespace rex::filesystem::ram_store
 diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
 index 1ac4dd0..a5d5e40 100644
 --- a/src/kernel/xam/xam_ui.cpp
@@ -1096,6 +1445,70 @@ index 59d3c25..a5a6929 100644
    REX_FATAL(
        "M3_TRACE indirect.unregistered target=0x{:08X} lr=0x{:08X} ctr=0x{:08X} "
        "r1=0x{:08X} r3=0x{:08X} r4=0x{:08X}",
+diff --git a/src/system/xfile.cpp b/src/system/xfile.cpp
+index 49e374a..8d6621f 100644
+--- a/src/system/xfile.cpp
++++ b/src/system/xfile.cpp
+@@ -180,6 +180,24 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
+     }
+   }
+ 
++  if (result == X_STATUS_ACCESS_VIOLATION) {
++    // The Crew: seen twice in about a hundred boots; the game answers with "Disc Read Error"
++    std::string pages;
++    if (auto* heap = memory()->LookupHeap(buffer_guest_address)) {
++      for (uint32_t a = buffer_guest_address & ~0xFFFu; a <= buffer_guest_address + buffer_length && pages.size() < 300; a += 0x1000) {
++        uint32_t protect = 0;
++        heap->QueryProtect(a, &protect);
++        memory::HeapAllocationInfo info{};
++        heap->QueryRegionInfo(a, &info);
++        pages += fmt::format(" {:08X}: protect {:X} state {:X} base {:08X} size {:X} region protect {:X};", a, protect,
++                             info.state, info.allocation_base, info.region_size, info.protect);
++      }
++    } else {
++      pages = " no heap";
++    }
++    REXSYS_ERROR("[file] read of '{}' refused: buffer {:08X} length {:X};{}", name(), buffer_guest_address, buffer_length, pages);
++  }
++
+   if (out_bytes_read) {
+     *out_bytes_read = uint32_t(bytes_read);
+   }
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+index 9b7b913..fc6463d 100644
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -2397,12 +2397,6 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
+ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+   auto global_lock = global_critical_region_.Acquire(rex::thread::LockSource::kWriteWatchAnnounced);
+ 
+-  uint32_t parent_base_address = GetPhysicalAddress(base_address);
+-  if (!parent_heap_->Release(parent_base_address, out_region_size)) {
+-    REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
+-    return false;
+-  }
+-
+   // Must invalidate here because the range being released may be reused in
+   // another mapping of physical memory - but callback flags are set in each
+   // heap separately (https://github.com/xenia-project/xenia/issues/1559 -
+@@ -2417,7 +2411,16 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+                      true);
+   }
+ 
+-  return BaseHeap::Release(base_address, out_region_size);
++  // The Crew: this heap first and the parent last. TriggerCallbacks gives the lock back, and allocations look for free
++  // pages in the parent: with the parent released first, another thread could be given these same pages before this heap
++  // forgot them, and then its new region was wiped here. The guest kept using it, but file reads into it were refused
++  // ("Disc Read Error" in about one boot out of twenty with three games running at once).
++  const bool released = BaseHeap::Release(base_address, out_region_size);
++  if (!parent_heap_->Release(GetPhysicalAddress(base_address), out_region_size)) {
++    REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
++    return false;
++  }
++  return released;
+ }
+ 
+ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
 diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
 index ee8ff6a..673080d 100644
 --- a/src/system/xthread.cpp
@@ -1221,10 +1634,10 @@ index 67d74ff..60fb0f3 100644
    rex::FlushLogging();
  #if REX_PLATFORM_SWITCH
 diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
-index 3f96915..8dd8f15 100644
+index 3f96915..11099cf 100644
 --- a/src/ui/switch_perf.cpp
 +++ b/src/ui/switch_perf.cpp
-@@ -55,6 +55,14 @@
+@@ -55,6 +55,19 @@
  
  #include <string_view>
  
@@ -1235,22 +1648,101 @@ index 3f96915..8dd8f15 100644
 +// paused in a normal frame. The title then calls RexSwitchPerfHitch with the interval.
 +std::atomic<unsigned long long> crew_ultimo_cuadro{0};
 +std::atomic<unsigned> crew_cuadro_largo_ms{0};
++// the-crew-nx: a short capture of the threads that set the pace (RexSwitchPerfCapture). Every sample keeps the return
++// addresses found on the stack, because the recompiled code is built without frame pointers. Written to a binary file
++// that herramientas/captura_consola.py reads.
++std::atomic<unsigned> crew_captura_ms{0};
++std::atomic<unsigned> crew_captura_numero{0};
 +
  // The cvar registry, by name only (rex/cvar.h needs include paths this file is not built with).
  namespace rex::cvar {
  std::string GetFlagByName(std::string_view name);
-@@ -1029,9 +1037,13 @@ void ProfilerMain(void*) {
+@@ -307,6 +320,71 @@ void Unregister(Handle h) {
+ 
+ bool InText(u64 addr) { return addr >= g_text_lo && addr < g_text_hi; }
+ 
++struct CapturedSample {
++  u32 tick_us;
++  u32 slot;
++  u32 pc, lr;
++  u32 calls[24];  // return addresses on the stack, newest first; offsets from the image
++};
++constexpr size_t kCaptureMax = 24000;
++
++// Pauses the thread, copies its registers and the return addresses on its stack, and lets it go on.
++bool CaptureOne(size_t slot, u64 start_tick, u64 tick_freq, CapturedSample& out) {
++  const u32 h = g_slots[slot].handle.load();
++  if (!h || R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) return false;
++  ThreadContext ctx;
++  const bool ok = R_SUCCEEDED(svcGetThreadContext3(&ctx, h));
++  if (ok) {
++    out = {};
++    out.tick_us = u32((armGetSystemTick() - start_tick) * 1000000 / tick_freq);
++    out.slot = u32(slot);
++    out.pc = u32(ctx.pc.x - g_base);
++    out.lr = u32(ctx.lr - g_base);
++    MemoryInfo mi;
++    u32 page_info = 0;
++    if (R_SUCCEEDED(svcQueryMemory(&mi, &page_info, ctx.sp)) && (mi.perm & Perm_R)) {
++      const u64* p = reinterpret_cast<const u64*>(ctx.sp & ~u64(7));
++      const u64* const end = std::min(p + 1024, reinterpret_cast<const u64*>(mi.addr + mi.size));
++      size_t n = 0;
++      for (; p < end && n < 24; ++p) {
++        const u64 v = *p;
++        if (v < g_text_lo + 4 || v >= g_text_hi || (v & 3)) continue;
++        const u32 before = *reinterpret_cast<const u32*>(v - 4);
++        // Only what follows a call: BL or BLR.
++        if ((before & 0xFC000000u) == 0x94000000u || (before & 0xFFFFFC1Fu) == 0xD63F0000u) out.calls[n++] = u32(v - g_base);
++      }
++    }
++  }
++  svcSetThreadActivity(h, ThreadActivity_Runnable);
++  return ok;
++}
++
++void Capture(unsigned ms, unsigned number, u64 tick_freq) {
++  size_t turns[4] = {kMaxThreads, kMaxThreads, kMaxThreads, kMaxThreads};  // main, render, main, GPU commands
++  for (size_t i = 0; i < kMaxThreads; ++i) {
++    if (!g_slots[i].handle.load()) continue;
++    const std::string_view name(g_slots[i].name);
++    if (name.starts_with("Main XThread")) turns[0] = turns[2] = i;
++    if (name.starts_with("RenderThread")) turns[1] = i;
++    if (name.starts_with("GPU Commands")) turns[3] = i;
++  }
++  std::vector<CapturedSample> v;
++  v.reserve(kCaptureMax);
++  const u64 start = armGetSystemTick(), end = start + u64(ms) * tick_freq / 1000;
++  for (size_t k = 0; armGetSystemTick() < end && v.size() < kCaptureMax; ++k) {
++    __real_svcSleepThread(1000000);
++    CapturedSample c;
++    if (turns[k & 3] < kMaxThreads && CaptureOne(turns[k & 3], start, tick_freq, c)) v.push_back(c);
++  }
++  const std::string path = std::string(RexSwitchLogDir()) + "captura" + std::to_string(number) + ".bin";
++  if (FILE* f = std::fopen(path.c_str(), "wb")) {
++    const u32 head[4] = {0x50414343, u32(sizeof(CapturedSample)), u32(v.size()), u32(turns[0] | turns[1] << 8 | turns[3] << 16)};
++    std::fwrite(head, 1, sizeof head, f);
++    std::fwrite(v.data(), sizeof(CapturedSample), v.size(), f);
++    std::fclose(f);
++  }
++}
++
+ void PrintAddr(FILE* f, u64 addr) {
+   if (InText(addr)) {
+     std::fprintf(f, "image+0x%" PRIx64, addr - g_base);
+@@ -1029,9 +1107,14 @@ void ProfilerMain(void*) {
    size_t rr = 0;
    size_t mode_index = 0;
    while (true) {
 -    __real_svcSleepThread(sample_stacks ? kSampleIntervalNs : kPassiveIntervalNs);
+-
+-    for (size_t tries = 0; sample_stacks && tries < kMaxThreads; ++tries) {
++    if (const unsigned ms = crew_captura_ms.exchange(0)) Capture(ms, crew_captura_numero.fetch_add(1) + 1, tick_freq);
 +    const u64 ultimo = report ? crew_ultimo_cuadro.load(std::memory_order_relaxed) : 0;
 +    const u64 largo = u64(crew_cuadro_largo_ms.load(std::memory_order_relaxed)) * tick_freq / 1000;
 +    const bool en_tiron = ultimo && largo && armGetSystemTick() > ultimo + largo;
 +    const bool muestrea = en_tiron || (sample_stacks && crew_muestrea_pilas.load(std::memory_order_relaxed));
 +    __real_svcSleepThread(muestrea ? kSampleIntervalNs : ultimo && largo ? kPassiveIntervalNs / 4 : kPassiveIntervalNs);
- 
--    for (size_t tries = 0; sample_stacks && tries < kMaxThreads; ++tries) {
++
 +    for (size_t tries = 0; muestrea && tries < kMaxThreads; ++tries) {
        const size_t idx = rr;
        rr = (rr + 1) % kMaxThreads;

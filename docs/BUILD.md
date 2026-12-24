@@ -60,6 +60,8 @@ cp -r switch/app/generated switch/app/generated-opt
 bash switch/tras2.sh                               # second passes, on the copy
 python switch/herramientas/pasadas/comprueba_locales.py switch/app/generated-opt    # must say 0 avisos
 python switch/herramientas/pasadas/instancias.py switch/app/generated-opt           # the hand-written loop
+python switch/herramientas/carga_celdas.py switch/app/generated                     # more road pieces per frame while loading
+python switch/herramientas/carga_celdas.py switch/app/generated-opt
 ```
 
 The passes are FH1-nx's, except `espera_cuadro.py`, `comprueba_locales.py` and `instancias.py`. Two of them have changes:
@@ -132,6 +134,38 @@ powershell -File switch/uam-nx.ps1                 # the shader compiler that go
 powershell -File switch/compila.ps1 nx             # switch/out/nx/thecrew.nro
 ```
 
+`switch/app/icono-local.jpg` (256x256, JPEG, ignored by Git) replaces the icon if it exists.
+
+### Order of the functions
+
+`switch/app/orden.ld` tells the linker which functions to put together. It is only a list of addresses, made like this:
+
+```sh
+# on the PC, while the program drives by itself; more than one run can be added up
+switch/out/pc/thecrew.exe --thecrew_prueba_min=4 --thecrew_muestra_en=m1.txt --thecrew_muestra_desde=50 ...
+python switch/herramientas/orden.py switch/app/orden.ld switch/out/nx/thecrew switch/out/pc/thecrew.map m1.txt \
+    --consola rex_profile.log=thecrew.elf          # optional: profiles of the console with the program they came from
+```
+
+`thecrew_captura_s = 20` in `thecrew.toml` writes what the three busiest threads do during 20 s to
+`logs/rex/captura1.bin`, and once more after the map; `switch/herramientas/captura_consola.py` reads it.
+
+### Nintendo buttons and texts
+
+```sh
+mkdir -p juego/ext/gui juego/ext/loc
+D=switch/consola/thecrew/datos/0000000000000000/555308CB/00000002/555308CB00000000/data_xenon
+herramientas/fat.exe $D/gui.fat $D/gui.dat juego/ext/gui
+herramientas/fat.exe $D/X360_WW/localization.fat $D/X360_WW/localization.dat juego/ext/loc
+python -X utf8 herramientas/botones_nintendo.py    # draws the buttons, switch/out/botones/xbt
+python -X utf8 herramientas/textos_nintendo.py     # the texts that name Xbox, switch/out/textos/loc
+python -X utf8 switch/herramientas/nintendo.py switch/out/nintendo
+```
+
+It writes new `gui.*` and `X360_WW/localization.*`, which replace those in the `data_xenon` folder above **on the card**; keep
+the originals. The game finds each file by adding up the sizes of the ones before it, so `fat_cambia.py` writes the whole
+`.dat` again, in order and without gaps.
+
 ## 7. The SD card
 
 ```text
@@ -154,6 +188,8 @@ to close it. `logs/medida.txt` has the FPS every 5 seconds; attach it and the ne
 the next start. `switch/herramientas/acceso_directo.py` writes or removes the same file from the PC. With four cores every
 thread may use the fourth: on the console that gave 19.1 FPS against 17.6 with it left to the system
 (`thecrew_compara_nucleos = true` compares the three layouts again while you drive).
+
+**Language and name** come from the console (`thecrew_idioma_consola = false` and `user_language` choose another).
 
 **Buttons** go by position, as on an Xbox pad: the bottom one (B) is A and the left one (Y) is X.
 `input_xbox_layout = false` goes by letter instead.

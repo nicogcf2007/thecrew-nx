@@ -22,7 +22,7 @@ started on 2026-12-23. It is not an official FH1-nx release.
 - `switch/fotograma/`: `tools/switch/replay`, with changes.
 - `switch/herramientas/pasadas/` and `loop_barriers.py`, `pch_cold_traps.py`, `pch_no_volatile.py`,
   `tail_calls_plain.py`: FH1-nx's `tools/`. Modified: `loop_locals.py`, `leaf_dead_stores.py`. Written here:
-  `comprueba_locales.py`, `instancias.py`, `espera_cuadro.py`.
+  `comprueba_locales.py`, `instancias.py`, `espera_cuadro.py`, `carga_celdas.py`.
 - `sdk/shader-tools.patch` changes its shader tools, and the submodule `referencia/fh1-nx` is the original.
 
 FH1-nx's own notice, kept as it asks, with the additional terms that apply to its material:

@@ -16,4 +16,5 @@ void OlvidaTirones();  // solo en la Switch: al cerrar
 // Reparto de prioridades entre los hilos del juego (hilos.cpp): B (true) o el normal
 void RepartoB(bool pon);
 void ApuntaPrincipal();
+void IniciaMuestra();  // solo en el PC (muestra.cpp): apunta donde pasa el tiempo cada hilo
 }  // namespace thecrew

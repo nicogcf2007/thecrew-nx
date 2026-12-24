@@ -15,6 +15,10 @@ switch_guest_priority_entries = "83243AE8:38"
 
 # El juego relee sin parar los mismos trozos pequenos (sonidos): que salgan de la memoria y no de la tarjeta
 sa2_io_ranges_min_kb = 1
+sa2_io_ranges_mb = 128
+# Archivos enteros en la memoria que sobra (unos 2 GB), por orden: al cerrar el mapa el juego relee el mundo entero
+sa2_io_store_files = "gui.dat,global.dat,global_db.dat,localization.dat,world.dat,citycentralplains2.dat,citycentralplains.dat,centralplains.dat,midatlantic.dat,greatcanyon.dat,cityfarwest.dat,citynewengland.dat,citysouthatlantic.dat,citysouthpacific.dat,northpacific.dat,southatlantic.dat,southpacific.dat,newengland.dat,farwest.dat,deepsouth.dat,rockies.dat,global_sounds.dat,vehicles_sounds.dat,startchunk_sounds.dat,common.dat,startchunk.dat"
+sa2_io_store_mb = 1300
 
 # "deko3d": motor grafico (switch/motor). "null": prueba sin imagen, solo procesador
 fh1_renderer = "null"

@@ -1,9 +1,11 @@
 // The Crew (Xbox 360) para Nintendo Switch: aplicacion sobre el SDK de fh1-nx (switch/fh1sdk).
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
@@ -26,6 +28,10 @@
 #endif
 
 REXCVAR_DECLARE(std::string, user_data_root);
+REXCVAR_DECLARE(std::string, user_name);
+REXCVAR_DECLARE(uint32_t, user_language);
+REXCVAR_DEFINE_BOOL(thecrew_idioma_consola, true, "The Crew", "Usar el idioma de la consola (false: el de user_language)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(thecrew_prueba_min, 0, "The Crew",
                      "Prueba automatica: entra en la partida, conduce estos minutos, escribe medida.txt y sale (0: no; "
                      "-1: solo entra en la partida y te da el mando)")
@@ -35,6 +41,39 @@ REXCVAR_DEFINE_BOOL(thecrew_prueba_cede, false, "The Crew",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
+
+#if defined(__SWITCH__)
+// El nombre del jugador y el idioma, los de la consola, como en cualquier juego de Switch
+void DatosDeLaConsola() {
+  if (REXCVAR_GET(user_name) == "User" && R_SUCCEEDED(accountInitialize(AccountServiceType_Application))) {
+    AccountUid u{};
+    s32 hay = 0;
+    if (R_FAILED(accountGetLastOpenedUser(&u)) || !accountUidIsValid(&u)) accountListAllUsers(&u, 1, &hay);
+    AccountProfile perfil;
+    if (accountUidIsValid(&u) && R_SUCCEEDED(accountGetProfile(&perfil, u))) {
+      AccountProfileBase datos{};
+      if (R_SUCCEEDED(accountProfileGet(&perfil, nullptr, &datos)) && datos.nickname[0]) {
+        datos.nickname[sizeof datos.nickname - 1] = 0;
+        REXCVAR_SET(user_name, std::string(datos.nickname));
+      }
+      accountProfileClose(&perfil);
+    }
+    accountExit();
+  }
+  if (REXCVAR_GET(thecrew_idioma_consola) && R_SUCCEEDED(setInitialize())) {
+    u64 codigo = 0;
+    if (R_SUCCEEDED(setGetSystemLanguage(&codigo))) {
+      const std::string_view c(reinterpret_cast<const char*>(&codigo), strnlen(reinterpret_cast<const char*>(&codigo), 8));
+      // Los idiomas del juego, con su numero de Xbox 360
+      constexpr std::pair<std::string_view, uint32_t> kIdiomas[] = {{"en", 1}, {"de", 3}, {"fr", 4}, {"es", 5}, {"it", 6}, {"pt", 9}, {"ru", 12}};
+      for (const auto& [corto, numero] : kIdiomas) {
+        if (c.substr(0, 2) == corto) REXCVAR_SET(user_language, numero);
+      }
+    }
+    setExit();
+  }
+}
+#endif
 
 class TheCrewApp : public rex::ReXApp {
  public:
@@ -51,6 +90,7 @@ class TheCrewApp : public rex::ReXApp {
   // fh1_renderer = "deko3d" usa el motor propio (switch/motor); "null", la prueba sin imagen
   void OnPreSetup(rex::RuntimeConfig& config) override {
 #if defined(__SWITCH__)
+    DatosDeLaConsola();
     fh1::ajustes::PedirPerfilGpu();  // 460,8 MHz en portatil (perfil oficial de Nintendo); la consola arranca a 307,2
 #endif
     if (fh1nx::Deko3dActivo()) config.graphics = std::make_unique<fh1nx::Deko3dGraphicsSystem>();
@@ -76,6 +116,9 @@ class TheCrewApp : public rex::ReXApp {
       }
     }
     {
+#if defined(_WIN32)
+      thecrew::IniciaMuestra();
+#endif
       const int minutos = REXCVAR_GET(thecrew_prueba_min);
       // Con 0 minutos solo apunta medida.txt y atiende el cierre con + y -. Cerrar la ventana, no QuitFromUIThread: OnClosing es quien para los hilos del juego
       thecrew::IniciaPrueba(runtime(), rex::filesystem::GetExecutableFolder() / "logs", minutos, minutos <= 0 || REXCVAR_GET(thecrew_prueba_cede), [this] {
