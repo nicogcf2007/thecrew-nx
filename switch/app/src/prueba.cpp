@@ -20,6 +20,7 @@
 
 #if defined(__SWITCH__)
 extern "C" {
+#include <switch/arm/counter.h>
 #include <switch/display/native_window.h>
 #include <switch/runtime/devices/console.h>
 }
@@ -43,9 +44,9 @@ REXCVAR_DEFINE_INT32(thecrew_giro, 9000, "The Crew",
 REXCVAR_DEFINE_INT32(thecrew_acelera, 255, "The Crew", "Acelerador cuando conduce sola (0-255); 0: coche parado")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-REXCVAR_DEFINE_BOOL(thecrew_compara_nucleos, true, "The Crew",
+REXCVAR_DEFINE_BOOL(thecrew_compara_nucleos, false, "The Crew",
                     "Si la consola concede 4 nucleos: mientras se conduce, prueba los tres repartos (5 s cada vez, 12 rondas) "
-                    "y se queda con el que da mas FPS")
+                    "y se queda con el que da mas FPS. En la prueba 6 gano repartir todos los hilos (19,1 FPS frente a 17,6): es lo fijo")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_STRING(thecrew_dibuja_en, "", "The Crew",
@@ -53,6 +54,13 @@ REXCVAR_DEFINE_STRING(thecrew_dibuja_en, "", "The Crew",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 #if defined(__SWITCH__)
 extern std::atomic<bool> crew_muestrea_pilas;  // switch_perf.cpp: solo mientras conduce sola
+extern std::atomic<unsigned long long> crew_ultimo_cuadro;  // switch_perf.cpp: que hace cada hilo en los cuadros largos
+extern std::atomic<unsigned> crew_cuadro_largo_ms;
+extern "C" void RexSwitchPerfHitch(unsigned long start, unsigned long end);
+REXCVAR_DEFINE_INT32(thecrew_tirones_ms, 250, "The Crew",
+                     "Switch: cuando un cuadro tarda mas que esto, mira que hace cada hilo hasta que sale y lo apunta en "
+                     "logs/rex/rex_profile.log (during the hitches). 0: no")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 #endif
 std::atomic<bool> crew_sin_dibujar{false};  // lo mira el motor en cada dibujo
 
@@ -367,9 +375,27 @@ void TerminaPrueba() {
 }
 }  // namespace thecrew
 
+#if defined(__SWITCH__)
+static std::atomic<bool> cerrando{false};
+// Al cerrar no sale ningun cuadro mas y pareceria uno larguisimo: que el muestreador deje de parar hilos
+void thecrew::OlvidaTirones() {
+  cerrando.store(true);
+  crew_cuadro_largo_ms.store(0);
+}
+#endif
+
 // Presentacion de cada cuadro
 extern "C" REX_FUNC(sub_83164230) {
   cuadros.fetch_add(1, std::memory_order_relaxed);
+#if defined(__SWITCH__)
+  static const unsigned largo = unsigned(std::max(REXCVAR_GET(thecrew_tirones_ms), 0));
+  if (largo && !cerrando.load(std::memory_order_relaxed)) {
+    const uint64_t ahora = armGetSystemTick(), antes = crew_ultimo_cuadro.exchange(ahora, std::memory_order_relaxed);
+    const uint64_t minimo = uint64_t(largo) * armGetSystemTickFreq() / 1000;
+    if (!antes) crew_cuadro_largo_ms.store(largo, std::memory_order_relaxed);
+    else if (ahora - antes > minimo) RexSwitchPerfHitch(antes + minimo, ahora);
+  }
+#endif
   if (base_juego) SigueRecolocar();
   static std::string dibuja_en = REXCVAR_GET(thecrew_dibuja_en);
   if (!dibuja_en.empty() && base_juego) {

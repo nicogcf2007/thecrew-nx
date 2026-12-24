@@ -11,10 +11,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 REXCVAR_DEFINE_BOOL(fh1_dk_subida_con_cache, true, "FH1",
                     "The upload ring (vertices, indices, constants) in CPU-cached memory, flushed before each submit "
@@ -132,6 +135,10 @@ void Fatal(const char* formato, ...) {
 
 Dispositivo::~Dispositivo() { Destruir(); }
 
+namespace {
+std::atomic<Dispositivo*> g_dispositivo{nullptr};  // CerrarGpuParaSalir
+}
+
 void Dispositivo::Crear(bool zcull) {
   Registro("[dk] creating the deko3d device (origin upper left, depth 0..1)");
   VaciarRegistro();
@@ -150,12 +157,14 @@ void Dispositivo::Crear(bool zcull) {
   Registro("[dk] creating the queue: graphics, ZCULL %s", zcull ? "on" : "off");
   VaciarRegistro();
   cola_ = dkQueueCreate(&qm);
+  g_dispositivo.store(this, std::memory_order_release);
 }
 
 void Dispositivo::Destruir() {
-  if (!dispositivo_) {
+  if (!dispositivo_ || cerrado_) {  // cerrado_: the lock is taken for good, the process is ending
     return;
   }
+  g_dispositivo.store(nullptr, std::memory_order_release);
   if (cola_) {
     std::lock_guard<std::mutex> cerrojo(candado_);
     if (!dkQueueIsInErrorState(cola_)) {
@@ -230,6 +239,31 @@ void Dispositivo::EsperarInactiva() {
   std::lock_guard<std::mutex> cerrojo(candado_);
   ComprobarCola("waiting for the GPU");
   dkQueueWaitIdle(cola_);
+}
+
+bool Dispositivo::CerrarParaSalir(uint32_t ms) {
+  const uint64_t limite = AhoraNs() + uint64_t(ms) * 1'000'000u;
+  while (!candado_.try_lock()) {
+    if (AhoraNs() >= limite) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  // Never unlocked: the other threads stop at their next submission and the process ends with them there.
+  cerrado_ = true;
+  if (!cola_ || dkQueueIsInErrorState(cola_)) {
+    return false;
+  }
+  static DkFence valla;
+  dkQueueSignalFence(cola_, &valla, true);
+  dkQueueFlush(cola_);
+  const uint64_t ahora = AhoraNs();
+  return dkFenceWait(&valla, ahora < limite ? int64_t(limite - ahora) : 0) == DkResult_Success;
+}
+
+bool CerrarGpuParaSalir(uint32_t ms) {
+  Dispositivo* const d = g_dispositivo.load(std::memory_order_acquire);
+  return !d || d->CerrarParaSalir(ms);
 }
 
 int Dispositivo::Adquirir(DkSwapchain cadena) {

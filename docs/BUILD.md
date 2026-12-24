@@ -151,9 +151,12 @@ to close it. `logs/medida.txt` has the FPS every 5 seconds; attach it and the ne
 
 **Four cores.** Started with R, a program gets three CPU cores. Through a forwarder made with Sphaira, the program writes
 `atmosphere/contents/<title>/exefs/main.npdm` for that forwarder the first time, asking for the four, and it counts from
-the next start. `switch/herramientas/acceso_directo.py` writes or removes the same file from the PC. With four cores the
-game compares three layouts during the first minutes of driving and keeps the fastest. On the console
-the one that uses all four for everything won: 19.1 FPS against 17.6 with the fourth left to the system.
+the next start. `switch/herramientas/acceso_directo.py` writes or removes the same file from the PC. With four cores every
+thread may use the fourth: on the console that gave 19.1 FPS against 17.6 with it left to the system
+(`thecrew_compara_nucleos = true` compares the three layouts again while you drive).
+
+**Buttons** go by position, as on an Xbox pad: the bottom one (B) is A and the left one (Y) is X.
+`input_xbox_layout = false` goes by letter instead.
 
 **Clocks.** `switch/herramientas/relojes.py` adds or removes a sys-clk profile (1785/768/1600). In handheld mode we saw the
 GPU stay at 614 MHz. Overclocking costs battery and heat.

@@ -20,6 +20,10 @@
 #include "fh1_ajustes_graficos.h"
 #include "fh1_dk_graphics.h"
 #endif
+#if defined(__SWITCH__)
+#include "fh1_dk_nucleo.h"
+#include <switch.h>
+#endif
 
 REXCVAR_DECLARE(std::string, user_data_root);
 REXCVAR_DEFINE_INT32(thecrew_prueba_min, 0, "The Crew",
@@ -83,6 +87,18 @@ class TheCrewApp : public rex::ReXApp {
   }
 
   void OnShutdown() override { thecrew::TerminaPrueba(); }
+
+#if defined(__SWITCH__)
+  // El proceso acaba con hilos aun vivos: antes, la GPU se queda sin trabajo pendiente y el sonido parado, para no
+  // dejarle nada a medias al sistema. Con limite de tiempo: el cierre no puede colgarse.
+  void OnHardExit() override {
+    thecrew::OlvidaTirones();
+    if (!fh1nx::Deko3dActivo()) return;
+    const bool gpu = fh1::deko::CerrarGpuParaSalir(1500);
+    const Result sonido = audoutStopAudioOut();
+    REXLOG_INFO("Cierre: GPU {}, sonido 0x{:X}", gpu ? "sin trabajo pendiente" : "NO vaciada a tiempo", sonido);
+  }
+#endif
 };
 
 }  // namespace

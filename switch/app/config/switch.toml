@@ -3,7 +3,8 @@ gpu_plugin = "fh1"
 gpu_backend = "null"
 log_level = "info"
 log_to_file = true
-input_xbox_layout = false
+# Botones por sitio, como en el mando de Xbox: el de abajo (B) hace de A, el de la izquierda (Y) de X
+input_xbox_layout = true
 # Sin atajos del SDK: se quedaban con + y - (START+BACK), que 3 s seguidos cierran el juego (src/prueba.cpp)
 pad_chord_game_menu = ""
 pad_chord_debug_overlay = ""

@@ -12,6 +12,7 @@ namespace thecrew {
 void IniciaPrueba(rex::Runtime* runtime, std::filesystem::path carpeta, int minutos, bool cede,
                   std::function<void()> fin);
 void TerminaPrueba();
+void OlvidaTirones();  // solo en la Switch: al cerrar
 // Reparto de prioridades entre los hilos del juego (hilos.cpp): B (true) o el normal
 void RepartoB(bool pon);
 void ApuntaPrincipal();

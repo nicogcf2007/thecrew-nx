@@ -28,9 +28,11 @@ Known problems:
 
 - Short freezes: 102 frames of 0.1 s or more in the last 10-minute session, a few of 0.5 s and one of 1.7 s. None compiled a
   shader on the spot (that was the earlier cause; a cache made on the PC with 29,664 shaders fixed it). The cause of the ones
-  left is still unknown.
-- Some parts of the HUD turn green while the map is open.
-- After closing the game, the console's power menu froze once and the console had to be forced off. Under investigation.
+  left is still unknown; the program now samples every thread during a frame of more than 250 ms to find it.
+- Some parts of the HUD turned green while the map was open: the renderer reused vertices of an earlier frame. Fixed on the
+  PC (22 green frames before, none after, in the same sequence); not yet checked on the console.
+- After closing the game, the console's power menu froze once and the console had to be forced off. The cause is unknown. The
+  program now leaves the GPU idle and stops the sound before it ends; whether that helps is not known yet.
 - Once, on the PC, the sound engine asked for a thread with a corrupt stack size. There is a guard for it; the cause is
   unknown.
 
@@ -97,8 +99,8 @@ la consola, y lo que manda a la gráfica se dibuja con deko3d. Sin emulador y si
 falta tu propia copia, una Switch con homebrew y compilarlo tú.
 
 **Estado:** se juega, pero va lento. En consola: 12,6 FPS de media en portátil con los relojes normales y 15,6 con la CPU
-a 1785 MHz; con la caché de shaders y el cuarto núcleo, 17,7. Quedan tirones cortos sin causa conocida, partes del HUD que se
-ven verdes con el mapa abierto y, una vez, el menú de apagado de la consola se congeló tras cerrar el juego. Solo se ha
+a 1785 MHz; con la caché de shaders y el cuarto núcleo, 17,7. Quedan tirones cortos sin causa conocida, un fallo de
+partes verdes del HUD con el mapa abierto (corregido en el PC, falta verlo en la consola) y, una vez, el menú de apagado de la consola se congeló tras cerrar el juego. Solo se ha
 probado con una partida ya empezada.
 
 Los pasos para compilar están en [docs/BUILD.md](docs/BUILD.md). Está basado en

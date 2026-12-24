@@ -4,7 +4,5 @@ fh1_renderer = "deko3d"
 thecrew_prueba_min = 0
 # Los shaders que falten se compilan en segundo plano, sin parar el juego (hace falta shadercache_dksh.bin)
 fh1_dk_compilar_en_fondo = true
-# Con cuatro nucleos: los primeros minutos conduciendo prueba tres repartos y se queda con el mejor
-thecrew_compara_nucleos = true
 fh1_capture_every = 0
 fh1_dk_perfil_gpu_s = 0

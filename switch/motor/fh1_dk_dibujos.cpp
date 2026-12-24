@@ -25,6 +25,10 @@
 #include <limits>
 #include <cstring>
 
+#ifdef CREW_DKGL
+#include <cstdlib>
+#include "dkgl.h"
+#endif
 #include "fh1_ajustes_graficos.h"
 #include "fh1_dk_compilador.h"
 #include "fh1_dk_glsl.h"
@@ -98,6 +102,9 @@ REXCVAR_DEFINE_BOOL(fh1_dk_vs_salidas, true, "FH1",
                     "between the stages. renut-nx banjo_deko3d_vs_outputs; the same pixels. Variants are made on first use "
                     "(the generic shader draws meanwhile) and kept in the DKSH cache")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(crew_hud_exacto, true, "FH1",
+                    "The Crew: check whole, every frame, the geometry of the draws without depth or stencil test (the "
+                    "Scaleform HUD). Off, the store may hand the HUD the vertices of an earlier frame");
 REXCVAR_DEFINE_BOOL(crew_mira_transitorias, false, "FH1",
                     "The Crew: compara con la memoria del juego los primeros 2 KB de cada copia de datos cambiantes que se "
                     "vuelve a usar en el mismo trabajo (solo para comprobar en el PC; en la consola es lento)");
@@ -2185,6 +2192,12 @@ void RenderDk::RefrescarCalientes() {
   // by Scaleform; verify them whole every frame instead of trusting the cross-frame hashes.
   exigir_frescas_ = ((r[gr::XE_GPU_REG_RB_COLOR_INFO] >> 16) & 0xF) == 10;
   const bool es_hud = exigir_frescas_;
+  // The Crew draws its HUD and its map in plain 8_8_8_8, so the rule above never sees it: Scaleform rewrites its
+  // vertex buffers in place every frame and the store gave a tab of the map the vertices of an earlier frame (its
+  // default fill, lime green). These draws have neither depth nor stencil test. Only their geometry: the textures have
+  // their own write watch.
+  static const bool hud_exacto = REXCVAR_GET(crew_hud_exacto);
+  geometria_fresca_ = es_hud || (hud_exacto && (r[gr::XE_GPU_REG_RB_DEPTHCONTROL] & 0x3u) == 0);
   if (es_hud) AnotarDibujoHud();
   // Xenos PA_SC_VIZ_QUERY.kill_pix_post_hi_z (bit 7): pixels never reach PS or render targets (FH1RE 0013).
   if (r[gr::XE_GPU_REG_PA_SC_VIZ_QUERY] & 0x80u) [[unlikely]] {
@@ -2664,7 +2677,7 @@ void RenderDk::RefrescarCalientes() {
               IndicesDe32<true>(datos, cuenta, indices32, orden, reinicio, indice_reinicio, desplazamiento,
                                 reinterpret_cast<uint32_t*>(destino), minimo, maximo);
             }
-          }, exigir_frescas_);
+          }, geometria_fresca_);
     }
     if (indices_almacen.gpu) {
       vmin = indices_almacen.vmin;
@@ -3963,7 +3976,7 @@ void RenderDk::RefrescarCalientes() {
           origen.clave, origen.datos, origen.bytes, uint64_t(origen.orden), origen.bytes,
           [&](uint8_t* destino, uint32_t&, uint32_t&) {
             CopiarVertices(TrabajoCopia{origen.datos, destino, origen.bytes / 4, origen.orden});
-          }, exigir_frescas_);
+          }, geometria_fresca_);
       if (en_almacen.gpu) {
         geometria_.Usar(en_almacen.entrada, trabajo_);
         bufers[b] = {en_almacen.gpu, origen.bytes};
@@ -4043,7 +4056,7 @@ void RenderDk::RefrescarCalientes() {
         const deko::AlmacenGeometria::Resultado r_almacen = geometria_.BuscarConClave(
             c.clave, c.datos, c.bytes, kModoVentana, c.bytes,
             [&](uint8_t* destino, uint32_t&, uint32_t&) { std::memcpy(destino, c.datos, c.bytes); },
-            exigir_frescas_);
+            geometria_fresca_);
         if (r_almacen.gpu) {
           res_ventana[i] = {r_almacen.entrada, r_almacen.gpu};
           continue;
@@ -4445,6 +4458,42 @@ void RenderDk::RefrescarCalientes() {
   }
 
   // --- The draw
+#ifdef CREW_DKGL
+  if (static const bool nota = std::getenv("CREW_LIMA") != nullptr; nota) {
+    std::string t = fmt::format("fotograma {} vs {:016X} ps {:016X} rt {:08X} mezcla {:08X} mascara {:X} n {}", fotograma_, p.vs->shader->huella,
+                                p.ps ? p.ps->shader->huella : 0, r[gr::XE_GPU_REG_RB_COLOR_INFO], r[gr::XE_GPU_REG_RB_BLENDCONTROL0],
+                                r[gr::XE_GPU_REG_RB_COLOR_MASK], con_indices ? n_indices : cuenta);
+    for (uint32_t k = 0; k < 8; ++k) {
+      const uint32_t* f = r + 0x4800 + k * 6;
+      if ((f[0] & 3) != 2) continue;
+      const auto it = resueltas_.find(f[1] & 0x1FFFF000);
+      t += fmt::format("\n    t{} {:08X} formato {} {}x{} pitch {} {}", k, f[1] & 0x1FFFF000, f[1] & 0x3F, (f[2] & 0x1FFF) + 1,
+                       ((f[2] >> 13) & 0x1FFF) + 1, ((f[0] >> 22) & 0x1FF) << 5, it == resueltas_.end() ? "memoria" : "resuelta");
+      if (it != resueltas_.end()) t += fmt::format(" {}x{} escrita {}", it->second.imagen.ancho, it->second.imagen.alto, it->second.escrita);
+    }
+    t += fmt::format("\n    prof {:08X} plantilla {:08X} modo {:08X} color_control {:08X} vp {:08X} {:08X} tijera {:08X} {:08X}", r[gr::XE_GPU_REG_RB_DEPTHCONTROL],
+                     r[gr::XE_GPU_REG_RB_STENCILREFMASK], r[gr::XE_GPU_REG_RB_MODECONTROL], r[gr::XE_GPU_REG_RB_COLORCONTROL],
+                     r[gr::XE_GPU_REG_PA_CL_VPORT_XSCALE], r[gr::XE_GPU_REG_PA_CL_VPORT_YSCALE], r[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL],
+                     r[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR]);
+    for (uint32_t k : {76u, 77u}) {
+      float c[4];
+      std::memcpy(c, r + 0x4400 + k * 4, 16);
+      t += fmt::format(" c{} {:.3g} {:.3g} {:.3g} {:.3g}", k, c[0], c[1], c[2], c[3]);
+    }
+    if (p.ps && (p.ps->shader->huella >> 40) == 0x52EFE2) {  // color liso del HUD: sus cuatro vertices y su matriz
+      const uint32_t d = r[0x4800 + 95 * 2] & 0x1FFFFFFC;
+      const uint32_t* v = memoria_->TranslatePhysical<const uint32_t*>(d) + vmin * 3;
+      t += fmt::format("\n    v95 {:08X}+{}:", d, vmin);
+      for (uint32_t i = 0; i < 12; ++i) t += fmt::format(" {:08X}", __builtin_bswap32(v[i]));
+      for (uint32_t k = 68; k < 70; ++k) {
+        float c[4];
+        std::memcpy(c, r + 0x4000 + k * 4, 16);
+        t += fmt::format(" m{} {:.4g} {:.4g} {:.4g} {:.4g}", k, c[0], c[1], c[2], c[3]);
+      }
+    }
+    dkgl::Nota(std::move(t));
+  }
+#endif
   if (es_cielo) {
     // Deferred: its state is what g_ holds now; its buffers stay in this slot's ring until the work is submitted, and
     // the work is not closed with it pending (CerrarTrabajo emits it).

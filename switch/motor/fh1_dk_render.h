@@ -1555,6 +1555,7 @@ class RenderDk final : public DestinosNativos {
   // HUD/UI draws (target format k_2_10_10_10_AS_10_10_10_10): verify their geometry and textures every frame, since
   // those buffers and atlases are rewritten in place by Scaleform without a guest sync.
   bool exigir_frescas_ = false;
+  bool geometria_fresca_ = false;  // the same for the geometry only: also The Crew's HUD (crew_hud_exacto)
   DkGpuAddr compartidas_gpu_ = 0;
   uint64_t compartidas_trabajo_ = UINT64_MAX;
   float pase_escala_ = 1.0f;

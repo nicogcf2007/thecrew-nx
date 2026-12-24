@@ -72,7 +72,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     target_link_libraries(thecrew PRIVATE "${CREW_UAM}" lsfg_deko3d deko3d zstd)
     target_compile_options(thecrew PRIVATE -g1)
     target_link_options(thecrew PRIVATE -g1)
-    rexglue_switch_add_nro(thecrew NAME "The Crew" AUTHOR "the-crew-nx" VERSION "0.0.1")
+    rexglue_switch_add_nro(thecrew NAME "The Crew" AUTHOR "the-crew-nx" VERSION "0.0.1" ICON "${CMAKE_CURRENT_SOURCE_DIR}/icono.jpg")
 endif()
 
 if(WIN32 AND CREW_OBJETOS)

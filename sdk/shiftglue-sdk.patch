@@ -397,6 +397,21 @@ index 0000000..f94ef7f
 +}
 +
 +}  // namespace rex::ppc
+diff --git a/include/rex/rex_app.h b/include/rex/rex_app.h
+index 4729e61..fc4d149 100644
+--- a/include/rex/rex_app.h
++++ b/include/rex/rex_app.h
+@@ -116,6 +116,10 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
+   /// Called before cleanup begins. Release custom resources here.
+   virtual void OnShutdown() {}
+ 
++  /// Called when the window closes, after the title is terminated and right before the process is ended without
++  /// teardown. Other threads may still be running: it must be short and never wait without a limit.
++  virtual void OnHardExit() {}
++
+   /// Called after path defaults are computed, before Runtime is constructed.
+   /// Override to adjust game/user/update data paths programmatically.
+   virtual void OnConfigurePaths(PathConfig& paths) { (void)paths; }
 diff --git a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
 index 83d8928..0526f4b 100644
 --- a/src/codegen/function_graph.cpp
@@ -1193,27 +1208,47 @@ index ee8ff6a..673080d 100644
          creation_params_.xapi_thread_startup, creation_params_.stack_size,
          creation_params_.creation_flags, cpu_index);
    }
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index 67d74ff..60fb0f3 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -681,6 +681,7 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
+     if (rex::ppc::ProbeDump(path))
+       REXLOG_INFO("Probe data written to {}", path.string());
+   }
++  OnHardExit();
+   REXLOG_INFO("Title terminated; hard-exiting process.");
+   rex::FlushLogging();
+ #if REX_PLATFORM_SWITCH
 diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
-index 3f96915..c453b60 100644
+index 3f96915..8dd8f15 100644
 --- a/src/ui/switch_perf.cpp
 +++ b/src/ui/switch_perf.cpp
-@@ -55,6 +55,9 @@
+@@ -55,6 +55,14 @@
  
  #include <string_view>
  
 +// the-crew-nx: the title can stop the stack sampling at any time (it pauses every thread for a moment each 1 ms)
 +std::atomic<bool> crew_muestrea_pilas{true};
++// the-crew-nx: only the long frames. The title stores the tick of each present here (0 = off) and the milliseconds after
++// which a frame counts as long: past them, and until the next present, the busy threads are sampled as above. Nothing is
++// paused in a normal frame. The title then calls RexSwitchPerfHitch with the interval.
++std::atomic<unsigned long long> crew_ultimo_cuadro{0};
++std::atomic<unsigned> crew_cuadro_largo_ms{0};
 +
  // The cvar registry, by name only (rex/cvar.h needs include paths this file is not built with).
  namespace rex::cvar {
  std::string GetFlagByName(std::string_view name);
-@@ -1029,9 +1032,10 @@ void ProfilerMain(void*) {
+@@ -1029,9 +1037,13 @@ void ProfilerMain(void*) {
    size_t rr = 0;
    size_t mode_index = 0;
    while (true) {
 -    __real_svcSleepThread(sample_stacks ? kSampleIntervalNs : kPassiveIntervalNs);
-+    const bool muestrea = sample_stacks && crew_muestrea_pilas.load(std::memory_order_relaxed);
-+    __real_svcSleepThread(muestrea ? kSampleIntervalNs : kPassiveIntervalNs);
++    const u64 ultimo = report ? crew_ultimo_cuadro.load(std::memory_order_relaxed) : 0;
++    const u64 largo = u64(crew_cuadro_largo_ms.load(std::memory_order_relaxed)) * tick_freq / 1000;
++    const bool en_tiron = ultimo && largo && armGetSystemTick() > ultimo + largo;
++    const bool muestrea = en_tiron || (sample_stacks && crew_muestrea_pilas.load(std::memory_order_relaxed));
++    __real_svcSleepThread(muestrea ? kSampleIntervalNs : ultimo && largo ? kPassiveIntervalNs / 4 : kPassiveIntervalNs);
  
 -    for (size_t tries = 0; sample_stacks && tries < kMaxThreads; ++tries) {
 +    for (size_t tries = 0; muestrea && tries < kMaxThreads; ++tries) {

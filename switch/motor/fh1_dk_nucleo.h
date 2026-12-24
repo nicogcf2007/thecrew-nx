@@ -91,6 +91,9 @@ class Dispositivo {
   void Enviar(DkCmdList primera, DkCmdList segunda, const char* que);
   // Waits until the GPU has finished everything submitted.
   void EsperarInactiva();
+  // The Crew: before the process ends. Takes the queue for good (no thread submits or presents again) and waits for the
+  // GPU, both within `ms`: the exit must never hang. False = it did not get there in time, or the queue had failed.
+  bool CerrarParaSalir(uint32_t ms);
   int Adquirir(DkSwapchain cadena);
   void Presentar(DkSwapchain cadena, int imagen);
   // Stops the process if a GPU fault left the queue in an error state; `antes_de` names the call that was next.
@@ -104,7 +107,11 @@ class Dispositivo {
   DkQueue cola_ = nullptr;
   std::mutex candado_;
   std::mutex creaciones_;
+  bool cerrado_ = false;  // CerrarParaSalir
 };
+
+// The same for the queue that exists, if any. Call it from the thread that ends the process.
+bool CerrarGpuParaSalir(uint32_t ms);
 
 struct ConfigNucleo {
   uint32_t ranuras = 3;              // work slots: the CPU records one while the GPU runs the others

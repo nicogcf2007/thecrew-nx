@@ -42,7 +42,7 @@
   X(PFNGLTEXTURESUBIMAGE2DPROC, glTextureSubImage2D) X(PFNGLTEXTURESUBIMAGE3DPROC, glTextureSubImage3D)                \
   X(PFNGLCOMPRESSEDTEXTURESUBIMAGE2DPROC, glCompressedTextureSubImage2D)                                               \
   X(PFNGLCOMPRESSEDTEXTURESUBIMAGE3DPROC, glCompressedTextureSubImage3D)                                               \
-  X(PFNGLGETTEXTURESUBIMAGEPROC, glGetTextureSubImage) X(PFNGLBINDTEXTUREUNITPROC, glBindTextureUnit)                  \
+  X(PFNGLGETTEXTURESUBIMAGEPROC, glGetTextureSubImage) X(PFNGLACTIVETEXTUREPROC, glActiveTexture) X(PFNGLBINDTEXTUREUNITPROC, glBindTextureUnit)                  \
   X(PFNGLCREATESAMPLERSPROC, glCreateSamplers) X(PFNGLSAMPLERPARAMETERIPROC, glSamplerParameteri)                      \
   X(PFNGLSAMPLERPARAMETERFPROC, glSamplerParameterf) X(PFNGLSAMPLERPARAMETERFVPROC, glSamplerParameterfv)              \
   X(PFNGLBINDSAMPLERPROC, glBindSampler) X(PFNGLCREATEFRAMEBUFFERSPROC, glCreateFramebuffers)                          \
@@ -1228,6 +1228,54 @@ static void Fotografiar(uint32_t juego) {
     std::fclose(f);
   }
 }
+// Pruebas: CREW_LIMA=x,y (tantos por mil de la pantalla): busca los dibujos que dejan ahi un verde lima y guarda sus texturas.
+static std::vector<std::string> g_notas(65536);
+static int g_volcar = 0;  // cuadros que faltan para volcar las notas
+static void BuscarLima(uint32_t juego) {
+  static const char* donde = std::getenv("CREW_LIMA");
+  static uint32_t x = 0, y = 0;
+  static const bool si = donde && std::sscanf(donde, "%u,%u", &x, &y) == 2;
+  if (!si) return;
+  static int hallados = 0;
+  GLint v[4];
+  glGetIntegerv(GL_VIEWPORT, v);
+  if (v[2] < 1000 || v[3] < 600 || v[2] > 1300 || hallados >= 40) return;
+  static bool antes = false;
+  bool ahora = false;
+  float c[4];
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, E.fbo);
+  glReadBuffer(GL_COLOR_ATTACHMENT0);
+  glReadPixels(v[0] + v[2] * x / 1000, v[1] + v[3] * y / 1000, 1, 1, GL_RGBA, GL_FLOAT, c);
+  ahora = c[1] > 0.55f && c[1] > c[2] + 0.3f && c[1] > c[0] + 0.05f && c[0] > 0.3f;
+  if (ahora && !antes && !g_volcar) g_volcar = 3;
+  if (ahora && !antes) {
+    std::fprintf(stderr, "LIMA %d dibujo %u vp %d %d %d %d color %g %g %g %g\n  %s\n", hallados, juego, v[0], v[1], v[2], v[3], c[0], c[1], c[2], c[3],
+                 g_notas[juego & 65535].c_str());
+    std::fflush(stderr);
+    for (GLuint u = 0; u < 32; ++u) {
+      GLint t = 0, w = 0, h = 0;
+      glActiveTexture(GL_TEXTURE0 + u);
+      glGetIntegerv(GL_TEXTURE_BINDING_2D, &t);
+      if (!t) continue;
+      glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+      glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+      if (w < 1 || h < 1 || w > 2048 || h > 2048) continue;
+      std::vector<uint16_t> d(size_t(w) * h * 4);
+      glPixelStorei(GL_PACK_ALIGNMENT, 1);
+      glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_HALF_FLOAT, d.data());
+      char ruta[80];
+      std::snprintf(ruta, sizeof(ruta), "/fotos/lima%02d_t%02u.bin", hallados, u);
+      if (FILE* f = std::fopen((dkgl::g_carpeta + ruta).c_str(), "wb")) {
+        const uint32_t q[3] = {uint32_t(w), uint32_t(h), 32};
+        std::fwrite(q, 4, 3, f);
+        std::fwrite(d.data(), 2, d.size(), f);
+        std::fclose(f);
+      }
+    }
+    ++hallados;
+  }
+  antes = ahora;
+}
 void dkCmdBufDraw(DkCmdBuf o, DkPrimitive p, uint32_t n, uint32_t inst, uint32_t v0, uint32_t i0) {
   Grabar(o, [=, juego = dkgl::g_juego] {
     if (!Dibujable()) return;
@@ -1240,6 +1288,7 @@ void dkCmdBufDraw(DkCmdBuf o, DkPrimitive p, uint32_t n, uint32_t inst, uint32_t
     ++g_dibujo;
     AcabarMedida(juego, n, inst);
     Fotografiar(juego);
+    BuscarLima(juego);
     CapturarVertices(juego, n, [&] { glDrawArraysInstancedBaseInstance(kPrimitiva[p], v0, n, inst, i0); });
     if (dkgl::g_tras_dibujo) dkgl::g_tras_dibujo(g_dibujo);
   });
@@ -1260,6 +1309,7 @@ void dkCmdBufDrawIndexed(DkCmdBuf o, DkPrimitive p, uint32_t n, uint32_t inst, u
     ++g_dibujo;
     AcabarMedida(juego, n, inst);
     Fotografiar(juego);
+    BuscarLima(juego);
     CapturarVertices(juego, n, [&] {
     glDrawElementsInstancedBaseVertexBaseInstance(kPrimitiva[p], n, t[E.idx_formato],
                                                   reinterpret_cast<void*>(uintptr_t(off) + (uintptr_t(p0) << E.idx_formato)),
@@ -1489,6 +1539,19 @@ void dkQueuePresentImage(DkQueue, DkSwapchain s, int n) {
       }
     }
     SwapBuffers(s->dc);
+    if (static const bool nota = std::getenv("CREW_LIMA") != nullptr; nota && !g_volcar) {  // tambien a mano: crear logs/fotos/volcar
+      if (std::remove((dkgl::g_carpeta + "/fotos/volcar").c_str()) == 0) g_volcar = 1;
+    }
+    if (g_volcar && --g_volcar == 0) {
+      static int cual = 0;
+      char ruta[80];
+      std::snprintf(ruta, sizeof(ruta), "/fotos/notas%02d.txt", cual++);
+      if (FILE* f = std::fopen((dkgl::g_carpeta + ruta).c_str(), "w")) {
+        const uint32_t fin = dkgl::g_juego;
+        for (uint32_t i = fin > 6000 ? fin - 6000 : 1; i <= fin; ++i) std::fprintf(f, "%u %s\n", i, g_notas[i & 65535].c_str());
+        std::fclose(f);
+      }
+    }
   });
 }
 }
@@ -1496,4 +1559,5 @@ void dkQueuePresentImage(DkQueue, DkSwapchain s, int n) {
 namespace dkgl {
 void EmpezarFotograma() { g_dibujo = 0; }
 uint32_t Dibujos() { return g_dibujo; }
+void Nota(std::string texto) { g_notas[++g_juego & 65535] = std::move(texto); }
 }  // namespace dkgl
