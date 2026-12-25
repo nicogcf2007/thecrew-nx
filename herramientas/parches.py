@@ -26,10 +26,11 @@ def tipo_kit():
         "fin",addi(1,1,0xA0)]+[D(58,r,1,-0x10-8*(31-r)) for r in range(27,32)]+[lwz(12,-8,1),X(12,8,0,467),addi(3,1,0x70),0x4E800020]       # addi r3,r1,0x70: la instruccion sustituida
     w,_=arma(C,TIPO);return w+[(0x82C2E208,0x48000001|(TIPO-0x82C2E208)&0x3FFFFFC)]
 HUECO=0x826240E0                                              # funcion de 0x43DC bytes sin ninguna referencia (huecos.py); 82C654B0 si se usa: metodo +0xC de 83BD2BA8
-RES,HAB=HUECO+0x120,HUECO+0x1F0
+RES,HAB,MED=HUECO+0x120,HUECO+0x1F0,HUECO+0xD00
 def recompensas():
-    """82A56B80 ya tiene a mano la mision (r3), la medalla (r27), el jugador (r29) y la respuesta+0x10 (r26): calcula lo que
-    antes mandaba el servidor. experiencia = por segundo[nivel] x factor PvE x medalla; igual el dinero; mas los regalos de la mision. Un punto de mejora por nivel, como en 83471C50 (subida de nivel original)"""
+    """82A56B80 ya tiene a mano la mision (r3), los puntos (r27), el jugador (r29) y la respuesta+0x10 (r26): calcula lo que
+    antes mandaba el servidor. experiencia = por segundo[nivel] x factor PvE x medalla; igual el dinero; mas los regalos de la mision. Un punto de mejora por nivel, como en 83471C50 (subida de nivel original).
+    puntos_a_medalla(), antes: r31 = 0 bronce... 3 platino. Hasta el 24-12 se tomaban los puntos por la medalla y el premio salia x1 a x1,15 segun sus dos ultimos bits"""
     D=lambda op,t,a,i:op<<26|t<<21|a<<16|i&0xFFFF
     X=lambda t,a,b,x,op=31:op<<26|t<<21|a<<16|b<<11|x<<1
     lwz,lbz,stw,lfs,addi,lis=(lambda t,o,a,op=op:D(op,t,a,o) for op in(32,34,36,48,14,15))
@@ -41,7 +42,7 @@ def recompensas():
        cmpli(3,0),si("eq","fin"),D(15,10,0,0x83B0),lwz(10,-0x1F78,10),lwz(10,0x15F8,10),cmpli(10,0),si("eq","fin"),   # r10 = tabla de progresion
        lwz(11,0x394,3),add(7,7,11),lwz(11,0x398,3),add(8,8,11),lbz(11,0x32C,3),cmpli(11,0),si("eq","fin"),            # regalos; da experiencia?
        mr(11,5),lwz(12,0x320,3),cmpli(12,0),si("eq","tab"),cmpl(11,12),si("le","tab"),mr(11,12),                      # nivel maximo de la mision
-       "tab",slwi(11,11,2),add(11,10,11),21<<26|27<<21|12<<16|2<<11|28<<6|29<<1,add(12,10,12)]                        # r12 = tabla + (medalla&3)*4
+       "tab",slwi(11,11,2),add(11,10,11),21<<26|31<<21|12<<16|2<<11|28<<6|29<<1,add(12,10,12)]                        # r12 = tabla + (medalla&3)*4
     for por_seg,factor,medalla,sal,reg in((0x1F8,0x51C,0x594,0x2C,6),(0x2C0,0x520,0x5A4,0x30,7)):
         C+=[lfs(0,por_seg,11),lfs(13,factor,10),fmuls(0,0,13),lfs(13,medalla,12),fmuls(0,0,13),ent(0,0),li(0,sal),stfiwx(0,4,0),lwz(0,sal,4),add(reg,reg,0)]
     C+=["sube",slwi(11,5,2),add(11,10,11),lwz(0,0x128,11),cmpl(6,0),si("lt","fin"),lwz(12,0x128,10),cmpl(5,12),si("ge","tope"),sub(6,6,0),addi(5,1,5),addi(9,1,9),si("","sube"),
@@ -50,7 +51,7 @@ def recompensas():
     for c in C:
         if isinstance(c,str):pos[c]=n
         else:n+=1
-    B,w,i={"eq":(12,26),"le":(4,25),"lt":(12,24),"ge":(4,24)},[(0x82A56C3C,0x48000001|(HUECO-0x82A56C3C)&0x3FFFFFC)],0
+    B,w,i={"eq":(12,26),"le":(4,25),"lt":(12,24),"ge":(4,24)},[(0x82A56C3C,0x48000001|(MED-0x82A56C3C)&0x3FFFFFC)],0
     assert n*4<=0x120
     for c in C:
         if isinstance(c,str):continue
@@ -59,7 +60,18 @@ def recompensas():
         w.append((HUECO+4*i,c));i+=1
     assert w[-1][1]==0x4E800020 and w[-1][0]<RES
     w[-1]=(w[-1][0],0x48000000|HAB-w[-1][0]&0x3FFFFFC)       # al acabar, entrega las habilidades
-    return w+habilidades()
+    return w+puntos_a_medalla()+habilidades()
+def puntos_a_medalla():
+    """r31 = medalla de la mision (r3) con los puntos r27: 829C8170 da 0 ninguna, 1 bronce... 4 platino, y solo la llevan las que dice
+    8295CB60 (ficha 82667118; las 82 de historia, 17 de faccion y 6 mas), como mira 82A56B80 despues. r26+0x10: identificador. Sigue en recompensas() con r3 y LR como estaban"""
+    D=lambda op,t,a,i:op<<26|t<<21|a<<16|i&0xFFFF
+    X=lambda t,a,b,x:31<<26|t<<21|a<<16|b<<11|x<<1
+    mr=lambda a,b:X(b,a,b,444);cmpli=lambda a,i:D(10,24,a,i)
+    C=[X(12,8,0,339),D(36,12,1,-8),D(37,1,1,-0x70),mr(28,3),D(14,31,0,0),cmpli(3,0),("eq","fin"),
+       D(15,11,0,0x83B0),D(32,11,11,-0x1F78),D(32,3,11,0x152C),D(14,4,26,0x10),("bl",0x82667118),cmpli(3,0),("eq","fin"),("bl",0x8295CB60),cmpli(3,0),("eq","fin"),
+       mr(3,28),mr(4,27),("bl",0x829C8170),cmpli(3,1),("le","fin"),D(14,31,3,-1),
+       "fin",D(14,1,1,0x70),D(32,12,1,-8),X(12,8,0,467),mr(3,28),0]
+    w,_=arma(C,MED);w[-1]=(w[-1][0],0x48000000|HUECO-w[-1][0]&0x3FFFFFC);return w
 def habilidades():
     """habilidades que desbloquea la mision (r3: lista en +0x3A0, cuantas en +0x3A4>>14) para el jugador (r29): las marca en +0x444 y avisa al juego,
     como hace 82836F10 con la respuesta del servidor. Sin ellas no hay radar de torres (52), concesionarios (23-27), eventos (33-42)..."""

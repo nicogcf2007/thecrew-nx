@@ -2,6 +2,10 @@
 // 1120x624, la resolucion del juego. Con el visor de 1292x720 las letras salen con mas puntos, para el motor, que dibuja las
 // peliculas a esa resolucion (crew_hud_nitido); la colocacion no cambia porque el juego la normaliza con el tamano del visor.
 #include <cstdint>
+#include <string>
+#include <string_view>
+
+#include <fmt/format.h>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -9,6 +13,8 @@
 #include "thecrew_init.h"
 
 REXCVAR_DEFINE_BOOL(thecrew_hud_nitido, true, "The Crew", "Letras del marcador y de los menus hechas para 720 lineas en vez de 624");
+REXCVAR_DEFINE_BOOL(thecrew_sin_panel_grupo, true, "The Crew", "Conduciendo sin grupo, esconder el recuadro del propio jugador");
+REXCVAR_DEFINE_STRING(thecrew_nombre, "develop by nicogcf2007", "The Crew", "Nombre del jugador en las clasificaciones (sin conexion el juego lo deja en blanco)");
 
 namespace {
 // Viewport de Scaleform: BufferWidth, BufferHeight, Left, Top, Width, Height, ScissorLeft, Top, Width, Height, Flags, Scale, Aspect
@@ -52,4 +58,76 @@ extern "C" REX_FUNC(sub_82F9EEC0) {
   const uint32_t visor = ctx.r4.u32;
   __imp__sub_82F9EEC0(ctx, base);
   if (REX_LOAD_U32(visor) == kAnchoNitido && REX_LOAD_U32(visor + 4) == kAltoNitido) Pasa(base, visor, false);
+}
+
+// Panel de la izquierda (+0x20 pelicula, +0x660 modo): conduciendo sin grupo (modos 0 ninguno, 1 grupo y 5 solo) lista al propio jugador, sin nombre
+// y con la foto cargando para siempre. Se esconde ahi y vuelve en misiones y carreras, donde es la clasificacion.
+extern "C" REX_FUNC(__imp__sub_82ADDDF8);  // poner el modo
+extern "C" REX_FUNC(__imp__sub_82ADEF68);  // su trabajo de cada cuadro
+extern "C" REX_FUNC(__imp__sub_82BC65F8);
+extern "C" REX_FUNC(sub_8237B660);  // cadena, texto y letras -> la copia
+extern "C" REX_FUNC(sub_823675E0);  // pelicula, valor y ruta -> la cambia
+
+namespace {
+#define PANEL "_root.matrixClip.HUDGroup.GroupItemContainer"
+uint32_t g_panel = 0;
+
+// Una variable de la pelicula del panel, si o no
+void Variable(PPCContext& ctx, uint8_t* base, std::string_view ruta, bool si) {
+  const uint32_t pelicula = g_panel ? REX_LOAD_U32(g_panel + 0x20) : 0;
+  if (!pelicula || !(REX_LOAD_U32(pelicula + 4) & 2)) return;  // sin cargar
+  const PPCContext antes = ctx;
+  const uint32_t pila = ctx.r1.u32, valor = pila - 0x40, camino = pila - 0x100;
+  for (uint32_t i = 0; i < 6; ++i) REX_STORE_U32(valor + 4 * i, 0);
+  REX_STORE_U8(valor + 0xC, 2);
+  REX_STORE_U8(valor + 0x10, si);
+  for (uint32_t i = 0; i < ruta.size(); ++i) REX_STORE_U8(camino + i, uint8_t(ruta[i]));
+  REX_STORE_U8(camino + uint32_t(ruta.size()), 0);
+  ctx.r1.u32 = pila - 0x200;
+  ctx.r3.u64 = pelicula, ctx.r4.u64 = valor, ctx.r5.u64 = camino;
+  sub_823675E0(ctx, base);
+  ctx = antes;
+}
+bool Escondido(const uint8_t* base) {
+  const uint32_t modo = REX_LOAD_U32(g_panel + 0x660);
+  return REXCVAR_GET(thecrew_sin_panel_grupo) && (modo < 2 || modo == 5);
+}
+}  // namespace
+
+extern "C" REX_FUNC(sub_82ADDDF8) {
+  g_panel = ctx.r3.u32;
+  __imp__sub_82ADDDF8(ctx, base);
+  Variable(ctx, base, PANEL "._visible", !Escondido(base));
+}
+extern "C" REX_FUNC(sub_82ADEF68) {
+  g_panel = ctx.r3.u32;
+  __imp__sub_82ADEF68(ctx, base);
+  if (Escondido(base)) Variable(ctx, base, PANEL "._visible", false);  // al volver de otra pantalla la pelicula lo ensena de nuevo
+}
+
+// Sin conexion el jugador no tiene nombre y sale en blanco en la clasificacion de una carrera: ficha de un participante -> nombre
+// (cadena ancha del juego: texto o puntero, +0x10 letras). Si no cabe, el juego lo desliza. La foto, que no llega nunca, se quita.
+static bool g_nombre_puesto = false;
+extern "C" REX_FUNC(sub_82BC65F8) {
+  const uint32_t cadena = ctx.r3.u32;
+  __imp__sub_82BC65F8(ctx, base);
+  if (REX_LOAD_U32(cadena + 0x10)) return;
+  const std::string nombre = REXCVAR_GET(thecrew_nombre).substr(0, 31);
+  if (nombre.empty()) return;
+  const uint32_t pila = ctx.r1.u32, texto = pila - 0x80;
+  for (uint32_t i = 0; i <= nombre.size(); ++i) REX_STORE_U16(texto + 2 * i, i < nombre.size() ? uint8_t(nombre[i]) : 0);
+  ctx.r1.u32 = pila - 0x180;
+  ctx.r3.u64 = cadena, ctx.r4.u64 = texto, ctx.r5.u64 = nombre.size();
+  sub_8237B660(ctx, base);
+  ctx.r1.u32 = pila;
+  ctx.r3.u64 = cadena;
+  g_nombre_puesto = true;
+}
+// SetPlayerName(hueco del panel, nombre): +0xC4 cual de los cuatro
+extern "C" REX_FUNC(__imp__sub_82AC4848);
+extern "C" REX_FUNC(sub_82AC4848) {
+  const uint32_t i = REX_LOAD_U32(ctx.r3.u32 + 0xC4);
+  if (i < 8) Variable(ctx, base, fmt::format(PANEL ".groupItem{}.groupItem.ic._visible", i), !g_nombre_puesto);
+  g_nombre_puesto = false;
+  __imp__sub_82AC4848(ctx, base);
 }

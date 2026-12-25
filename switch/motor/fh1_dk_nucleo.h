@@ -25,6 +25,7 @@
 
 #include <deko3d.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -93,8 +94,9 @@ class Dispositivo {
   void Enviar(DkCmdList primera, DkCmdList segunda, const char* que);
   // Waits until the GPU has finished everything submitted.
   void EsperarInactiva();
-  // The Crew: before the process ends. Takes the queue for good (no thread submits or presents again) and waits for the
-  // GPU, both within `ms`: the exit must never hang. False = it did not get there in time, or the queue had failed.
+  // The Crew: before the process ends. Takes the queue and the creations for good (no thread submits, presents or maps
+  // memory again), waits for the GPU and gives the window its images back (swapchain and queue destroyed), all within
+  // `ms`: the exit must never hang. False = it did not get there in time, or the queue had failed.
   bool CerrarParaSalir(uint32_t ms);
   int Adquirir(DkSwapchain cadena);
   void Presentar(DkSwapchain cadena, int imagen);
@@ -110,7 +112,9 @@ class Dispositivo {
   std::mutex candado_;
   std::mutex creaciones_;
   std::vector<std::pair<DkMemBlock, void*>> memoria_propia_;  // CrearBloqueSiCabe: deko3d does not free these (creaciones_)
-  bool cerrado_ = false;  // CerrarParaSalir
+  std::vector<DkSwapchain> cadenas_;     // the ones that exist (creaciones_)
+  std::atomic<int> adquiriendo_{0};      // threads inside dkSwapchainAcquireImage
+  std::atomic<bool> cerrado_{false};     // CerrarParaSalir
 };
 
 // The same for the queue that exists, if any. Call it from the thread that ends the process.

@@ -26,6 +26,10 @@
 #if defined(__SWITCH__)
 #include "fh1_dk_nucleo.h"
 #include <switch.h>
+
+#include <rex/ui/switch_apm.h>
+
+extern "C" int RexSwitchQuietOtherThreads(void);  // threading_switch.h
 #endif
 
 REXCVAR_DECLARE(std::string, user_data_root);
@@ -142,7 +146,11 @@ class TheCrewApp : public rex::ReXApp {
     if (!fh1nx::Deko3dActivo()) return;
     const bool gpu = fh1::deko::CerrarGpuParaSalir(1500);
     const Result sonido = audoutStopAudioOut();
-    REXLOG_INFO("Cierre: GPU {}, sonido 0x{:X}", gpu ? "sin trabajo pendiente" : "NO vaciada a tiempo", sonido);
+    RexSwitchApmRestore();
+    // Los que siguen vivos no pueden quitarle tiempo a los menus de la consola: solo con el icono (cuatro nucleos) comparten
+    // el nucleo del sistema, y ahi el menu de apagado se trababa al salir
+    const int hilos = RexSwitchQuietOtherThreads();
+    REXLOG_INFO("Cierre: GPU y pantalla {}, sonido 0x{:X}, {} hilos apartados", gpu ? "cerradas" : "NO cerradas a tiempo", sonido, hilos);
   }
 #endif
 };

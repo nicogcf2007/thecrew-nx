@@ -37,6 +37,7 @@ host_overridden_functions = [0x83164230, 0x838B6730, 0x8315A1E8, 0x833AC9C0]
 0x82624774 = { end = 0x82624838, name = "arreglo_precio", share_registers = true }
 0x82624838 = { end = 0x826249DC, name = "arreglo_kit", share_registers = true }
 0x82624CE0 = { end = 0x82624DA4, name = "arreglo_tipo_kit", share_registers = true }
+0x82624DE0 = { end = 0x82624E50, name = "arreglo_medalla", share_registers = true }
 
 # Su cola 82A4C938-82A4C950 vuelve atras: una sola funcion
 0x82A4C8D8 = { end = 0x82A4C954 }
@@ -70,4 +71,7 @@ data = 0x826249DC
 size = 0x304
 [[invalid_instructions]]
 data = 0x82624DA4
-size = 0x3718
+size = 0x3C
+[[invalid_instructions]]
+data = 0x82624E50
+size = 0x366C

@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <utility>
 
 REXCVAR_DEFINE_BOOL(fh1_dk_subida_con_cache, true, "FH1",
                     "The upload ring (vertices, indices, constants) in CPU-cached memory, flushed before each submit "
@@ -244,12 +245,17 @@ DkSwapchain Dispositivo::CrearCadena(NWindow* ventana, const DkImage* const imag
   VaciarRegistro();
   DkSwapchainMaker sm;
   dkSwapchainMakerDefaults(&sm, dispositivo_, ventana ? ventana : nwindowGetDefault(), imagenes, cuantas);
-  return dkSwapchainCreate(&sm);
+  const DkSwapchain cadena = dkSwapchainCreate(&sm);
+  if (cadena) {
+    cadenas_.push_back(cadena);
+  }
+  return cadena;
 }
 
 void Dispositivo::DestruirCadena(DkSwapchain cadena) {
   if (cadena) {
     std::lock_guard<std::mutex> cerrojo(creaciones_);
+    std::erase(cadenas_, cadena);
     dkSwapchainDestroy(cadena);
   }
 }
@@ -283,11 +289,17 @@ void Dispositivo::EsperarInactiva() {
 
 bool Dispositivo::CerrarParaSalir(uint32_t ms) {
   const uint64_t limite = AhoraNs() + uint64_t(ms) * 1'000'000u;
-  while (!candado_.try_lock()) {
-    if (AhoraNs() >= limite) {
-      return false;
+  const auto espera = [limite](auto&& listo) {
+    while (!listo()) {
+      if (AhoraNs() >= limite) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return true;
+  };
+  if (!espera([this] { return candado_.try_lock(); })) {
+    return false;
   }
   // Never unlocked: the other threads stop at their next submission and the process ends with them there.
   cerrado_ = true;
@@ -298,7 +310,20 @@ bool Dispositivo::CerrarParaSalir(uint32_t ms) {
   dkQueueSignalFence(cola_, &valla, true);
   dkQueueFlush(cola_);
   const uint64_t ahora = AhoraNs();
-  return dkFenceWait(&valla, ahora < limite ? int64_t(limite - ahora) : 0) == DkResult_Success;
+  if (dkFenceWait(&valla, ahora < limite ? int64_t(limite - ahora) : 0) != DkResult_Success) {
+    return false;
+  }
+  // Nothing runs on the GPU: the window gets its images back and the channel closes here, not when the system finds the
+  // process dead. A thread may still be waiting for an image (it stops at the queue's lock right after).
+  if (!espera([this] { return adquiriendo_.load() == 0; }) || !espera([this] { return creaciones_.try_lock(); })) {
+    return false;
+  }
+  for (const DkSwapchain cadena : cadenas_) {
+    dkSwapchainDestroy(cadena);
+  }
+  const DkQueue cola = std::exchange(cola_, nullptr);
+  dkQueueDestroy(cola);
+  return true;
 }
 
 bool CerrarGpuParaSalir(uint32_t ms) {
@@ -311,7 +336,14 @@ int Dispositivo::Adquirir(DkSwapchain cadena) {
   // submitting; only the GPU wait for that image goes into the queue.
   int imagen = 0;
   DkFence valla;
+  ++adquiriendo_;
+  while (cerrado_) {
+    --adquiriendo_;
+    std::this_thread::sleep_for(std::chrono::hours(1));  // the process is ending
+    ++adquiriendo_;
+  }
   dkSwapchainAcquireImage(cadena, &imagen, &valla);
+  --adquiriendo_;
   std::lock_guard<std::mutex> cerrojo(candado_);
   ComprobarCola("waiting for a swapchain image");
   dkQueueWaitFence(cola_, &valla);

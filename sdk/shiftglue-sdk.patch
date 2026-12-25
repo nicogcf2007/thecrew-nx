@@ -579,6 +579,20 @@ index df9bad4..e26d517 100644
    uint32_t last_free_entry_ = 0;
    std::unordered_map<string::string_key_case, X_HANDLE> name_table_;
  };
+diff --git a/include/rex/ui/switch_apm.h b/include/rex/ui/switch_apm.h
+index 9d081c7..b625780 100644
+--- a/include/rex/ui/switch_apm.h
++++ b/include/rex/ui/switch_apm.h
+@@ -43,6 +43,9 @@ void RexSwitchApmApply(void);
+  */
+ void RexSwitchApmWatch(void);
+ 
++/* The Crew: gives back the configuration the console had before RexSwitchApmApply (nothing if it changed nothing). */
++void RexSwitchApmRestore(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
 index 83d8928..0526f4b 100644
 --- a/src/codegen/function_graph.cpp
@@ -801,7 +815,7 @@ index 7b86a64..4fd189d 100644
  constexpr size_t kPoolMaxBlocks = 64;
  size_t PoolBlocks() {
 diff --git a/src/core/threading_switch.cpp b/src/core/threading_switch.cpp
-index 840fdd8..b9ec218 100644
+index 840fdd8..c3d3ab4 100644
 --- a/src/core/threading_switch.cpp
 +++ b/src/core/threading_switch.cpp
 @@ -28,7 +28,9 @@
@@ -858,7 +872,7 @@ index 840fdd8..b9ec218 100644
  Result __real_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affinity_mask);
  Result __wrap_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affinity_mask) {
    EnsureSystemCore();
-@@ -526,6 +565,40 @@ int RexSwitchInitSystemCore(void) {
+@@ -526,6 +565,52 @@ int RexSwitchInitSystemCore(void) {
    return g_system_core.load(std::memory_order_relaxed);
  }
  
@@ -896,10 +910,22 @@ index 840fdd8..b9ec218 100644
 +  return changed;
 +}
 +
++int RexSwitchQuietOtherThreads(void) {
++  (void)RexSwitchSetCoreLayout(0);
++  const Handle mine = threadGetCurHandle();
++  auto& r = register_value();
++  std::lock_guard<std::mutex> lock(r.m);
++  int changed = 0;
++  for (const auto& [thread, handle] : r.map) {
++    if (handle != mine) changed += R_SUCCEEDED(svcSetThreadPriority(handle, 0x3B));
++  }
++  return changed;
++}
++
  unsigned RexSwitchProcessCoreMask(void) {
    EnsureSystemCore();
    return g_process_mask.load(std::memory_order_relaxed);
-@@ -618,6 +691,19 @@ int RexSwitchEnsureForwarderNpdm(void) {
+@@ -618,6 +703,19 @@ int RexSwitchEnsureForwarderNpdm(void) {
    std::memcpy(npdm + kForwarderNpdmAci0 + 0x10, &program, 8);
    std::memcpy(npdm + kForwarderNpdmAcid + 0x210, &program, 8);
    std::memcpy(npdm + kForwarderNpdmAcid + 0x218, &program, 8);
@@ -920,10 +946,10 @@ index 840fdd8..b9ec218 100644
    std::snprintf(dir, sizeof(dir), "sdmc:/atmosphere/contents/%016llX/exefs", (unsigned long long)program);
    std::snprintf(path, sizeof(path), "%s/main.npdm", dir);
 diff --git a/src/core/threading_switch.h b/src/core/threading_switch.h
-index 205e19c..5fe3ef8 100644
+index 205e19c..a6271d7 100644
 --- a/src/core/threading_switch.h
 +++ b/src/core/threading_switch.h
-@@ -182,6 +182,12 @@ bool RexSwitchPinCurrentThreadToCore(int core);
+@@ -182,6 +182,15 @@ bool RexSwitchPinCurrentThreadToCore(int core);
  int RexSwitchInitSystemCore(void);        /* after the toml is read: applies the settings, returns the system core or -1 */
  unsigned RexSwitchProcessCoreMask(void);  /* InfoType_CoreMask, 0x7 if the kernel does not say */
  int RexSwitchSystemCore(void);
@@ -931,6 +957,9 @@ index 205e19c..5fe3ef8 100644
 + * core; 1: the threads pinned to it (audio) there, the rest on the others; 2: as 1 and the rest on every core. Returns how
 + * many threads changed (0 with three cores). */
 +int RexSwitchSetCoreLayout(int layout);
++/* The Crew: before the process asks the system to close it: every other registered thread off the system core and at the
++ * lowest priority. They keep running until the system ends the process, and must not take time from its menus. */
++int RexSwitchQuietOtherThreads(void);
 +/* How long a thread looks at a taken mutex before it sleeps in the kernel, in microseconds (0: not at all, libnx's way). */
 +void RexSwitchSetLockSpin(unsigned microseconds);
  int RexSwitchSystemCoreMode(void);
@@ -2505,6 +2534,49 @@ index 67d74ff..60fb0f3 100644
    REXLOG_INFO("Title terminated; hard-exiting process.");
    rex::FlushLogging();
  #if REX_PLATFORM_SWITCH
+diff --git a/src/ui/switch_apm.cpp b/src/ui/switch_apm.cpp
+index 6a9e6f6..d0b9235 100644
+--- a/src/ui/switch_apm.cpp
++++ b/src/ui/switch_apm.cpp
+@@ -78,6 +78,7 @@ std::atomic<bool> g_allow_ram_1600{false};
+  */
+ std::atomic<u32> g_emc_original{0};
+ std::atomic<int> g_ticks_emc{0};
++std::atomic<u32> g_config_original{0};  // what RexSwitchApmRestore gives back (0: nothing)
+ std::atomic<int> g_fixes_emc{0};
+ std::atomic<bool> g_warning_emc{false};
+ std::atomic<bool> g_up_given_emc{false};
+@@ -276,6 +277,7 @@ extern "C" void RexSwitchApmApply(void) {
+        * on a mode change or when waking from sleep.
+        */
+       g_emc_original.store(emc0, std::memory_order_relaxed);
++      if (has_original) g_config_original.store(config_original, std::memory_order_relaxed);
+       std::fprintf(stderr,
+                    "[apm] SET configuration 0x%08X (table: GPU %d, EMC %d): GPU %.1f MHz (was "
+                    "%.1f) and the memory stays at %.1f MHz, checked for %.1f s in a row; "
+@@ -313,6 +315,14 @@ extern "C" void RexSwitchApmApply(void) {
+   }
+ }
+ 
++extern "C" void RexSwitchApmRestore(void) {
++  const u32 config = g_config_original.exchange(0, std::memory_order_relaxed);
++  g_emc_original.store(0, std::memory_order_relaxed);
++  if (!config) return;
++  const Result rc = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, config);
++  std::fprintf(stderr, "[apm] back to 0x%08X: 0x%X\n", config, unsigned(rc));
++}
++
+ extern "C" void RexSwitchApmWatch(void) {
+   const u32 emc0 = g_emc_original.load(std::memory_order_relaxed);
+   if (emc0 == 0 || g_up_given_emc.load(std::memory_order_relaxed)) {
+@@ -352,6 +362,7 @@ extern "C" void RexSwitchApmRequestGpuMhz(int) {}
+ extern "C" void RexSwitchApmAllowRam1600(int) {}
+ extern "C" void RexSwitchApmApply(void) {}
+ extern "C" void RexSwitchApmWatch(void) {}
++extern "C" void RexSwitchApmRestore(void) {}
+ #endif  // REX_PLATFORM_SWITCH
+ 
+ 
 diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
 index 3f96915..0ca7aba 100644
 --- a/src/ui/switch_perf.cpp

@@ -1410,7 +1410,7 @@ hash = "687909AFEA2A0C75"
 
     [[patch.be32]]
         address = 0x82a56c3c
-        value = 0x4bbcd4a5
+        value = 0x4bbce1a5
 
     [[patch.be32]]
         address = 0x826240e0
@@ -1534,7 +1534,7 @@ hash = "687909AFEA2A0C75"
 
     [[patch.be32]]
         address = 0x82624158
-        value = 0x576c173a
+        value = 0x57ec173a
 
     [[patch.be32]]
         address = 0x8262415c
@@ -1695,6 +1695,118 @@ hash = "687909AFEA2A0C75"
     [[patch.be32]]
         address = 0x826241f8
         value = 0x480000d8
+
+    [[patch.be32]]
+        address = 0x82624de0
+        value = 0x7d8802a6
+
+    [[patch.be32]]
+        address = 0x82624de4
+        value = 0x9181fff8
+
+    [[patch.be32]]
+        address = 0x82624de8
+        value = 0x9421ff90
+
+    [[patch.be32]]
+        address = 0x82624dec
+        value = 0x7c7c1b78
+
+    [[patch.be32]]
+        address = 0x82624df0
+        value = 0x3be00000
+
+    [[patch.be32]]
+        address = 0x82624df4
+        value = 0x2b030000
+
+    [[patch.be32]]
+        address = 0x82624df8
+        value = 0x419a0044
+
+    [[patch.be32]]
+        address = 0x82624dfc
+        value = 0x3d6083b0
+
+    [[patch.be32]]
+        address = 0x82624e00
+        value = 0x816be088
+
+    [[patch.be32]]
+        address = 0x82624e04
+        value = 0x806b152c
+
+    [[patch.be32]]
+        address = 0x82624e08
+        value = 0x389a0010
+
+    [[patch.be32]]
+        address = 0x82624e0c
+        value = 0x4804230d
+
+    [[patch.be32]]
+        address = 0x82624e10
+        value = 0x2b030000
+
+    [[patch.be32]]
+        address = 0x82624e14
+        value = 0x419a0028
+
+    [[patch.be32]]
+        address = 0x82624e18
+        value = 0x48337d49
+
+    [[patch.be32]]
+        address = 0x82624e1c
+        value = 0x2b030000
+
+    [[patch.be32]]
+        address = 0x82624e20
+        value = 0x419a001c
+
+    [[patch.be32]]
+        address = 0x82624e24
+        value = 0x7f83e378
+
+    [[patch.be32]]
+        address = 0x82624e28
+        value = 0x7f64db78
+
+    [[patch.be32]]
+        address = 0x82624e2c
+        value = 0x483a3345
+
+    [[patch.be32]]
+        address = 0x82624e30
+        value = 0x2b030001
+
+    [[patch.be32]]
+        address = 0x82624e34
+        value = 0x40990008
+
+    [[patch.be32]]
+        address = 0x82624e38
+        value = 0x3be3ffff
+
+    [[patch.be32]]
+        address = 0x82624e3c
+        value = 0x38210070
+
+    [[patch.be32]]
+        address = 0x82624e40
+        value = 0x8181fff8
+
+    [[patch.be32]]
+        address = 0x82624e44
+        value = 0x7d8803a6
+
+    [[patch.be32]]
+        address = 0x82624e48
+        value = 0x7f83e378
+
+    [[patch.be32]]
+        address = 0x82624e4c
+        value = 0x4bfff294
 
     [[patch.be32]]
         address = 0x826242d0

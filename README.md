@@ -22,13 +22,13 @@ Seen on a real console:
 - Same clocks with the shader cache, the fourth core and the hand-written instance loop: **17.7 FPS** on average over 542 s,
   lowest 11.5.
 - Two later sessions: **18.5 FPS** (lowest 13.2) and **17.8 FPS** (lowest 13.9) on average, the second in the city.
-- The one before the last: **19.8 FPS** on average while driving (575 s), between 4.5 and 29.7; 17 to 19 in the city.
-- **Latest session (24 December 2026): 24.3 FPS** on average (326 s), lowest 15.4: 30, the game's own limit, in the country and
-  18 to 20 in the city. CPU at 1785 MHz.
-- No flicker when looking back or with the nitro in the outside cameras. It still happened when looking back from the inside
-  camera; fixed on the PC since then (below).
-- After closing the map the loading sign stays 1 or 2 s and there are 2 or 3 s of hitches. Fixed on the PC since then (below).
-  Fast travel works well.
+- Then **19.8 FPS** on average while driving (575 s, 17 to 19 in the city) and **24.3 FPS** (326 s, 18 to 20 in the city).
+- **Latest session (24 December 2026): 25.8 FPS** on average (619 s), lowest 17.6: 30, the game's own limit, in the country and
+  21 to 26 in the city. CPU at 1785 MHz.
+- No flicker when looking back, from the outside or the inside cameras, or with the nitro. The map opens and closes almost at
+  once. Fast travel works well.
+- Skills give their part, experience and money (below), and the part can be fitted. A story race with four cars and a helicopter
+  was steady; its opening scene was slower, and some cars took a moment to show their bodies.
 - Leaving the headquarters works: the crash in its help page (below) no longer happens.
 - Threads that find a lock taken now look at it for 15 µs before sleeping: 17.9 FPS, against 14.8 when they sleep at once and
   16.3 with 5 µs (same drive, turns of 5 s).
@@ -43,8 +43,13 @@ Done and checked on the PC; on the console only where it says so:
   and showed an empty card, "level 99". The game still has what it needs: the disc says which part each medal gives, and the game
   works out the experience and money of the zone before it asks the server. They are now delivered: a gold medal in Ohio gave a
   level 4 brake disc, 55 to 82 XP and 220 to 330 Bucks, the player went up to level 2, and all of it was still there after loading the save. A
-  part you already have is not given twice. Missions with a part on the disc should give it too; no mission has been
-  finished with this version yet (`switch/app/src/piezas.cpp`).
+  part you already have is not given twice (`switch/app/src/piezas.cpp`). Seen on the console.
+- **Rewards for missions.** They gave no part, because the mission's points were taken for its medal. The medal now comes from the
+  game's own thresholds, in the 105 missions that have one: "Initiation" gives its level 2 ventilation part and the car goes from 11 to 12
+  (on the PC, with the mission marked as won). Silver, gold and platinum also pay 5, 10 and 15 % more.
+- **No empty crew panel.** The blue box on the left, always loading, listed a crew that cannot exist offline. It is hidden while
+  driving (`thecrew_sin_panel_grupo`). In races it is the ranking, so it stays, without the picture that never loads and with the
+  name in `thecrew_nombre`.
 - **Flicker when looking back from the inside.** The game keeps the depth of past frames to skip hidden objects, and took the
   roof and the seats of its own car for part of the world. Points closer than 2.5 m now stay fixed to the screen.
 - **Draw distance that follows the frame rate.** In the city the CPU is the limit and objects are what it spends its time on. While
@@ -96,7 +101,9 @@ Known problems:
 - Some parts of the HUD turned green while the map was open: the renderer reused vertices of an earlier frame. Fixed on the
   PC (22 green frames before, none after, in the same sequence); not confirmed on the console.
 - After closing the game, or after the crash above, the console's power menu froze twice and the console had to be forced off.
-  The cause is unknown. On a normal exit the program now leaves the GPU idle and stops the sound first.
+  It happened again when started from the home menu icon, and not from hbmenu. The cause is not confirmed. On a normal exit the
+  program now stops the sound, leaves the GPU idle, closes the screen and takes its threads off the system's core; not tested on the
+  console yet.
 - Once, on the PC, the sound engine asked for a thread with a corrupt stack size. There is a guard for it; the cause is
   unknown.
 
@@ -163,16 +170,19 @@ la consola, y lo que manda a la gráfica se dibuja con deko3d. Sin emulador y si
 falta tu propia copia, una Switch con homebrew y compilarlo tú.
 
 **Estado:** se juega, pero va lento. En consola: 12,6 FPS de media en portátil con los relojes normales y 15,6 con la CPU
-a 1785 MHz; en la última prueba (24 de diciembre de 2026), **24,3 de media**: 30 en el campo, que es el tope del juego, y de 18 a
-20 en la ciudad. En esa prueba, al cerrar el mapa quedaban 2 o 3 s de tirones y mirando atrás desde dentro del coche parpadeaban cosas
-(las dos, corregidas después en el PC). Botones y textos de Nintendo. Quedan tirones
-cortos, un fallo de partes verdes del HUD con el mapa abierto (corregido en el PC, sin confirmar en la consola) y el menú de
-apagado de la consola se congeló dos veces tras cerrarse el juego. Solo se ha probado con una partida ya empezada.
+a 1785 MHz; en la última prueba (24 de diciembre de 2026), **25,8 de media**: 30 en el campo, que es el tope del juego, y de 21 a
+26 en la ciudad. Las habilidades dan su pieza, su experiencia y su dinero, el mapa se abre y se cierra casi al instante y no parpadea
+nada al mirar atrás. Botones y textos de Nintendo. Quedan tirones
+cortos, coches que tardan un momento en enseñar la carrocería en la escena de una misión y el menú de
+apagado de la consola, que se ha congelado tres veces tras cerrarse el juego. Solo se ha probado con una partida ya empezada.
 
-**Lo último, comprobado solo en el PC:** las habilidades ya dan su premio (la pieza de la medalla, experiencia y dinero; antes salía una
-tarjeta vacía de «nivel 99»); sin parpadeo al mirar atrás desde dentro del coche; la distancia de dibujo se acerca sola cuando el juego no
-llega a 30 (hasta un 30 % menos de objetos en la ciudad); el mapa ya no rehace el HUD al cerrarse, y un 6,7 % menos de instrucciones en
-lo que más se usa. Las misiones que tienen pieza en el disco también deberían darla: falta acabar una con esta versión.
+**Lo último, comprobado solo en el PC:** las misiones ya dan su pieza (se tomaban los puntos por la medalla), y la plata, el oro y el
+platino pagan más; fuera el recuadro azul del grupo, siempre cargando; cierre más ordenado, por lo del menú de apagado, y una compilación
+optimizada con las medidas tomadas en la consola.
+
+**Un poco antes, visto en la consola:** premios de las habilidades (antes salía una tarjeta vacía de «nivel 99»); sin parpadeo al mirar atrás
+desde dentro del coche; la distancia de dibujo se acerca sola cuando el juego no llega a 30; el mapa ya no rehace el HUD al cerrarse, y un
+6,7 % menos de instrucciones en lo que más se usa.
 
 **Antes:** visto en la consola, sin parpadeo al mirar atrás en las cámaras de fuera ni con el nitro, mirar atrás desde dentro del coche, salir
 de la guarida sin que se cierre, y esperar 15 µs a los candados (de 14,8 a 17,9 FPS). Solo en el PC: cámara libre (los dos sticks a la vez,

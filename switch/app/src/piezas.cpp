@@ -7,6 +7,8 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <cstdio>
+#include <utility>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -25,7 +27,16 @@ extern "C" REX_FUNC(sub_823F95B8);  // sus puntos -> medalla
 extern "C" REX_FUNC(sub_82936E90);  // habilidad y medalla -> pieza
 extern "C" REX_FUNC(sub_823C0998);  // un elemento mas en la lista
 extern "C" REX_FUNC(sub_82390DD8);  // identificador -> mision
-extern "C" REX_FUNC(sub_829370A0);  // mision -> plantilla de su pieza y nivel (solo lo usaba el servidor)
+extern "C" REX_FUNC(sub_82667118);  // identificador -> ficha de la mision (+0x84 tipo: 0x2B con medallas, +0x8C premio)
+extern "C" REX_FUNC(sub_8295CB60);          // ficha -> lleva medallas?
+extern "C" REX_FUNC(sub_829C8170);  // mision y puntos -> medalla (0 ninguna, 1 bronce... 4 platino)
+extern "C" REX_FUNC(sub_823F15E0);  // comprobar que es una mision
+extern "C" REX_FUNC(sub_8249A6B0);  // comprobar que es un premio
+extern "C" REX_FUNC(sub_8237E738);  // identificador -> entidad del disco
+extern "C" REX_FUNC(sub_8237E780);  // soltarla
+extern "C" REX_FUNC(sub_8293F180);  // comprobar que es una regla de premio
+extern "C" REX_FUNC(sub_82C46780);  // regla -> lista de plantillas y niveles
+extern "C" REX_FUNC(sub_8293F7E8);  // soltar la lista
 extern "C" REX_FUNC(sub_8261D0A0);  // plantilla, nivel y rareza -> pieza
 extern "C" REX_FUNC(sub_8292DCA0);  // ya la tienes?
 
@@ -92,26 +103,79 @@ void Entrega(PPCContext& ctx, uint8_t* base, uint32_t peticion, uint32_t respues
               dada ? ", entregada" : tiene ? ", ya la tenias" : ", ninguna");
 }
 
-// La pieza de una mision: la misma cuenta, con otra lista en la respuesta (+0x3C) y otros campos de venta (+0x84 y +0x88)
-uint64_t PiezaDeMision(PPCContext& ctx, uint8_t* base, uint64_t mision, uint32_t medalla, uint32_t& nivel, bool& tiene) {
-  const uint32_t app = REX_LOAD_U32(kApp), pila = ctx.r1.u32, hueco = pila - 0x60;
-  const uint32_t jugador = REX_LOAD_U32(REX_LOAD_U32(app + 0x1514) + 0x474);
-  uint64_t pieza = ~0ull;
-  ctx.r1.u32 = pila - 0x200;
-  REX_STORE_U32(ctx.r1.u32, pila);
-  REX_STORE_U64(hueco, mision);
-  REX_STORE_U64(hueco + 8, ~0ull);  // plantilla: identificador y nivel seguidos
-  REX_STORE_U32(hueco + 16, 0);
-  REX_STORE_U64(hueco + 24, ~0ull);
+// Los puntos con los que acaba una mision -> su medalla. -1: esa mision no lleva medallas (82A56B80 lo mira igual)
+int MedallaDeMision(PPCContext& ctx, uint8_t* base, uint32_t hueco, uint32_t puntos) {
+  const uint32_t app = REX_LOAD_U32(kApp);
+  ctx.r3.u64 = REX_LOAD_U32(app + 0x152C), ctx.r4.u64 = hueco;
+  sub_82667118(ctx, base);
+  if (!ctx.r3.u32) return -1;
+  sub_8295CB60(ctx, base);  // lleva medallas? Las 82 de historia, 17 de faccion y 6 mas, segun el tipo y la categoria de la ficha
+  if (!ctx.r3.u8) return -1;
   ctx.r3.u64 = REX_LOAD_U32(app + 0x14CC), ctx.r4.u64 = hueco;
   sub_82390DD8(ctx, base);
-  if (ctx.r3.u32) {
-    ctx.r4.u64 = hueco + 8, ctx.r5.u64 = hueco + 16;
-    sub_829370A0(ctx, base);
+  sub_823F15E0(ctx, base);
+  if (!ctx.r3.u32) return -1;
+  ctx.r4.u64 = puntos;
+  sub_829C8170(ctx, base);
+  return ctx.r3.s32;
+}
+
+// Plantilla de la pieza de una mision y su nivel. Es 829370A0, que parte de lo que se ve en el mapa y no de la mision: la regla de premio
+// (la de la ficha o la primera de la mision) da una lista {plantilla, nivel}.
+bool PlantillaDeMision(PPCContext& ctx, uint8_t* base, uint32_t hueco, uint64_t& plantilla, uint32_t& nivel) {
+  const uint32_t app = REX_LOAD_U32(kApp), marco = ctx.r1.u32, regla = marco + 0x58, entidad = marco + 0x50, lista = marco + 0x60;
+  REX_STORE_U64(regla, ~0ull);
+  ctx.r3.u64 = REX_LOAD_U32(app + 0x152C), ctx.r4.u64 = hueco;
+  sub_82667118(ctx, base);
+  if (const uint32_t ficha = ctx.r3.u32) {
+    ctx.r3.u64 = REX_LOAD_U32(ficha + 0x8C);
+    sub_8249A6B0(ctx, base);
+    if (ctx.r3.u32) REX_STORE_U64(regla, REX_LOAD_U64(ctx.r3.u32 + 8));
   }
-  nivel = REX_LOAD_U32(hueco + 16);
-  if (jugador && REX_LOAD_U64(hueco + 8) != ~0ull) {
+  if (REX_LOAD_U64(regla) == ~0ull) {
+    ctx.r3.u64 = REX_LOAD_U32(app + 0x14CC), ctx.r4.u64 = hueco;
+    sub_82390DD8(ctx, base);
+    sub_823F15E0(ctx, base);
+    if (ctx.r3.u32 && REX_LOAD_U32(ctx.r3.u32 + 0x378) >> 14) REX_STORE_U64(regla, REX_LOAD_U64(REX_LOAD_U32(ctx.r3.u32 + 0x374)));
+  }
+  if (REX_LOAD_U64(regla) == ~0ull) return false;
+  ctx.r3.u64 = entidad, ctx.r4.u64 = regla, ctx.r5.u64 = 0;
+  sub_8237E738(ctx, base);
+  bool hay = false;
+  if (REX_LOAD_U32(entidad)) {
+    ctx.r3.u64 = REX_LOAD_U32(entidad);
+    sub_8293F180(ctx, base);
+    if (ctx.r3.u32) {
+      REX_STORE_U32(lista, marco + 0x70);  // sitio para 32 en la pila
+      REX_STORE_U32(lista + 4, 0x2020);
+      ctx.r4.u64 = lista;
+      sub_82C46780(ctx, base);
+      if (REX_LOAD_U32(lista + 4) >> 14) {
+        const uint32_t e = REX_LOAD_U32(lista);
+        plantilla = REX_LOAD_U64(e), nivel = REX_LOAD_U32(e + 8), hay = true;
+      }
+      ctx.r3.u64 = lista;
+      sub_8293F7E8(ctx, base);
+    }
+  }
+  ctx.r3.u64 = entidad;
+  sub_8237E780(ctx, base);
+  return hay;
+}
+
+// La pieza de una mision: la misma cuenta, con otra lista en la respuesta (+0x3C) y otros campos de venta (+0x84 y +0x88)
+uint64_t PiezaDeMision(PPCContext& ctx, uint8_t* base, uint64_t mision, uint32_t puntos, int& medalla, uint32_t& nivel, bool& tiene) {
+  const uint32_t app = REX_LOAD_U32(kApp), pila = ctx.r1.u32, hueco = pila - 0x60;
+  const uint32_t jugador = REX_LOAD_U32(REX_LOAD_U32(app + 0x1514) + 0x474);
+  uint64_t pieza = ~0ull, plantilla = ~0ull;
+  ctx.r1.u32 = pila - 0x400;
+  REX_STORE_U32(ctx.r1.u32, pila);
+  REX_STORE_U64(hueco, mision);
+  medalla = MedallaDeMision(ctx, base, hueco, puntos);
+  if (jugador && medalla && PlantillaDeMision(ctx, base, hueco, plantilla, nivel)) {
     const uint32_t rareza = REX_LOAD_U32(0x83A62CB8 + 4 * (medalla >= 3 ? 2 : medalla == 2 ? 1 : 0));  // bronce, plata y oro
+    REX_STORE_U64(hueco + 8, plantilla);
+    REX_STORE_U64(hueco + 24, ~0ull);
     ctx.r3.u64 = REX_LOAD_U32(app + 0x14F8), ctx.r4.u64 = hueco + 8, ctx.r5.u64 = nivel, ctx.r6.u64 = rareza, ctx.r7.u64 = hueco + 24;
     sub_8261D0A0(ctx, base);
     pieza = REX_LOAD_U64(hueco + 24);
@@ -125,14 +189,15 @@ uint64_t PiezaDeMision(PPCContext& ctx, uint8_t* base, uint64_t mision, uint32_t
   return pieza;
 }
 
-// Mision acabada (respuesta 820157EC). Peticion: +0x30 cual, +0x38 medalla. Solo unas pocas tienen pieza en el disco
+// Mision acabada (respuesta 820157EC). Peticion: +0x30 cual, +0x38 puntos
 void EntregaMision(PPCContext& ctx, uint8_t* base, uint32_t peticion, uint32_t respuesta) {
-  const uint32_t lista = respuesta + 0x3C, medalla = REX_LOAD_U32(peticion + 0x38);
+  const uint32_t lista = respuesta + 0x3C, puntos = REX_LOAD_U32(peticion + 0x38);
   if (REX_LOAD_U32(lista + 8)) return;
   const uint64_t mision = REX_LOAD_U64(peticion + 0x30);
   uint32_t nivel = 0;
+  int medalla = -1;
   bool tiene = false;
-  const uint64_t pieza = PiezaDeMision(ctx, base, mision, medalla, nivel, tiene);
+  const uint64_t pieza = PiezaDeMision(ctx, base, mision, puntos, medalla, nivel, tiene);
   if (pieza && pieza != ~0ull && !tiene) {
     ctx.r3.u64 = lista;
     sub_823C0998(ctx, base);
@@ -141,13 +206,45 @@ void EntregaMision(PPCContext& ctx, uint8_t* base, uint32_t peticion, uint32_t r
       REX_STORE_U32(respuesta + 0x88, REX_LOAD_U32(respuesta + 0x84));
     }
   }
-  REXLOG_INFO("[piezas] mision {:016X}, medalla {}: pieza {:016X} de nivel {}{}", mision, medalla, pieza, nivel, tiene ? ", ya la tenias" : "");
+  REXLOG_INFO("[piezas] mision {:016X}: {} puntos, medalla {}, pieza {:016X} de nivel {}{}", mision, puntos, medalla, pieza, nivel, tiene ? ", ya la tenias" : "");
 }
 }  // namespace
+
+#if defined(_WIN32)
+// Pruebas en el PC: con un archivo "gana" que lleve los puntos, la mision en marcha acaba ganada con ellos
+extern "C" REX_FUNC(__imp__sub_82475FF0);  // la mision, cada cuadro; +0x568 fase
+extern "C" REX_FUNC(sub_8246C988);          // darla por ganada
+static uint32_t g_puntos_prueba = 0;
+extern "C" REX_FUNC(sub_82475FF0) {
+  const uint32_t mision = ctx.r3.u32;
+  __imp__sub_82475FF0(ctx, base);
+  static uint32_t vez = 0, antes_fase = 0;
+  const uint32_t fase = REX_LOAD_U32(mision + 0x568);
+  if (fase != antes_fase) REXLOG_INFO("[piezas] prueba: mision {:08X} fase {:X} -> {:X}, marcas {:08X}", mision, antes_fase, fase, REX_LOAD_U32(mision + 0x59C));
+  antes_fase = fase;
+  if (++vez % 8) return;
+  if (fase != 4 && fase != 5) return;
+  FILE* x = std::fopen("gana", "rb");
+  if (!x) return;
+  if (std::fscanf(x, "%u", &g_puntos_prueba) != 1) g_puntos_prueba = 1000;
+  std::fclose(x);
+  std::remove("gana");
+  REXLOG_INFO("[piezas] prueba: mision ganada con {} puntos (fase {})", g_puntos_prueba, fase);
+  const PPCContext antes = ctx;
+  ctx.r3.u64 = mision, ctx.r4.u64 = 0;
+  sub_8246C988(ctx, base);
+  ctx = antes;
+}
+#endif
 
 // Lo que contesta cada servicio local (parches.py): r4 -> la peticion en marcha
 extern "C" REX_FUNC(sub_834756C0) {
   const uint32_t marcha = ctx.r4.u32;
+#if defined(_WIN32)
+  if (const uint32_t p = REX_LOAD_U32(marcha + 0x88), r = REX_LOAD_U32(marcha + 0x8C); g_puntos_prueba && p && r && REX_LOAD_U32(r) == kRespuestaMision) {
+    REX_STORE_U32(p + 0x38, std::exchange(g_puntos_prueba, 0u));
+  }
+#endif
   __imp__sub_834756C0(ctx, base);
   if (!REXCVAR_GET(thecrew_piezas)) return;
   const uint32_t servicio = REX_LOAD_U32(REX_LOAD_U32(kApp) + 0x1510), peticion = REX_LOAD_U32(marcha + 0x88), respuesta = REX_LOAD_U32(marcha + 0x8C);
@@ -156,6 +253,22 @@ extern "C" REX_FUNC(sub_834756C0) {
   const PPCContext antes = ctx;
   habilidad ? Entrega(ctx, base, peticion, respuesta) : EntregaMision(ctx, base, peticion, respuesta);
   ctx = antes;
+}
+
+// Reparto de los premios de una mision (rutina de parches.py, desde 82A56B80): r26 -> respuesta+0x10 (+0x10 cual), r27 puntos. La rutina
+// tomaba los puntos por la medalla y usaba sus dos ultimos bits (de 1 a 1,15 veces el premio, al azar). Se le da la medalla: 0 bronce... 3 platino.
+extern "C" REX_FUNC(__imp__arreglo_recompensas);
+extern "C" REX_FUNC(arreglo_recompensas) {
+  const PPCContext antes = ctx;
+  const uint32_t puntos = ctx.r27.u32, pila = ctx.r1.u32, hueco = pila - 0x60;
+  ctx.r1.u32 = pila - 0x200;
+  REX_STORE_U32(ctx.r1.u32, pila);
+  REX_STORE_U64(hueco, REX_LOAD_U64(ctx.r26.u32 + 0x10));
+  const int medalla = MedallaDeMision(ctx, base, hueco, puntos);
+  ctx = antes;
+  ctx.r27.u64 = medalla > 1 ? medalla - 1 : 0;
+  __imp__arreglo_recompensas(ctx, base);
+  ctx.r27 = antes.r27;
 }
 
 // Lo que vale la habilidad que se va a enviar: r4 -> experiencia, r5 -> dinero
