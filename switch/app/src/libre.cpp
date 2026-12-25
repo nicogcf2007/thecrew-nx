@@ -23,6 +23,10 @@ std::atomic<bool> crew_sin_marcador{false};
 REXCVAR_DEFINE_BOOL(thecrew_camara_libre, true, "The Crew", "Pulsar los dos sticks a la vez al conducir pone y quita la camara libre (volar, zoom, hora, tiempo parado)");
 REXCVAR_DEFINE_BOOL(thecrew_libre_notas, false, "The Crew", "Pruebas: anotar lo que hace la camara libre");
 
+#if defined(_WIN32)
+void crew_prueba_llega(PPCContext& ctx, uint8_t* base);  // piezas.cpp
+#endif
+
 namespace {
 using Reloj = std::chrono::steady_clock;
 uint32_t g_libre = 0;                // la camara libre del juego
@@ -84,6 +88,9 @@ extern "C" REX_FUNC(sub_827234E0) {
     return x.r3.u32;
   };
   g_conduce.store(Ahora());
+#if defined(_WIN32)
+  if (static uint32_t vez = 0; ++vez % 8 == 0) crew_prueba_llega(ctx, base);
+#endif
   const bool cambia = g_pulsa.exchange(0) != 0;
   // De la camara: +0xB0 sitio, +0xCC giro (0 mira a +Y), +0xD0 inclinacion, +0xD8 campo de vision, +0x104 hora, +0x108 paso del tiempo
   static float sitio[3], giro, sube, campo, hora, tiempo;

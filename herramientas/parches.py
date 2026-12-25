@@ -199,6 +199,7 @@ def ganchos(dirs):
     assert q<=CUEVA+548;return w
 G=[int(x,16) for a in sys.argv if a.startswith("gancho=") for x in a[7:].split(",")]
 P=[("Aceptar datos instalados como carpetas (824CEE50)",True,[(0x824CEF30,0x3B200001),(0x824CEF34,0x817C0000),(0x824CEF38,0x91775DCC),(0x824CEF3C,0x480002A0)]),
+   ("Vista interior sin temblor: las piezas moviles mandaban cambiadas la parte entera y la fraccion de su posicion (8274A440)",True,[(0x8274A5A4,0x1B80F335),(0x8274A5A8,0x17BEE075)]),
    ("Mostrar Jugar offline: ProdOnly=1 (828EAF9C)","offline" in sys.argv,[(0x828EAF9C,0x38800001)]),
    ("Modo offline aunque ya haya perfil (82CC3040, estado 4)","offline" in sys.argv,[(0x82CC34C8,0x939F0044),(0x82CC34F8,0x939F0044)]),
    ("Servicios locales: exito; jugador nuevo con ID local 4000000000000001 (834756C0)","exito" in sys.argv,[(0x834756C0+4*i,v) for i,v in enumerate(

@@ -2275,7 +2275,11 @@ void RenderDk::RefrescarCalientes() {
   // default fill, lime green). These draws have neither depth nor stencil test. Only their geometry: the
   // glyph caches are checked every frame wherever they are drawn (PrepararTextura).
   static const bool hud_exacto = REXCVAR_GET(crew_hud_exacto);
-  geometria_fresca_ = es_hud || (hud_exacto && (r[gr::XE_GPU_REG_RB_DEPTHCONTROL] & 0x3u) == 0);
+  // And the movies it draws in the world (the points over a skill's gates): the same shaders, triangle lists that test the depth
+  // and do not write it.
+  const uint32_t prof_hud = r[gr::XE_GPU_REG_RB_DEPTHCONTROL] & 0x7u;
+  geometria_fresca_ = es_hud || (hud_exacto && ((prof_hud & 0x3u) == 0 ||
+                                               (prof_hud == 2 && (r[gr::XE_GPU_REG_VGT_DRAW_INITIATOR] & 0x3Fu) == 4)));
   if (es_hud) AnotarDibujoHud();
   // Xenos PA_SC_VIZ_QUERY.kill_pix_post_hi_z (bit 7): pixels never reach PS or render targets (FH1RE 0013).
   if (r[gr::XE_GPU_REG_PA_SC_VIZ_QUERY] & 0x80u) [[unlikely]] {

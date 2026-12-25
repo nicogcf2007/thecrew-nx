@@ -13,6 +13,7 @@
 #include "thecrew_init.h"
 
 REXCVAR_DEFINE_BOOL(thecrew_hud_nitido, true, "The Crew", "Letras del marcador y de los menus hechas para 720 lineas en vez de 624");
+REXCVAR_DEFINE_BOOL(thecrew_pizarra_cerca, true, "The Crew", "La pizarra de coches (Coleccion) se abre ya acercada, para poder leerla; ZL la aleja");
 REXCVAR_DEFINE_BOOL(thecrew_sin_panel_grupo, true, "The Crew", "Conduciendo sin grupo, esconder el recuadro del propio jugador");
 REXCVAR_DEFINE_STRING(thecrew_nombre, "develop by nicogcf2007", "The Crew", "Nombre del jugador en las clasificaciones (sin conexion el juego lo deja en blanco)");
 
@@ -130,4 +131,19 @@ extern "C" REX_FUNC(sub_82AC4848) {
   if (i < 8) Variable(ctx, base, fmt::format(PANEL ".groupItem{}.groupItem.ic._visible", i), !g_nombre_puesto);
   g_nombre_puesto = false;
   __imp__sub_82AC4848(ctx, base);
+}
+
+// La pizarra de la coleccion de coches (talleres y concesionarios) es un objeto de la escena y sus letras salen con la
+// resolucion de la escena: de lejos miden 7-8 puntos. Su camara (r3; +128 la pizarra) tiene dos niveles en +132, cerca (0) y
+// lejos (1), que cambian con ZR y ZL. Esta funcion la activa al abrir la pizarra, siempre lejos; 82A06140 es la de los botones.
+extern "C" REX_FUNC(__imp__sub_8272CD50);
+extern "C" REX_FUNC(sub_82A06140);  // pizarra, acercar o alejar
+extern "C" REX_FUNC(sub_8272CD50) {
+  const uint32_t camara = ctx.r3.u32;
+  __imp__sub_8272CD50(ctx, base);
+  if (!REXCVAR_GET(thecrew_pizarra_cerca)) return;
+  const PPCContext antes = ctx;
+  ctx.r3.u64 = REX_LOAD_U32(camara + 128), ctx.r4.u64 = 1;
+  sub_82A06140(ctx, base);
+  ctx = antes;
 }

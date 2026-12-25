@@ -214,6 +214,24 @@ void EntregaMision(PPCContext& ctx, uint8_t* base, uint32_t peticion, uint32_t r
 // Pruebas en el PC: con un archivo "gana" que lleve los puntos, la mision en marcha acaba ganada con ellos
 extern "C" REX_FUNC(__imp__sub_82475FF0);  // la mision, cada cuadro; +0x568 fase
 extern "C" REX_FUNC(sub_8246C988);          // darla por ganada
+extern "C" REX_FUNC(sub_82D62778);          // entidad, a que otra, 0 y con que velocidad
+// Con un archivo "llega" que lleve las direcciones del jugador y de otra entidad (la meta), salta alli, como en el paso TeleportEntity.
+// En una mision o conduciendo sin mision (libre.cpp)
+void crew_prueba_llega(PPCContext& ctx, uint8_t* base) {
+  if (FILE* x = std::fopen("llega", "rb")) {
+    uint32_t jugador = 0, meta = 0;
+    const bool vale = std::fscanf(x, "%x %x", &jugador, &meta) == 2;
+    std::fclose(x);
+    std::remove("llega");
+    REXLOG_INFO("[piezas] prueba: el jugador {:08X} salta a {:08X}", jugador, meta);
+    if (vale) {
+      const PPCContext antes = ctx;
+      ctx.r3.u64 = jugador, ctx.r4.u64 = meta, ctx.r6.u64 = 0, ctx.f1.f64 = 10;
+      sub_82D62778(ctx, base);
+      ctx = antes;
+    }
+  }
+}
 static uint32_t g_puntos_prueba = 0;
 extern "C" REX_FUNC(sub_82475FF0) {
   const uint32_t mision = ctx.r3.u32;
@@ -223,6 +241,7 @@ extern "C" REX_FUNC(sub_82475FF0) {
   if (fase != antes_fase) REXLOG_INFO("[piezas] prueba: mision {:08X} fase {:X} -> {:X}, marcas {:08X}", mision, antes_fase, fase, REX_LOAD_U32(mision + 0x59C));
   antes_fase = fase;
   if (++vez % 8) return;
+  crew_prueba_llega(ctx, base);
   if (fase != 4 && fase != 5) return;
   FILE* x = std::fopen("gana", "rb");
   if (!x) return;

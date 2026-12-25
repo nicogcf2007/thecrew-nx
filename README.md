@@ -23,8 +23,9 @@ Seen on a real console:
   lowest 11.5.
 - Two later sessions: **18.5 FPS** (lowest 13.2) and **17.8 FPS** (lowest 13.9) on average, the second in the city.
 - Then **19.8 FPS** on average while driving (575 s, 17 to 19 in the city) and **24.3 FPS** (326 s, 18 to 20 in the city).
-- **Latest session (24 December 2026): 25.8 FPS** on average (619 s), lowest 17.6: 30, the game's own limit, in the country and
-  21 to 26 in the city. CPU at 1785 MHz.
+- Then **25.8 FPS** (619 s): 30, the game's own limit, in the country and 21 to 26 in the city. CPU at 1785 MHz.
+- **Latest session (24 December 2026, a new career, 29 minutes in one go): 27.8 FPS** on average, lowest 17.4. The first race
+  runs at 21 to 24. First build made with GCC's profile and link-time optimisation; it closed cleanly.
 - No flicker when looking back, from the outside or the inside cameras, or with the nitro. The map opens and closes almost at
   once. Fast travel works well.
 - Skills give their part, experience and money (below), and the part can be fitted. A story race with four cars and a helicopter
@@ -39,6 +40,22 @@ Seen on a real console:
 
 Done and checked on the PC; on the console only where it says so:
 
+- **Cars that lost parts, or everything but their lights.** The game skips what is hidden by comparing each object with the depth
+  of an earlier frame, which here arrives 2 or 3 frames late. A moving car was hidden by its own past position. Moving objects
+  are now tested again where they were when that depth was made (`thecrew_oclusion_moviles`): in a new career, 198 of 429 hidden
+  moving pieces were wrong.
+- **Buildings that vanished for half a second.** Same cause with the camera in motion. A large object that was just seen must
+  now stay hidden for 5 frames in a row before it is dropped (`thecrew_oclusion_espera`).
+- **The interior camera no longer shakes**, needles included. It is a bug of the original game: 8274A440 swaps the whole and the
+  fractional part of the position of every moving piece, so the GPU rounds it. Two instructions; also in the 360 patches.
+- **Traffic lights that popped up close to the car from the inside.** The reduced draw distance no longer counts for anything
+  closer than 150 m (`thecrew_distancia_cerca`).
+- **A readable car collection.** The board of cars in the tuners is an object of the scene, with 8-pixel letters on the console. It
+  now opens in the game's own close view; ZL still moves it away (`thecrew_pizarra_cerca`).
+- **No online leaderboard on the results screen** (`thecrew_sin_clasificacion`), and no flicker of windows and doors in the view
+  behind it.
+- **Green dots on the signs of the skills** (probable fix: the signs use the same shaders as the map, which had that problem, and
+  now get the same treatment; not reproduced on the PC).
 - **Rewards for skills.** The server chose the car part, the experience and the money of each skill, so offline they gave nothing
   and showed an empty card, "level 99". The game still has what it needs: the disc says which part each medal gives, and the game
   works out the experience and money of the zone before it asks the server. They are now delivered: a gold medal in Ohio gave a
@@ -46,7 +63,7 @@ Done and checked on the PC; on the console only where it says so:
   part you already have is not given twice (`switch/app/src/piezas.cpp`). Seen on the console.
 - **Rewards for missions.** They gave no part, because the mission's points were taken for its medal. The medal now comes from the
   game's own thresholds, in the 105 missions that have one: "Initiation" gives its level 2 ventilation part and the car goes from 11 to 12
-  (on the PC, with the mission marked as won). Silver, gold and platinum also pay 5, 10 and 15 % more.
+  (seen on the console). Silver, gold and platinum also pay 5, 10 and 15 % more.
 - **No empty crew panel.** The blue box on the left, always loading, listed a crew that cannot exist offline. It is hidden while
   driving (`thecrew_sin_panel_grupo`). In races it is the ranking, so it stays, without the picture that never loads and with the
   name in `thecrew_nombre`.
@@ -97,18 +114,21 @@ Done and checked on the PC; on the console only where it says so:
 Known problems:
 
 - Short freezes: 102 frames of 0.1 s or more in a 10-minute session, a few of 0.5 s and one of 1.7 s. None compiled a
-  shader on the spot (that was the earlier cause; a cache made on the PC with 29,664 shaders fixed it).
+  shader on the spot (that was the earlier cause; a cache made on the PC with 29,664 shaders fixed it). The longest left are of
+  about 1 s and come from the game's Flash menus: the phone (+ button) and the tuners run all their script in one frame.
+- In races the CPU is the limit: the GPU waits 14 to 17 ms per frame.
 - Some parts of the HUD turned green while the map was open: the renderer reused vertices of an earlier frame. Fixed on the
   PC (22 green frames before, none after, in the same sequence); not confirmed on the console.
 - After closing the game, or after the crash above, the console's power menu froze twice and the console had to be forced off.
   It happened again when started from the home menu icon, and not from hbmenu. The cause is not confirmed. On a normal exit the
-  program now stops the sound, leaves the GPU idle, closes the screen and takes its threads off the system's core; not tested on the
-  console yet.
+  program now stops the sound, leaves the GPU idle, closes the screen and takes its threads off the system's core. The last session,
+  the first with it, closed well.
 - Once, on the PC, the sound engine asked for a thread with a corrupt stack size. There is a guard for it; the cause is
   unknown.
 
-It only starts with an existing save, made with the [offline patches](https://github.com/nicogcf2007/thecrew-offline-360)
-in Xenia or with the [PC version](https://github.com/nicogcf2007/thecrew-recomp); a first start without one is untested.
+It starts a new career by itself, or goes on with a save made with the
+[offline patches](https://github.com/nicogcf2007/thecrew-offline-360) in Xenia or with the
+[PC version](https://github.com/nicogcf2007/thecrew-recomp).
 
 ## How it works
 
@@ -170,13 +190,17 @@ la consola, y lo que manda a la gráfica se dibuja con deko3d. Sin emulador y si
 falta tu propia copia, una Switch con homebrew y compilarlo tú.
 
 **Estado:** se juega, pero va lento. En consola: 12,6 FPS de media en portátil con los relojes normales y 15,6 con la CPU
-a 1785 MHz; en la última prueba (24 de diciembre de 2026), **25,8 de media**: 30 en el campo, que es el tope del juego, y de 21 a
-26 en la ciudad. Las habilidades dan su pieza, su experiencia y su dinero, el mapa se abre y se cierra casi al instante y no parpadea
+a 1785 MHz; en la última prueba (24 de diciembre de 2026, partida nueva, 29 minutos seguidos), **27,8 de media**: 30 en el campo,
+que es el tope del juego, y de 21 a 24 en la primera carrera. Las habilidades dan su pieza, su experiencia y su dinero, el mapa se abre y se cierra casi al instante y no parpadea
 nada al mirar atrás. Botones y textos de Nintendo. Quedan tirones
-cortos, coches que tardan un momento en enseñar la carrocería en la escena de una misión y el menú de
-apagado de la consola, que se ha congelado tres veces tras cerrarse el juego. Solo se ha probado con una partida ya empezada.
+cortos: el más claro, un segundo parado al abrir el teléfono y al entrar en los talleres.
 
-**Lo último, comprobado solo en el PC:** las misiones ya dan su pieza (se tomaban los puntos por la medalla), y la plata, el oro y el
+**Lo último, comprobado solo en el PC:** los coches ya no pierden piezas ni se quedan en las luces (se tapaban con su propia posición de
+hace unos cuadros); los edificios no desaparecen medio segundo; la vista interior ya no tiembla (es un fallo del juego original, arreglado
+también en los parches de la 360) y los semáforos no salen de golpe; la pizarra de coches de los talleres se abre acercada, para poder
+leerla; fuera la clasificación en línea de la pantalla final, y un arreglo probable para los puntos verdes de las habilidades.
+
+**Justo antes, visto en la consola:** las misiones ya dan su pieza (se tomaban los puntos por la medalla), y la plata, el oro y el
 platino pagan más; fuera el recuadro azul del grupo, siempre cargando; cierre más ordenado, por lo del menú de apagado, y una compilación
 optimizada con las medidas tomadas en la consola.
 

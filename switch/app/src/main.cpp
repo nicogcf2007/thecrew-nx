@@ -45,6 +45,8 @@ REXCVAR_DEFINE_BOOL(thecrew_prueba_cede, false, "The Crew",
                     "Al acabar la prueba automatica no cierra: da el mando al jugador y sigue midiendo")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+std::filesystem::path crew_partida;  // la partida, para saber si existe (online.cpp)
+
 namespace {
 
 #if defined(__SWITCH__)
@@ -108,6 +110,7 @@ class TheCrewApp : public rex::ReXApp {
     if (p.game_data_root.empty()) p.game_data_root = aqui / "juego";
     if (REXCVAR_GET(user_data_root).empty()) p.user_data_root = aqui / "datos";
     p.cache_root = p.user_data_root / "partida" / "cache";
+    crew_partida = p.cache_root / "The Crew" / "1.gameSave";  // online.cpp
     std::error_code e;
     std::filesystem::create_directories(p.cache_root, e);
   }

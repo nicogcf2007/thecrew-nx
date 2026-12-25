@@ -5,17 +5,55 @@ import re, sys, pathlib
 # Llamadas directas que tiene que haber: siguiente camara (camara.cpp), copia de un plano de video, su orden y BinkDoFrame (video.cpp),
 # obstaculos de la IA (guarida.cpp), sesion en linea (online.cpp), cuadro de la pagina de la wiki (wiki.cpp),
 # camara de lo tapado y su uso (oclusion.cpp), vistas y distancias (distancias.cpp), tarjeta de la pieza ganada (online.cpp), respuestas locales (piezas.cpp),
-# valor de una habilidad y su respuesta al guardarse (piezas.cpp), nombre de un participante y modo del panel del grupo (hud.cpp)
+# valor de una habilidad y su respuesta al guardarse (piezas.cpp), nombre de un participante y modo del panel del grupo (hud.cpp), abrir una pelicula (online.cpp)
 FUNCIONES = {'8270F468': 2, '8355CFF0': 4, '8355CE30': 1, '83A1EC08': 4, '83593AF8': 6, '824CEA00': 4, '82ACF860': 1,
              '835D0838': 1, '835D1A98': 1, '835D0300': 1, '835D14B8': 1, '82C06F70': 5, '834756C0': 1, '823FBB68': 1, '82A59B38': 2, '82BC65F8': 5, '82ADDDF8': 6, '82AC4848': 2,
-             '82475FF0': 2}  # la ultima solo para pruebas en el PC (piezas.cpp)
+             '82FD80F0': 1, '82475FF0': 2}  # la ultima solo para pruebas en el PC (piezas.cpp)
+# solo dentro de esa funcion: abrir la partida al entrar (online.cpp); lo tapado de cada objeto (oclusion.cpp)
+DENTRO = {'82C2E030': ('822DCC50',), '83639730': ('83623730', '836393A8')}
+# Fallo del juego (temblor en la vista interior): cada pieza movil manda su posicion partida en entero y fraccion para que la GPU no la
+# redondee (a 80 km del origen un float salta de 8 en 8 mm), pero 8274A440 las manda cambiadas: matriz = entero + fraccion, resto = parte
+# entera. Con v60 y v61 cruzados va como en las demas funciones (8256E828, 833DF740...). En el ejecutable son 8274A5A4 y 8274A5A8
+V = lambda a, b: (b'simde_mm_store_ps(ctx.v%d.f32, simde_mm_round_ps(simde_mm_load_ps(ctx.v62.f32), ' % a,
+                  b'simde_mm_store_ps(ctx.v%d.f32, simde_mm_sub_ps(simde_mm_load_ps(ctx.v62.f32), simde_mm_load_ps(ctx.v%d.f32)));' % (b, a))
+CAMBIA = {'8274A440': list(zip(V(61, 60), V(60, 61)))}
+# La distancia de dibujo rebajada no cuenta para lo cercano (app/src/cercania.inc)
+W = b'\tsimde_mm_store_ps(ctx.v4.f32, simde_mm_mul_ps(simde_mm_load_ps(ctx.v5.f32), simde_mm_load_ps(ctx.v7.f32)));'
+METE = {'8363A1A8': (b'#include "../src/cercania.inc"', W, b'\tCrewCercania(ctx.v4.f32, ctx.v124.f32);')}
+# El gancho de 83623730 necesita r30 y r31 de 83639730, que en el C++ optimizado son variables de la funcion: van en r8 y r9
+PASA = (b'\tsub_83623730(ctx, base);', b'\tctx.r8.u64 = %sr30.u64; ctx.r9.u64 = %sr31.u64;')
 for carpeta in sys.argv[1:]:
+    cambiadas = 0
     hechas = dict.fromkeys(FUNCIONES, 0)
     for f in sorted(f for x in ('recomp', 'hot') for f in pathlib.Path(carpeta).glob(f'thecrew_{x}.*.cpp')):
         t = f.read_bytes(); n = t
         for x in FUNCIONES:
             n = re.sub(rb'(?<=\t)__imp__sub_' + x.encode() + rb'\(ctx, base\);', b'sub_' + x.encode() + b'(ctx, base);', n)
             hechas[x] += len(re.findall(rb'\tsub_' + x.encode() + rb'\(ctx, base\);', n))
+        for x, y in DENTRO.items():
+            i = n.find(b'DEFINE_REX_FUNC(sub_' + x.encode() + b') {'); j = n.find(b'DEFINE_REX_FUNC(', i + 1) if i >= 0 else -1
+            for z in y if i >= 0 else ():
+                j = n.find(b'DEFINE_REX_FUNC(', i + 1)
+                n = n[:i] + n[i:j if j > 0 else None].replace(b'\t__imp__sub_' + z.encode() + b'(ctx, base);', b'\tsub_' + z.encode() + b'(ctx, base);') + (n[j:] if j > 0 else b'')
+        for x, l in CAMBIA.items():
+            i = n.find(b'DEFINE_REX_FUNC(sub_' + x.encode() + b') {'); j = n.find(b'\n}', i)
+            if i < 0: continue
+            c = n[i:j]
+            for viejo, nuevo in l:
+                assert c.count(viejo) + c.count(nuevo) == 1, (f, x, viejo)
+                c = c.replace(viejo, nuevo); cambiadas += 1
+            n = n[:i] + c + n[j:]
+        for x, (inc, donde, que) in METE.items():
+            i = n.find(b'DEFINE_REX_FUNC(sub_' + x.encode() + b') {'); j = n.find(b'\n}', i)
+            if i < 0: continue
+            nl = b'\r\n' if b'\r\n' in n[i:j] else b'\n'; c = n[i:j].replace(nl + que, b'')
+            assert c.count(donde) == 1, (f, x)
+            n = (n[:i] if inc in n else n[:i] + inc + nl) + c.replace(donde, donde + nl + que) + n[j:]; cambiadas += 1
+        if (k := n.find(PASA[0])) >= 0:
+            i = n.rfind(b'DEFINE_REX_FUNC(', 0, k); d = b'n_' if b'n_r30' in n[i:k] else b'ctx.'; nl = b'\r\n' if b'\r\n' in n[i:k] else b'\n'
+            if (que := PASA[1] % (d, d)) not in n[i:k]: n = n[:k] + que + nl + n[k:]
+            cambiadas += 1
         if n != t: f.write_bytes(n); print(f)
     assert hechas == FUNCIONES, (carpeta, hechas)
+    assert cambiadas == sum(map(len, CAMBIA.values())) + len(METE) + 1, cambiadas
     print(carpeta, 'bien')

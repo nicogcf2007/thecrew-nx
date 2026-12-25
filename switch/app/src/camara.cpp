@@ -95,3 +95,41 @@ extern "C" REX_FUNC(__imp__sub_82712500);
 extern "C" REX_FUNC(sub_82712500) {
   if (!REXCVAR_GET(thecrew_camara_atras)) __imp__sub_82712500(ctx, base);
 }
+
+#if defined(_WIN32)
+// Pruebas en el PC: con thecrew_camara_notas, "camara.bin" con lo que cambia la camara interior en cada cuadro (temblor)
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+namespace {
+std::mutex g_vuelca;
+uint8_t g_foto[0x20 + 0x480 + 0x240];
+uint32_t g_foto_n = 0;
+}  // namespace
+extern "C" REX_FUNC(__imp__sub_82716578);
+extern "C" REX_FUNC(sub_82716578) {
+  const uint32_t c = ctx.r3.u32, v = ctx.r4.u32, a = ctx.r6.u32, b = ctx.r8.u32, d = ctx.r9.u32;
+  const float dt = float(ctx.f1.f64);
+  __imp__sub_82716578(ctx, base);
+  if (!REXCVAR_GET(thecrew_camara_notas)) return;
+  std::lock_guard<std::mutex> l(g_vuelca);
+  std::memcpy(g_foto, &dt, 4);
+  ++g_foto_n;
+  std::memcpy(g_foto + 4, &g_foto_n, 4);
+  std::memcpy(g_foto + 8, base + a, 4);
+  std::memcpy(g_foto + 12, base + b, 4);
+  std::memcpy(g_foto + 16, base + d, 12);
+  std::memcpy(g_foto + 0x20, base + c, 0x480);
+  std::memcpy(g_foto + 0x4A0, base + v, 0x240);
+}
+void crew_camara_vuelca(const uint8_t* datos, uint32_t cuadro) {
+  if (!REXCVAR_GET(thecrew_camara_notas)) return;
+  static FILE* f = std::fopen("camara.bin", "wb");
+  if (!f) return;
+  const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  std::lock_guard<std::mutex> l(g_vuelca);
+  std::fwrite(&cuadro, 4, 1, f), std::fwrite(&t, 8, 1, f), std::fwrite(datos, 0x60, 1, f), std::fwrite(g_foto, sizeof g_foto, 1, f);
+  if (cuadro % 16 == 0) std::fflush(f);
+}
+#endif

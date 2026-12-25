@@ -126,6 +126,7 @@ if(WIN32 AND CREW_OBJETOS)
                                "${REXSDK_DIR}/thirdparty/xxHash" "${REXSDK_DIR}/thirdparty/renderdoc" "${CREW_ZSTD}")
     target_link_libraries(thecrew-dk PRIVATE thecrew_recomp rex::runtime crew_zstd opengl32 gdi32 user32 bcrypt xxHash::xxhash
                           glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler)
+    target_link_options(thecrew-dk PRIVATE "LINKER:/MAP:thecrew-dk.map")
     rexglue_configure_target(thecrew-dk)
 endif()
 

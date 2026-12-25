@@ -7,6 +7,11 @@
 // Al mirar atras en marcha, el techo y los asientos de hace unos cuadros "se quedan" detras, encogen hacia el centro y tapan lo que
 // se ve por la luneta. Mirando adelante pasa al reves: se salen de la pantalla y no tapan nada de lo que de verdad tapan. Aqui lo que
 // esta pegado a la camara se separa antes y se pone en el mismo sitio de la pantalla.
+//
+// Y lo que se mueve: en la profundidad de hace unos cuadros esta el propio coche donde estaba entonces. Si se aleja de la camara, ese
+// coche de antes queda delante y lo tapa: se quedan solo las luces, o falta un trozo. En la 360 son dos cuadros y el juego perdona 2,5 m;
+// aqui son mas. Lo que sale tapado y se mueve se mira otra vez donde estaba cuando se hizo la profundidad: si alli se veia, se dibuja.
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -27,9 +32,16 @@
 REXCVAR_DEFINE_BOOL(thecrew_oclusion, true, "The Crew", "La profundidad con la que se decide lo tapado va con la camara de su cuadro");
 REXCVAR_DEFINE_BOOL(thecrew_oclusion_notas, false, "The Crew", "Pruebas: anotar de que cuadro es la profundidad y la camara de lo tapado");
 
+REXCVAR_DEFINE_DOUBLE(thecrew_oclusion_margen, 0.04, "The Crew",
+                      "Lo tapado a lo lejos: cuanto mas atras de lo que lo tapa ha de estar, por metro de distancia (el juego, 2,5 m fijos)");
 REXCVAR_DEFINE_BOOL(thecrew_oclusion_interior, true, "The Crew", "Lo tapado, dentro del coche: el interior se mueve con la camara");
+REXCVAR_DEFINE_INT32(thecrew_oclusion_espera, 5, "The Crew", "Lo tapado: cuadros seguidos que ha de salir tapado lo que se acaba de ver antes de dejar de dibujarlo");
+REXCVAR_DEFINE_BOOL(thecrew_oclusion_moviles, true, "The Crew", "Lo tapado: un coche en marcha no se tapa a si mismo con su sitio de hace unos cuadros");
 // Cuadro en que se movio por ultima vez la camara interior (camara.cpp); 0 al pasar a otra
 extern std::atomic<uint32_t> crew_interior_cuadro;
+#if defined(_WIN32)
+void crew_camara_vuelca(const uint8_t* datos, uint32_t cuadro);
+#endif
 
 // Las escribe el motor: intercambios procesados, y cuadro (+1) de la profundidad que tiene ahora la memoria del juego
 std::atomic<uint32_t> crew_cuadro_gpu{0}, crew_profundidad_cuadro{0};
@@ -64,6 +76,25 @@ bool Hay(const char* n, float* x = nullptr) {
 }
 bool SinArreglo() { return Hay("sin_oclusion"); }
 
+// Donde estaba cada objeto (por su ficha en la tabla del juego) y cuanto se mueve por cuadro
+struct Movil {
+  float p[3];
+  uint32_t cuadro;
+  float v[3];
+  uint32_t visto;  // ultimo cuadro en que no salio tapado
+};
+constexpr uint32_t kFichas = 0x8000;
+constexpr float kEspera = 12.f;  // puntos de 256x128: lo mas pequeno (unos 18x18 en 1280x720) no espera
+Movil g_moviles[kFichas];
+std::atomic<uint32_t> g_edad{0};      // cuadros de retraso de la profundidad con la que se decide ahora
+std::atomic<bool> g_mira{false};      // hay que mirar lo que se mueve
+thread_local uint8_t t_esquinas[128];  // las ocho esquinas del objeto que se esta probando, sin dividir por w
+thread_local const Movil* t_movil = nullptr;
+thread_local Movil* t_ficha = nullptr;
+thread_local uint32_t t_vista = 0;
+// Probados, tapados, se mueven, se mueven y tapados, de esos los que se dibujan; y los que se dibujan por haberse visto hace nada
+std::atomic<uint32_t> g_cuenta[6], g_media{0}, g_espera{0};  // g_media: la profundidad cambio mientras el juego la copiaba
+
 float Real(const uint8_t* p) {
   uint32_t u;
   std::memcpy(&u, p, 4);
@@ -90,7 +121,97 @@ void ApartaInterior(uint8_t* p, float lejos) {
   }
   g_cerca_cuantos = n;
 }
+
+// A 200 m un punto de la profundidad reducida es casi un metro y el juego solo perdona 2,5 m: las ventanas y puertas metidas en una
+// fachada tapan o no segun donde caiga cada punto, y con la camara meciendose aparecen y desaparecen. Se aleja todo un tanto por uno:
+// con z/w = a + b/d es una cuenta lineal, z' = a + (z - a) / (1 + margen), y lo que no tapa nada (1) se queda en 1.
+void Margen(uint8_t* p, float a, float margen) {
+  const float k = 1.f / (1.f + margen), s = a - a * k;
+  uint32_t* const v = reinterpret_cast<uint32_t*>(p);
+  for (uint32_t i = 0; i < kPuntos; ++i) v[i] = std::byteswap(std::bit_cast<uint32_t>(std::bit_cast<float>(std::byteswap(v[i])) * k + s));
+}
 }  // namespace
+
+// Por cada objeto delante de la camara (83639730), antes de pasar sus esquinas a la pantalla. r8: su ficha de 32 bytes (centro, radio...);
+// r9: los datos de la vista. Solo desde ahi: lo pone herramientas/engancha.py
+extern "C" REX_FUNC(__imp__sub_83623730);
+extern "C" REX_FUNC(__imp__sub_836393A8);
+extern "C" REX_FUNC(sub_83623730) {
+  t_movil = nullptr, t_ficha = nullptr;
+  const uint32_t ficha = ctx.r8.u32;
+  t_vista = ctx.r9.u32;
+  if (g_mira.load(std::memory_order_relaxed)) {
+    const uint32_t id = (ficha - REX_LOAD_U32(REX_LOAD_U32(0x83BD4F60) + 20)) >> 5, cuadro = g_ultima;
+    if (id < kFichas) {
+      Movil& m = g_moviles[id];
+      t_ficha = &m;
+      if (const uint32_t n = cuadro - m.cuadro; n) {
+        const float s = n <= 8 ? 1.f / float(n) : 0.f;
+        for (uint32_t i = 0; i < 3; ++i) {
+          const float x = Real(base + ficha + 4 * i);
+          m.v[i] = (x - m.p[i]) * s, m.p[i] = x;
+        }
+        m.cuadro = cuadro;
+      }
+      const float d = std::max({std::fabs(m.v[0]), std::fabs(m.v[1]), std::fabs(m.v[2])}) * float(g_edad.load(std::memory_order_relaxed));
+      if (d > .25f && d < 60.f) t_movil = &m, std::memcpy(t_esquinas, base + ctx.r4.u32, sizeof t_esquinas);
+    }
+  }
+  __imp__sub_83623730(ctx, base);
+}
+
+// Si el objeto en marcha se veia donde estaba al hacerse la profundidad (r3: 0). r3 y r4, como para 836393A8
+void MiraDonde(PPCContext& ctx, uint8_t* base) {
+  const uint32_t caja = ctx.r3.u32, puntos = ctx.r4.u32;
+  float d[4] = {}, v[3];
+  const float edad = float(g_edad.load(std::memory_order_relaxed));
+  for (uint32_t i = 0; i < 3; ++i) v[i] = -t_movil->v[i] * edad;
+  const uint8_t* const m = base + t_vista + 272;  // de mundo a pantalla, por filas
+  for (uint32_t i = 0; i < 4; ++i) d[i] = v[0] * Real(m + 4 * i) + v[1] * Real(m + 16 + 4 * i) + v[2] * Real(m + 32 + 4 * i);
+  bool delante = true;
+  for (uint32_t i = 0; i < 32; ++i) {
+    const float x = Real(t_esquinas + 4 * i) + d[i % 4];
+    if (i % 4 == 2 && !(x >= 0.f)) delante = false;
+    REX_STORE_U32(puntos + 4 * i, std::bit_cast<uint32_t>(x));
+  }
+  if (delante) {  // los mismos argumentos que usa 83639730
+    const uint32_t pila = ctx.r1.u32;
+    ctx.r3.u64 = pila + 256, ctx.r4.u64 = puntos, ctx.r5.u64 = pila + 96, ctx.r6.u64 = pila + 144, ctx.r7.u64 = pila + 160;
+    __imp__sub_83623730(ctx, base);
+    ctx.r3.u64 = caja, ctx.r4.u64 = puntos;
+    __imp__sub_836393A8(ctx, base);
+  } else {
+    ctx.r3.u64 = 0;
+  }
+  if (ctx.r3.u8 == 0) ++g_cuenta[4];
+}
+
+// Lo que ocupa en la profundidad reducida (256x128) una caja de ocho esquinas ya en pantalla
+float Area(const uint8_t* e) {
+  float a[2] = {256.f, 128.f}, b[2] = {};
+  for (uint32_t i = 0; i < 8; ++i)
+    for (uint32_t k = 0; k < 2; ++k) a[k] = std::min(a[k], Real(e + 16 * i + 4 * k)), b[k] = std::max(b[k], Real(e + 16 * i + 4 * k));
+  return (std::min(b[0], 256.f) - std::max(a[0], 0.f)) * (std::min(b[1], 128.f) - std::max(a[1], 0.f));
+}
+
+// r3 distinto de 0: tapado. La profundidad es pequena y de hace unos cuadros: lo del fondo sale tapado un momento y vuelve. Lo que se
+// acaba de ver no se quita hasta que sale tapado unos cuadros seguidos
+extern "C" REX_FUNC(sub_836393A8) {
+  const uint32_t caja = ctx.r3.u32, puntos = ctx.r4.u32;
+  __imp__sub_836393A8(ctx, base);
+  bool tapado = ctx.r3.u8 != 0;
+#if defined(_WIN32)
+  ++g_cuenta[0], g_cuenta[1] += tapado, g_cuenta[2] += t_movil != nullptr, g_cuenta[3] += t_movil && tapado;
+#endif
+  if (!t_ficha) return;
+  const bool espera = tapado && t_ficha->cuadro - t_ficha->visto < g_espera.load(std::memory_order_relaxed) && Area(base + puntos) > kEspera;
+  if (tapado && t_movil) ctx.r3.u64 = caja, ctx.r4.u64 = puntos, MiraDonde(ctx, base), tapado = ctx.r3.u8 != 0;
+  if (!tapado) {
+    t_ficha->visto = t_ficha->cuadro;
+  } else if (espera) {
+    ctx.r3.u64 = 0, ++g_cuenta[5];
+  }
+}
 
 // Guarda la camara del cuadro que se esta preparando en la ranura +0x210
 extern "C" REX_FUNC(__imp__sub_835D0838);
@@ -106,6 +227,9 @@ extern "C" REX_FUNC(sub_835D0838) {
   g.interior = dentro && cuadro - dentro <= 2;
   g_ultima = cuadro;
   g_ranura[ranura] = cuadro;
+#if defined(_WIN32)
+  crew_camara_vuelca(g.datos, cuadro);
+#endif
 }
 
 // La GPU acabo con la profundidad: el juego la copia de la textura a +0x214
@@ -119,6 +243,7 @@ extern "C" REX_FUNC(sub_835830D8) {
   x.r3.u64 = c + 0x21C;
   __imp__sub_8397D660(x, base);
   __imp__sub_835830D8(ctx, base);
+  if (crew_profundidad_cuadro.load() != cuadro) ++g_media;
   g_lineal.store(cuadro);
   {
     std::lock_guard<std::mutex> l(g_candado);
@@ -167,7 +292,16 @@ extern "C" REX_FUNC(sub_835D0300) {
       }
     }
   }
+  const uint32_t puntos = ctx.r3.u32;
   __imp__sub_835D0300(ctx, base);
+  if (puntos == REX_LOAD_U32(c + 232)) {
+    float margen = float(REXCVAR_GET(thecrew_oclusion_margen));
+    Hay("margen", &margen);
+    const uint8_t* const p = base + c + 864;  // proyeccion: z/w = p[10]/p[11] + p[14]/d
+    if (const float w = Real(p + 0x2C), lejos = Real(p + 0x28) / w; margen > 0.f && margen < 1.f && std::fabs(std::fabs(w) - 1.f) < .01f && std::fabs(lejos - 1.f) < .01f) {
+      Margen(base + puntos, lejos, margen);
+    }
+  }
 }
 
 // Pasa la profundidad a la camara de ahora con la camara de la ranura (+0x210 + 1) % 3
@@ -175,6 +309,18 @@ extern "C" REX_FUNC(__imp__sub_835D1A98);
 extern "C" REX_FUNC(sub_835D1A98) {
   const uint32_t c = ctx.r3.u32, ranura = (REX_LOAD_U32(c + 0x210) + 1) % 3, cuadro = g_lineal.load();
   uint8_t* const destino = base + c + 0xF0 + ranura * kBytes;
+  g_edad.store(cuadro && g_ultima - cuadro < 16 ? g_ultima - cuadro : 0);
+  g_mira.store(cuadro && REXCVAR_GET(thecrew_oclusion_moviles) && !Hay("sin_moviles"));
+  float espera = float(REXCVAR_GET(thecrew_oclusion_espera));
+  Hay("espera", &espera);
+  g_espera.store(uint32_t(std::clamp(espera, 0.f, 60.f)));
+  static uint32_t n = 0, edades = 0, peor = 0;
+  edades += g_edad.load(), peor = std::max(peor, g_edad.load());
+  if (++n == 600 && !REXCVAR_GET(thecrew_oclusion_notas)) {
+    REXLOG_INFO("[oclusion] la profundidad llega {:.1f} cuadros tarde, la peor {}; a media copia {}; objetos en marcha salvados {}, en espera {}; con otra camara {} de {}",
+                float(edades) / float(n), peor, g_media.exchange(0), g_cuenta[4].exchange(0), g_cuenta[5].exchange(0), g_otras, g_usos);
+    n = edades = peor = 0;
+  }
   if (cuadro) {
     std::lock_guard<std::mutex> l(g_candado);
     const Camara& g = g_camaras[cuadro % 16];
@@ -197,9 +343,10 @@ extern "C" REX_FUNC(sub_835D1A98) {
       float suma = 0;
       const uint8_t* const p = base + REX_LOAD_U32(c + 0x214);
       for (uint32_t i = 0; i < 32768; i += 8) suma += Real(p + 4 * i);
-      REXLOG_INFO("[oclusion] {} gpu {} prof {} juego {} cam {:.4f} {:.4f} {:.4f} media {:.4f} usos {} otras {} sin {}",
+      REXLOG_INFO("[oclusion] {} gpu {} prof {} juego {} cam {:.4f} {:.4f} {:.4f} media {:.4f} usos {} otras {} sin {}; probados {} tapados {}, se mueven {}, tapados {}, salvados {}; en espera {}",
                   uint32_t(rex::kernel::xboxkrnl::VdSwapCount()) + 1, crew_cuadro_gpu.load() + 1, cuadro, suya, Real(g.datos), Real(g.datos + 4),
-                  Real(g.datos + 20), suma / 4096, g_usos, g_otras, g_sin);
+                  Real(g.datos + 20), suma / 4096, g_usos, g_otras, g_sin, g_cuenta[0].exchange(0), g_cuenta[1].exchange(0),
+                  g_cuenta[2].exchange(0), g_cuenta[3].exchange(0), g_cuenta[4].exchange(0), g_cuenta[5].exchange(0));
     }
   }
   __imp__sub_835D1A98(ctx, base);

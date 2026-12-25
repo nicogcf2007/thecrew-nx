@@ -22,7 +22,22 @@
 REXCVAR_DEFINE_DOUBLE(thecrew_distancia, 1.0, "The Crew", "Distancia a la que se dejan de dibujar los objetos: 1 la de la 360, 0.8 un 20 % mas cerca");
 REXCVAR_DEFINE_DOUBLE(thecrew_distancia_sombras, 1.0, "The Crew", "Lo mismo en las demas vistas (sombras y reflejos)");
 REXCVAR_DEFINE_DOUBLE(thecrew_distancia_auto, 0.0, "The Crew", "Cuando el juego va lento, bajar la distancia de dibujo hasta este valor (0.7: un 30 % mas cerca); 0: nunca");
+REXCVAR_DEFINE_DOUBLE(thecrew_distancia_cerca, 150.0, "The Crew", "Metros hasta los que la bajada automatica no quita nada (semaforos, farolas)");
 REXCVAR_DEFINE_BOOL(thecrew_distancia_notas, false, "The Crew", "Pruebas: anotar las vistas y sus factores");
+
+float crew_distancia_rebaja = 1, crew_distancia_cerca = 150;  // las usa cercania.inc
+#if defined(_WIN32)
+// Pruebas: con las notas, cuantos objetos se ven y cuantos quita la rebaja, por su distancia maxima (de 20 en 20 m)
+bool crew_distancia_apunta = false;
+static std::atomic<uint32_t> g_vistos[26], g_quitados[26], g_salvados[26];
+void crew_distancia_objeto(float d, float maxima) {
+  if (d > maxima) return;
+  const uint32_t i = uint32_t(std::clamp(maxima / 20, 0.f, 25.f));
+  if (static std::atomic<uint32_t> n{0}; maxima < 20 && ++n < 4000 && n % 7 == 0) REXLOG_INFO("[distancia] objeto a {:.2f} con maximo {:.2f}", d, maxima);
+  ++g_vistos[i];
+  if (d > maxima * crew_distancia_rebaja) ++(d <= crew_distancia_cerca ? g_salvados : g_quitados)[i];
+}
+#endif
 
 namespace {
 // Una vez por cuadro. Baja un 0.4 % por cuadro (del todo en unos 4 s) y sube la mitad de rapido, y solo tras un rato a 30. Si al
@@ -71,13 +86,16 @@ extern "C" REX_FUNC(sub_835D14B8) {
   if (const double minimo = REXCVAR_GET(thecrew_distancia_auto); minimo > 0.1 && minimo < 1) {
     const double d = Regula(minimo);
     cerca *= d, otras *= d;
+    crew_distancia_rebaja = float(d), crew_distancia_cerca = float(REXCVAR_GET(thecrew_distancia_cerca));
   }
   static uint32_t vez = 0;
   const bool nota = REXCVAR_GET(thecrew_distancia_notas) && ++vez % 100 == 0;
 #if defined(_WIN32)
   if (REXCVAR_GET(thecrew_distancia_notas)) {  // para comparar en la misma sesion: archivo "distancia" con los dos numeros
     if (FILE* x = std::fopen("distancia", "rb")) {
-      if (std::fscanf(x, "%lf %lf", &cerca, &otras) != 2) cerca = otras = 1;
+      double p = 0;  // el tercero, los metros de thecrew_distancia_cerca
+      if (std::fscanf(x, "%lf %lf %lf", &cerca, &otras, &p) < 2) cerca = otras = 1;
+      crew_distancia_rebaja = float(cerca), crew_distancia_cerca = float(p);
       std::fclose(x);
     }
   }
@@ -92,6 +110,15 @@ extern "C" REX_FUNC(sub_835D14B8) {
     const double d = i ? otras : cerca;
     if (d > 0.1 && d != 1.0) REX_STORE_U32(f + 4 * i, std::bit_cast<uint32_t>(float(v / d)));
   }
+#if defined(_WIN32)
+  if (nota) {
+    std::string h;
+    for (uint32_t i = 0; i < 26; ++i)
+      if (const uint32_t v = g_vistos[i].exchange(0)) h += fmt::format(" {}:{}/{}/{}", i * 20, v / 100, g_quitados[i].exchange(0) / 100, g_salvados[i].exchange(0) / 100);
+    if (!h.empty()) REXLOG_INFO("[distancia] por distancia maxima, vistos/quitados/salvados por cuadro:{}", h);
+    crew_distancia_apunta = true;
+  }
+#endif
   if (nota) REXLOG_INFO("[distancia] {} vistas, {:.2f} y {:.2f}:{}", n, cerca, otras, s);
   __imp__sub_835D14B8(ctx, base);
   for (uint32_t i = 0; i < n; ++i) REX_STORE_U32(f + 4 * i, antes[i]);
