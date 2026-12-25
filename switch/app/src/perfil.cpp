@@ -5,6 +5,19 @@
 // De banjo-nx y sa2-nx (app/src/banjo_pgo.cpp, GPL-3.0), recortado.
 #include "perfil.h"
 
+#if (defined(CREW_PERFIL_APUNTA) || defined(CREW_SUELTA)) && defined(__SWITCH__)
+extern "C" int __system_argc;
+extern "C" char** __system_argv;
+
+// La medidora y la de repuesto (CREW_SUELTA) van sueltas en /switch, fuera de la carpeta del juego: los menus solo ensenan thecrew.nro de /switch/thecrew.
+// Todo lo suyo (juego, partida, ajustes, registros) cuelga de la carpeta del programa, asi que dice ser el de siempre.
+#pragma GCC diagnostic ignored "-Wprio-ctor-dtor"  // 100: antes que switch_crash_hooks.c (101), que toma de ahi la carpeta de registros
+__attribute__((constructor(100))) static void DiceSerElDeSiempre() {
+  static char ruta[] = "sdmc:/switch/thecrew/thecrew.nro";
+  if (__system_argc > 0 && __system_argv) __system_argv[0] = ruta;
+}
+#endif
+
 #if defined(CREW_PERFIL_APUNTA) && defined(__SWITCH__)
 
 #include <atomic>
@@ -23,17 +36,6 @@ extern "C" {
 
 #include <rex/filesystem.h>
 #include <rex/logging.h>
-
-extern "C" int __system_argc;
-extern "C" char** __system_argv;
-
-// La medidora va en /switch/thecrew-medir.nro, fuera de la carpeta del juego: los menus solo ensenan thecrew.nro de /switch/thecrew.
-// Todo lo suyo (juego, partida, ajustes, registros) cuelga de la carpeta del programa, asi que dice ser el de siempre.
-#pragma GCC diagnostic ignored "-Wprio-ctor-dtor"  // 100: antes que switch_crash_hooks.c (101), que toma de ahi la carpeta de registros
-__attribute__((constructor(100))) static void DiceSerElDeSiempre() {
-  static char ruta[] = "sdmc:/switch/thecrew/thecrew.nro";
-  if (__system_argc > 0 && __system_argv) __system_argv[0] = ruta;
-}
 
 extern "C" const struct gcov_info* const __start_gcov_info[];
 extern "C" const struct gcov_info* const __stop_gcov_info[];

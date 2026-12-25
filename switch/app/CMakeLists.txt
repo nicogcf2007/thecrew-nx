@@ -99,6 +99,11 @@ if(REXGLUE_PLATFORM_SWITCH)
     if("${CREW_PERFIL}" STREQUAL "apunta")
         set(CREW_NOMBRE "The Crew (medir)")  # src/perfil.cpp
     endif()
+    # CREW_SUELTA="nombre": para dejar otra version suelta en /switch, con el juego y la partida de siempre
+    if(CREW_SUELTA)
+        set(CREW_NOMBRE "${CREW_SUELTA}")
+        set_property(SOURCE src/perfil.cpp APPEND PROPERTY COMPILE_DEFINITIONS CREW_SUELTA)
+    endif()
     rexglue_switch_add_nro(thecrew NAME "${CREW_NOMBRE}" AUTHOR "the-crew-nx" VERSION "0.0.1" ICON "${CREW_ICONO}")
 endif()
 
