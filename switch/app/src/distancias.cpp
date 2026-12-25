@@ -25,6 +25,7 @@ REXCVAR_DEFINE_DOUBLE(thecrew_distancia_auto, 0.0, "The Crew", "Cuando el juego 
 REXCVAR_DEFINE_DOUBLE(thecrew_distancia_cerca, 150.0, "The Crew", "Metros hasta los que la bajada automatica no quita nada (semaforos, farolas)");
 REXCVAR_DEFINE_BOOL(thecrew_distancia_notas, false, "The Crew", "Pruebas: anotar las vistas y sus factores");
 
+std::atomic<bool> crew_distancia_fija{false};  // relojes.cpp: mientras mide, siempre la minima
 float crew_distancia_rebaja = 1, crew_distancia_cerca = 150;  // las usa cercania.inc
 #if defined(_WIN32)
 // Pruebas: con las notas, cuantos objetos se ven y cuantos quita la rebaja, por su distancia maxima (de 20 en 20 m)
@@ -84,7 +85,7 @@ extern "C" REX_FUNC(sub_835D14B8) {
   const uint32_t p = ctx.r4.u32, n = std::min(REX_LOAD_U32(p), 8u), f = REX_LOAD_U32(p + 0x10);
   double cerca = REXCVAR_GET(thecrew_distancia), otras = REXCVAR_GET(thecrew_distancia_sombras);
   if (const double minimo = REXCVAR_GET(thecrew_distancia_auto); minimo > 0.1 && minimo < 1) {
-    const double d = Regula(minimo);
+    const double d = crew_distancia_fija.load(std::memory_order_relaxed) ? minimo : Regula(minimo);
     cerca *= d, otras *= d;
     crew_distancia_rebaja = float(d), crew_distancia_cerca = float(REXCVAR_GET(thecrew_distancia_cerca));
   }

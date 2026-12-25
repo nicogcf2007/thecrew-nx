@@ -145,6 +145,7 @@ class TheCrewApp : public rex::ReXApp {
   // dejarle nada a medias al sistema. Con limite de tiempo: el cierre no puede colgarse.
   void OnHardExit() override {
     thecrew::OlvidaTirones();
+    thecrew::RelojesSuelta();
     thecrew::TerminaPerfil();
     if (!fh1nx::Deko3dActivo()) return;
     const bool gpu = fh1::deko::CerrarGpuParaSalir(1500);

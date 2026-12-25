@@ -39,6 +39,16 @@ hash = "687909AFEA2A0C75"
         value = 0x17bee075
 
 [[patch]]
+    name = "Uplay es otro programa del disco y sus servidores ya no estan: abrirlo no hace nada en vez de salir del juego (825ECF78)"
+    desc = ""
+    author = "the-crew-nx"
+    is_enabled = true
+
+    [[patch.be32]]
+        address = 0x825ecf78
+        value = 0x4e800020
+
+[[patch]]
     name = "Mostrar Jugar offline: ProdOnly=1 (828EAF9C)"
     desc = ""
     author = "the-crew-nx"

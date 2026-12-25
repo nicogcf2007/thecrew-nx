@@ -1,7 +1,9 @@
 // Prueba automatica: entra sola en la partida, conduce y mide. La usan la consola y el PC.
 #pragma once
+#include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <string>
 
 namespace rex {
 class Runtime;
@@ -13,6 +15,11 @@ void IniciaPrueba(rex::Runtime* runtime, std::filesystem::path carpeta, int minu
                   std::function<void()> fin);
 void TerminaPrueba();
 void OlvidaTirones();  // solo en la Switch: al cerrar
+void Avisa(const std::string& t);  // a medida.txt, con la siguiente linea
+// Medida de relojes (relojes.cpp)
+void RelojesMando(uint8_t* estado);
+void RelojesCuadro();
+void RelojesSuelta();
 // Reparto de prioridades entre los hilos del juego (hilos.cpp): B (true) o el normal
 void RepartoB(bool pon);
 void ApuntaPrincipal();

@@ -442,6 +442,10 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
 }  // namespace
 
 namespace thecrew {
+void Avisa(const std::string& t) {
+  const std::lock_guard<std::mutex> g(avisos_m);
+  avisos += t;
+}
 void IniciaPrueba(rex::Runtime* runtime, std::filesystem::path carpeta, int minutos, bool cede,
                   std::function<void()> fin) {
   base_juego = runtime->memory()->virtual_membase();
@@ -477,6 +481,7 @@ extern "C" REX_FUNC(sub_83164230) {
   }
 #endif
   if (base_juego) SigueRecolocar();
+  thecrew::RelojesCuadro();
   static std::string dibuja_en = REXCVAR_GET(thecrew_dibuja_en);
   if (!dibuja_en.empty() && base_juego) {
     const bool ya = Ruta().find(dibuja_en) != std::string::npos;
@@ -562,7 +567,7 @@ extern "C" REX_FUNC(sub_838B6730) {
 #if defined(_WIN32)
   if (usuario == 0 && estado) MandoVivo(base + estado, ctx);
 #endif
-  if (usuario == 0 && estado && ctx.r3.u32 == 0) LibreMando(base + estado);
+  if (usuario == 0 && estado && ctx.r3.u32 == 0) thecrew::RelojesMando(base + estado), LibreMando(base + estado);
   if (!activa.load(std::memory_order_relaxed) || usuario != 0 || !estado) return;
   const uint32_t p = lecturas.fetch_add(1, std::memory_order_relaxed) + 1;
   const double s = std::chrono::duration<double>(Reloj::now() - inicio).count();

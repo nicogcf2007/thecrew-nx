@@ -26,6 +26,8 @@ Seen on a real console:
 - Then **25.8 FPS** (619 s): 30, the game's own limit, in the country and 21 to 26 in the city. CPU at 1785 MHz.
 - **Latest session (24 December 2026, a new career, 29 minutes in one go): 27.8 FPS** on average, lowest 17.4. The first race
   runs at 21 to 24. First build made with GCC's profile and link-time optimisation; it closed cleanly.
+- A shorter session on 25 December, in Detroit, a race and the zigzag: about 25 FPS on average, lowest 17.9. Seen there: whole
+  cars in the opening scene, no shaking inside the car, a readable car board and no green dots.
 - No flicker when looking back, from the outside or the inside cameras, or with the nitro. The map opens and closes almost at
   once. Fast travel works well.
 - Skills give their part, experience and money (below), and the part can be fitted. A story race with four cars and a helicopter
@@ -40,13 +42,27 @@ Seen on a real console:
 
 Done and checked on the PC; on the console only where it says so:
 
-- **Cars that lost parts, or everything but their lights.** The game skips what is hidden by comparing each object with the depth
+- **The phone opens without a freeze.** The game built the whole Flash movie of the phone each time (0.8 to 1 s in one frame on the
+  console) and destroyed it when it was put away. It is now built once, while the HUD loads, and hidden instead of destroyed
+  (`thecrew_telefono_listo`, `switch/app/src/telefono.cpp`). On the PC, from about 200 ms each time to 33 ms at most.
+- **No Uplay.** The player panel (right stick click) had an entry that starts another program of the disc; without it the game
+  crashed. It now does nothing, and the tabs that only make sense online are gone: awards, statistics and faction stay
+  (`thecrew_sin_pestanas_online`).
+- **More steering wheel in the interior camera**: 8 cm back and 5 cm down (`thecrew_interior_atras`, `thecrew_interior_abajo`).
+  Only looked at in one car.
+- **The car board keeps its zoom** when you turn the page.
+- **A built-in clock test**, to need less overclock: hold ZL + ZR + D-pad up for 2 s while driving. In three and a half minutes it
+  takes turns with 10 combinations of CPU, GPU and memory clocks and writes the FPS of each one in `logs/medida.txt`. It needs
+  sys-clk. Never run on the console yet (`switch/app/src/relojes.cpp`).
+- **Another try at the frozen power menu** (below): on exit the program stops its other threads and asks the system to close it.
+  This one can only be checked on the console.
+- **Cars that lost parts, or everything but their lights** (whole on the console now). The game skips what is hidden by comparing each object with the depth
   of an earlier frame, which here arrives 2 or 3 frames late. A moving car was hidden by its own past position. Moving objects
   are now tested again where they were when that depth was made (`thecrew_oclusion_moviles`): in a new career, 198 of 429 hidden
   moving pieces were wrong.
 - **Buildings that vanished for half a second.** Same cause with the camera in motion. A large object that was just seen must
   now stay hidden for 5 frames in a row before it is dropped (`thecrew_oclusion_espera`).
-- **The interior camera no longer shakes**, needles included. It is a bug of the original game: 8274A440 swaps the whole and the
+- **The interior camera no longer shakes**, needles included (confirmed on the console). It is a bug of the original game: 8274A440 swaps the whole and the
   fractional part of the position of every moving piece, so the GPU rounds it. Two instructions; also in the 360 patches.
 - **Traffic lights that popped up close to the car from the inside.** The reduced draw distance no longer counts for anything
   closer than 150 m (`thecrew_distancia_cerca`).
@@ -54,8 +70,8 @@ Done and checked on the PC; on the console only where it says so:
   now opens in the game's own close view; ZL still moves it away (`thecrew_pizarra_cerca`).
 - **No online leaderboard on the results screen** (`thecrew_sin_clasificacion`), and no flicker of windows and doors in the view
   behind it.
-- **Green dots on the signs of the skills** (probable fix: the signs use the same shaders as the map, which had that problem, and
-  now get the same treatment; not reproduced on the PC).
+- **Green dots on the signs of the skills.** The signs use the same shaders as the map, which had that problem, and now get the
+  same treatment. Never reproduced on the PC; gone on the console.
 - **Rewards for skills.** The server chose the car part, the experience and the money of each skill, so offline they gave nothing
   and showed an empty card, "level 99". The game still has what it needs: the disc says which part each medal gives, and the game
   works out the experience and money of the zone before it asks the server. They are now delivered: a gold medal in Ohio gave a
@@ -115,14 +131,16 @@ Known problems:
 
 - Short freezes: 102 frames of 0.1 s or more in a 10-minute session, a few of 0.5 s and one of 1.7 s. None compiled a
   shader on the spot (that was the earlier cause; a cache made on the PC with 29,664 shaders fixed it). The longest left are of
-  about 1 s and come from the game's Flash menus: the phone (+ button) and the tuners run all their script in one frame.
+  about 1 s and come from the game's Flash menus: entering a tuner runs all their script in one frame (so did the phone, above).
+- Closing the map during the prologue of a new career takes 3 to 3.5 s to bring the HUD back; later, 0.1 s.
+- The awards and several statistics of the player panel stay at 0.
 - In races the CPU is the limit: the GPU waits 14 to 17 ms per frame.
 - Some parts of the HUD turned green while the map was open: the renderer reused vertices of an earlier frame. Fixed on the
   PC (22 green frames before, none after, in the same sequence); not confirmed on the console.
 - After closing the game, or after the crash above, the console's power menu froze twice and the console had to be forced off.
   It happened again when started from the home menu icon, and not from hbmenu. The cause is not confirmed. On a normal exit the
-  program now stops the sound, leaves the GPU idle, closes the screen and takes its threads off the system's core. The last session,
-  the first with it, closed well.
+  program now stops the sound, leaves the GPU idle, closes the screen and takes its threads off the system's core. The first session
+  with that closed well; the next one froze the menu again.
 - Once, on the PC, the sound engine asked for a thread with a corrupt stack size. There is a guard for it; the cause is
   unknown.
 
@@ -193,14 +211,19 @@ falta tu propia copia, una Switch con homebrew y compilarlo tú.
 a 1785 MHz; en la última prueba (24 de diciembre de 2026, partida nueva, 29 minutos seguidos), **27,8 de media**: 30 en el campo,
 que es el tope del juego, y de 21 a 24 en la primera carrera. Las habilidades dan su pieza, su experiencia y su dinero, el mapa se abre y se cierra casi al instante y no parpadea
 nada al mirar atrás. Botones y textos de Nintendo. Quedan tirones
-cortos: el más claro, un segundo parado al abrir el teléfono y al entrar en los talleres.
+cortos: el más claro, al entrar en los talleres.
 
-**Lo último, comprobado solo en el PC:** los coches ya no pierden piezas ni se quedan en las luces (se tapaban con su propia posición de
+**Lo último, comprobado solo en el PC:** el teléfono se abre sin el segundo de parón (se monta una vez y luego se esconde); el panel del
+jugador, sin Uplay, que cerraba el juego, ni lo que solo servía en línea; más volante en primera persona; la pizarra de coches conserva el
+zoom al pasar de página; una prueba de relojes dentro del juego (ZL + ZR + cruceta arriba 2 s) para saber cuánto overclock hace falta de
+verdad, y otro intento con el menú de apagado, que a veces se queda trabado al cerrar (esto último solo se puede ver en la consola).
+
+**Justo antes, visto casi todo en la consola:** los coches ya no pierden piezas ni se quedan en las luces (se tapaban con su propia posición de
 hace unos cuadros); los edificios no desaparecen medio segundo; la vista interior ya no tiembla (es un fallo del juego original, arreglado
 también en los parches de la 360) y los semáforos no salen de golpe; la pizarra de coches de los talleres se abre acercada, para poder
-leerla; fuera la clasificación en línea de la pantalla final, y un arreglo probable para los puntos verdes de las habilidades.
+leerla; fuera los puntos verdes de las habilidades y la clasificación en línea de la pantalla final.
 
-**Justo antes, visto en la consola:** las misiones ya dan su pieza (se tomaban los puntos por la medalla), y la plata, el oro y el
+**Antes de eso, visto en la consola:** las misiones ya dan su pieza (se tomaban los puntos por la medalla), y la plata, el oro y el
 platino pagan más; fuera el recuadro azul del grupo, siempre cargando; cierre más ordenado, por lo del menú de apagado, y una compilación
 optimizada con las medidas tomadas en la consola.
 

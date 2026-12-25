@@ -136,8 +136,24 @@ extern "C" REX_FUNC(sub_82AC4848) {
 // La pizarra de la coleccion de coches (talleres y concesionarios) es un objeto de la escena y sus letras salen con la
 // resolucion de la escena: de lejos miden 7-8 puntos. Su camara (r3; +128 la pizarra) tiene dos niveles en +132, cerca (0) y
 // lejos (1), que cambian con ZR y ZL. Esta funcion la activa al abrir la pizarra, siempre lejos; 82A06140 es la de los botones.
+// Para pasar de pagina el juego la aleja (82A089D8, estado 5) y ahi se quedaba: al volver a elegir (estado 2) se acerca otra vez.
+static bool g_pizarra_cerca = false;  // como la dejo el jugador
 extern "C" REX_FUNC(__imp__sub_8272CD50);
-extern "C" REX_FUNC(sub_82A06140);  // pizarra, acercar o alejar
+extern "C" REX_FUNC(__imp__sub_82A06140);
+extern "C" REX_FUNC(sub_82A06140) {  // pizarra, acercar o alejar
+  g_pizarra_cerca = ctx.r4.u32 & 0xFF;
+  __imp__sub_82A06140(ctx, base);
+}
+extern "C" REX_FUNC(__imp__sub_82A12650);
+extern "C" REX_FUNC(sub_82A12650) {  // pizarra: empieza a elegir
+  const uint32_t pizarra = ctx.r3.u32;
+  __imp__sub_82A12650(ctx, base);
+  if (!REXCVAR_GET(thecrew_pizarra_cerca) || !g_pizarra_cerca) return;
+  const PPCContext antes = ctx;
+  ctx.r3.u64 = pizarra, ctx.r4.u64 = 1;  // si ya esta cerca no hace nada
+  __imp__sub_82A06140(ctx, base);
+  ctx = antes;
+}
 extern "C" REX_FUNC(sub_8272CD50) {
   const uint32_t camara = ctx.r3.u32;
   __imp__sub_8272CD50(ctx, base);

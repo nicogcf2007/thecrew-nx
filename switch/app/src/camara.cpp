@@ -62,10 +62,30 @@ void Pon(uint8_t* base, uint32_t d, float f) {
   REX_STORE_U32(d, x.u);
 }
 }  // namespace
+// Donde van los ojos: +0x3D8 el asiento de este coche mas +0x408 lo que se levantan sobre el (al lado, adelante, arriba: 0, 0,15 y 0,88 m)
+// dan +0x344. Muy cerca del volante, que se sale por abajo: aqui un poco mas atras y mas bajo. Con 18 cm atras ya tapa el reposacabezas.
+REXCVAR_DEFINE_DOUBLE(thecrew_interior_atras, 0.08, "The Crew", "Vista interior: metros que se echa atras la cabeza (0: como el juego)");
+REXCVAR_DEFINE_DOUBLE(thecrew_interior_abajo, 0.05, "The Crew", "Vista interior: metros que baja la cabeza (0: como el juego)");
+namespace {
+void Sienta(uint8_t* base, uint32_t c) {
+  static uint32_t camara = 0;
+  static float suyo[2]{}, puesto[2]{};  // adelante y arriba: lo del juego y lo que queda
+  const float ahora[2] = {Real(base, c + 0x40C), Real(base, c + 0x410)};
+  if (camara != c || ahora[0] != puesto[0] || ahora[1] != puesto[1]) camara = c, suyo[0] = ahora[0], suyo[1] = ahora[1];
+  const float quiere[2] = {suyo[0] - float(REXCVAR_GET(thecrew_interior_atras)), suyo[1] - float(REXCVAR_GET(thecrew_interior_abajo))};
+  for (int i = 0; i < 2; ++i) {
+    if (quiere[i] == ahora[i]) continue;
+    Pon(base, c + 0x40C + 4 * i, quiere[i]);
+    if (REX_LOAD_U32(c + 0x10C) != 1) Pon(base, c + 0x348 + 4 * i, Real(base, c + 0x348 + 4 * i) + quiere[i] - ahora[i]);  // 1: mirando atras
+  }
+  puesto[0] = quiere[0], puesto[1] = quiere[1];
+}
+}  // namespace
 extern "C" REX_FUNC(__imp__sub_8270FC80);
 extern "C" REX_FUNC(__imp__sub_8271E350);
 extern "C" REX_FUNC(sub_8271E350) {
   const uint32_t c = ctx.r3.u32, antes = REX_LOAD_U32(c + 0x10C);
+  if (REX_LOAD_U8(c + 0x380)) Sienta(base, c);
   __imp__sub_8271E350(ctx, base);
   const uint32_t modo = REX_LOAD_U32(c + 0x10C);
   if (REX_LOAD_U8(c + 0x380)) crew_interior_cuadro = uint32_t(rex::kernel::xboxkrnl::VdSwapCount()) + 1;
