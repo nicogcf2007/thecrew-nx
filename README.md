@@ -55,8 +55,9 @@ Done and checked on the PC; on the console only where it says so:
 - **Faction missions pay without servers** (`thecrew_misiones_faccion`, on). Their result went to a server that no longer exists: no reward,
   no medal and no way back to free driving. One reached its normal ending, with test jumps to lose the police. The final screen of every mission now shows
   the money and the experience instead of zeros.
-- **A mission intro that never ends.** Now and then the cameras of an intro keep going round and the race does not start. The cause is not
-  known yet; after 90 s the mission now goes on by itself (`thecrew_intro_max`). Checked by forcing it, not in a real case.
+- **A mission intro that never ends: it was the test shortcuts, not the game.** The intro waits for the player's car to be placed, and two of
+  the shortcuts used to test missions quickly could leave the car frozen, or waiting for a place that was not being loaded. Both were
+  reproduced on the PC; no way to reach them in normal play is known. A safety net stays: after 90 s the mission goes on by itself (`thecrew_intro_max`).
 - **The right stick bar and the player panel open without a freeze.** The bar built 20 cards for friends that cannot exist offline
   (254 to 282 ms in one frame on the PC, now 18 to 37), and the panel was built each time it opened (241 ms, now 16 at most). The panel
   is prepared while the save loads and hidden instead of destroyed (`thecrew_panel_listo`, `thecrew_tarjetas_amigos`,
@@ -242,7 +243,7 @@ cortos: el más claro, al entrar en los talleres.
 concesionario y se eligen en el teléfono, en «Garaje móvil»), 16 misiones de facción (`thecrew_misiones_dlc`; empiezan y dan su premio, pero
 ninguna se ha corrido entera todavía) y un camión minero gigante que nunca se vendió (`thecrew_coches_extra = "2523014"`). Viene apagado, no
 se descarga nada y aquí no hay archivos del juego: solo funciona con lo que traen tus discos. Wild Run no está en los de 360. Además, las
-misiones de facción dan su premio sin servidores, y si la introducción de una misión se queda dando vueltas, sigue sola a los 90 segundos.
+misiones de facción dan su premio sin servidores.
 
 **Lo último, comprobado solo en el PC:** la barra y el panel del stick derecho se abren y se cierran sin tirones, con sus tres pestañas
 sin repetir y una foto donde antes solo había un círculo de carga; la primera persona se queda quieta a cualquier velocidad y sube mucho

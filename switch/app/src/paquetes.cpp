@@ -241,8 +241,9 @@ extern "C" REX_FUNC(sub_82C06CF8) {
   if (mision == g_prestada) REX_STORE_U32(mision + kClaseMision, 2);
 }
 
-// La introduccion de una mision pasa a la parrilla de salida cuando su camara encuentra donde ponerse (82D5B7D0, apuntado por el nodo 82D66050 al suceso
-// app+0x21E0). Alguna vez no lo encuentra (829D1960) y las camaras dan vueltas para siempre. Pasado este tiempo se da el aviso igualmente
+// La introduccion de una mision pasa a la parrilla de salida cuando el coche del jugador queda colocado (nodo 82ECB3C0; gestor app+0x159C, 8235FAE0). Si
+// el coche sigue congelado (componente +0x14 distinto de 0) o su sitio no se carga, no pasa nunca y las camaras dan vueltas para siempre. Solo se ha visto
+// con trucos de prueba (cortar el final de una mision, saltar justo antes de empezarla), pero pasado este tiempo se sigue igualmente
 REXCVAR_DEFINE_INT32(thecrew_intro_max, 90, "The Crew", "Segundos que puede durar la introduccion de una mision antes de seguir sola (0: sin limite)");
 extern "C" REX_FUNC(sub_82517568);  // la introduccion ha terminado (83A615C8)
 void CrewIntroduccion(const PPCContext& ctx, uint8_t* base) {  // en cada cuadro de una mision
