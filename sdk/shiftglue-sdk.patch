@@ -2654,7 +2654,7 @@ index 6a9e6f6..d0b9235 100644
  
  
 diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
-index 3f96915..0ca7aba 100644
+index 3f96915..d107851 100644
 --- a/src/ui/switch_perf.cpp
 +++ b/src/ui/switch_perf.cpp
 @@ -44,6 +44,7 @@
@@ -2685,7 +2685,16 @@ index 3f96915..0ca7aba 100644
  // The cvar registry, by name only (rex/cvar.h needs include paths this file is not built with).
  namespace rex::cvar {
  std::string GetFlagByName(std::string_view name);
-@@ -123,6 +137,8 @@ std::string ReportPath() {
+@@ -62,6 +76,8 @@ enum class Source;  // rex/cvar.h: kDefault (0) = the compiled default, then con
+ Source GetFlagSource(std::string_view name);
+ }
+ 
++extern "C" int RexSwitchClocksRead(uint32_t* hz);  // switch_sysclk.cpp
++
+ extern "C" {
+ void _start(void);
+ /* rexglue log folder, ending in '/' (switch_crash_hooks.c), and its creation (only when something is written). */
+@@ -123,6 +139,8 @@ std::string ReportPath() {
  struct Slot {
    std::atomic<u32> handle{0};
    char name[32]{};
@@ -2694,7 +2703,7 @@ index 3f96915..0ca7aba 100644
    // Only the profiler thread touches these:
    u32 seen = 0;
    u64 last_ticks = 0;
-@@ -280,7 +296,9 @@ void LimitOfMapping(u64* used_mb, u64* cap_mb, u64* process_mb, u64* total_mb) {
+@@ -280,7 +298,9 @@ void LimitOfMapping(u64* used_mb, u64* cap_mb, u64* process_mb, u64* total_mb) {
  u64 g_base = 0, g_text_lo = 0, g_text_hi = 0;
  Thread g_thread;
  
@@ -2705,7 +2714,7 @@ index 3f96915..0ca7aba 100644
    if (!h) {
      return;
    }
-@@ -288,6 +306,8 @@ void Register(Handle h) {
+@@ -288,6 +308,8 @@ void Register(Handle h) {
      u32 expected = 0;
      if (s.handle.compare_exchange_strong(expected, h)) {
        s.name[0] = 0;
@@ -2714,7 +2723,7 @@ index 3f96915..0ca7aba 100644
        return;
      }
    }
-@@ -297,7 +317,9 @@ void Unregister(Handle h) {
+@@ -297,7 +319,9 @@ void Unregister(Handle h) {
    if (!h) {
      return;
    }
@@ -2724,7 +2733,7 @@ index 3f96915..0ca7aba 100644
      u32 expected = h;
      if (s.handle.compare_exchange_strong(expected, 0)) {
        return;
-@@ -307,6 +329,71 @@ void Unregister(Handle h) {
+@@ -307,6 +331,71 @@ void Unregister(Handle h) {
  
  bool InText(u64 addr) { return addr >= g_text_lo && addr < g_text_hi; }
  
@@ -2796,7 +2805,39 @@ index 3f96915..0ca7aba 100644
  void PrintAddr(FILE* f, u64 addr) {
    if (InText(addr)) {
      std::fprintf(f, "image+0x%" PRIx64, addr - g_base);
-@@ -1029,9 +1116,14 @@ void ProfilerMain(void*) {
+@@ -526,30 +615,15 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+   // overclock.
+   {
+     static bool started = false;
+-    static bool has_clkrst = false;
+-    static ClkrstSession sessions[3]{};
+     static u64 cores_mask = 0;
+     if (!started) {
+       started = true;
+       if (R_FAILED(svcGetInfo(&cores_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
+         cores_mask = 0;
+       }
+-      if (R_SUCCEEDED(clkrstInitialize())) {
+-        static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
+-        has_clkrst = true;
+-        for (unsigned i = 0; i < 3; ++i) {
+-          if (R_FAILED(clkrstOpenSession(&sessions[i], modules[i], 3))) {
+-            has_clkrst = false;
+-          }
+-        }
+-      }
+     }
+     u32 hz[3] = {0, 0, 0};
+-    if (has_clkrst) {
+-      for (unsigned i = 0; i < 3; ++i) {
+-        clkrstGetClockRate(&sessions[i], &hz[i]);
+-      }
+-    }
++    const bool has_clkrst = RexSwitchClocksRead(hz) != 0;
+     unsigned cores = 0;
+     for (unsigned i = 0; i < 64; ++i) {
+       cores += unsigned((cores_mask >> i) & 1);
+@@ -1029,9 +1103,14 @@ void ProfilerMain(void*) {
    size_t rr = 0;
    size_t mode_index = 0;
    while (true) {
@@ -2814,7 +2855,7 @@ index 3f96915..0ca7aba 100644
        const size_t idx = rr;
        rr = (rr + 1) % kMaxThreads;
        Slot& s = g_slots[idx];
-@@ -1120,7 +1212,7 @@ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_m
+@@ -1120,7 +1199,7 @@ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_m
                             size_t stack_sz, int prio, int cpuid) {
    const Result rc = __real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid);
    if (R_SUCCEEDED(rc) && t) {
@@ -2823,7 +2864,7 @@ index 3f96915..0ca7aba 100644
    }
    return rc;
  }
-@@ -1294,6 +1386,38 @@ bool RexSwitchPerfSkip(unsigned bit) {
+@@ -1294,6 +1373,38 @@ bool RexSwitchPerfSkip(unsigned bit) {
    return (g_skip_mask.load(std::memory_order_relaxed) & bit) != 0;
  }
  
@@ -2863,10 +2904,18 @@ index 3f96915..0ca7aba 100644
    if (!handle || !name) {
      return;
 diff --git a/src/ui/switch_sysclk.cpp b/src/ui/switch_sysclk.cpp
-index 49c9378..9198e79 100644
+index 49c9378..5f65739 100644
 --- a/src/ui/switch_sysclk.cpp
 +++ b/src/ui/switch_sysclk.cpp
-@@ -404,10 +404,57 @@ void Enable(bool enabled) {
+@@ -50,6 +50,7 @@
+ #include <atomic>
+ #include <cstdio>
+ #include <cstring>
++#include <mutex>
+ 
+ /* This object is compiled separately (rexglue_switch_startup) and has no fmt: warnings go to stderr. */
+ 
+@@ -404,10 +405,62 @@ void Enable(bool enabled) {
    }
  }
  
@@ -2901,26 +2950,31 @@ index 49c9378..9198e79 100644
  
 +extern "C" int RexSwitchClocksForce(const uint32_t* hz) { return rex::ui::switch_sysclk::Force(hz) ? 1 : 0; }
 +
-+/* The clocks the hardware really has right now (clkrst, 8.0.0+): CPU, GPU and memory, in Hz. One thread only. */
++/*
++ * The clocks the hardware really has right now (clkrst, 8.0.0+): CPU, GPU and memory, in Hz. Any thread.
++ * One session at a time, closed at once: pcv has very few and, when they run out, it dies (2011-0102) and takes the whole
++ * console with it. That happened with three kept open here and another three in switch_perf.cpp.
++ */
 +extern "C" int RexSwitchClocksRead(uint32_t* hz) {
-+  static ClkrstSession sessions[3]{};
++  static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
++  static std::mutex lock;
 +  static int state = 0;
++  std::lock_guard<std::mutex> guard(lock);
 +  if (!state) {
-+    static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
 +    state = R_SUCCEEDED(clkrstInitialize()) ? 1 : -1;
-+    for (unsigned i = 0; state > 0 && i < 3; ++i) {
-+      if (R_FAILED(clkrstOpenSession(&sessions[i], modules[i], 3))) {
-+        state = -1;
-+      }
-+    }
 +  }
++  bool all = state > 0;
 +  for (unsigned i = 0; i < 3; ++i) {
 +    hz[i] = 0;
-+    if (state > 0) {
-+      clkrstGetClockRate(&sessions[i], &hz[i]);
++    ClkrstSession session{};
++    if (state > 0 && R_SUCCEEDED(clkrstOpenSession(&session, modules[i], 3))) {
++      all &= R_SUCCEEDED(clkrstGetClockRate(&session, &hz[i]));
++      clkrstCloseSession(&session);
++    } else {
++      all = false;
 +    }
 +  }
-+  return state > 0;
++  return all;
 +}
 +
  #endif  // REX_PLATFORM_SWITCH

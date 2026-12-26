@@ -110,3 +110,18 @@ extern "C" REX_FUNC(sub_82FD80F0) {
 
 // Uplay es otro programa del disco de la 360 (uplaybrowser.xex): el juego lo abria dando por hecho que el ya no seguia, y sin el se cerraba
 extern "C" REX_FUNC(sub_825ECF78) { REXLOG_INFO("[online] Uplay no existe aqui: se sigue jugando"); }
+
+// La foto de un jugador (82374A50). El juego la pide a su servidor (8239A790, las que se ha bajado) y sin el se queda girando el circulo de
+// carga. Si ahi se dice que no, la busca entre las imagenes del juego por su identificador (826116D0 lo da): se le da la que pone en gui.dat
+// herramientas/foto_jugador.py. Sin ese gui.dat sale la imagen que habia.
+REXCVAR_DEFINE_BOOL(thecrew_foto_jugador, true, "The Crew", "Poner la foto de herramientas/foto_jugador.py en el panel del jugador, en vez de esperar la del servidor");
+extern "C" REX_FUNC(__imp__sub_8239A790);
+extern "C" REX_FUNC(sub_8239A790) {
+  if (!REXCVAR_GET(thecrew_foto_jugador)) return __imp__sub_8239A790(ctx, base);
+  ctx.r3.u64 = 0;
+}
+extern "C" REX_FUNC(__imp__sub_826116D0);
+extern "C" REX_FUNC(sub_826116D0) {
+  if (!REXCVAR_GET(thecrew_foto_jugador)) return __imp__sub_826116D0(ctx, base);
+  REX_STORE_U64(ctx.r3.u32, 0x9CFAF95023D6E077ull);
+}

@@ -50,6 +50,7 @@ int Orden(int paso) {  // ida, vuelta y otra ida empezando por la mitad
   return r == 1 ? kN - 1 - i : r == 2 ? (i + kN / 2) % kN : i;
 }
 bool Pon(const Punto& p) {
+  REXLOG_WARN("[relojes] paso {}: se piden {:.1f} / {:.1f} / {:.1f} MHz", g_paso, p.cpu / 10.0, p.gpu / 10.0, p.mem / 10.0);  // un aviso se guarda al momento
   const uint32_t hz[3] = {p.cpu * 100000, p.gpu * 100000, p.mem * 100000};
   return RexSwitchClocksForce(hz) != 0;
 }

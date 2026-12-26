@@ -28,6 +28,7 @@ Seen on a real console:
   runs at 21 to 24. First build made with GCC's profile and link-time optimisation; it closed cleanly.
 - A shorter session on 25 December, in Detroit, a race and the zigzag: about 25 FPS on average, lowest 17.9. Seen there: whole
   cars in the opening scene, no shaking inside the car, a readable car board and no green dots.
+- Latest session on 25 December: 26.1 FPS on average, the GPU at 36.5 ms per frame. The phone now opens without a freeze.
 - No flicker when looking back, from the outside or the inside cameras, or with the nitro. The map opens and closes almost at
   once. Fast travel works well.
 - Skills give their part, experience and money (below), and the part can be fitted. A story race with four cars and a helicopter
@@ -42,18 +43,42 @@ Seen on a real console:
 
 Done and checked on the PC; on the console only where it says so:
 
-- **The phone opens without a freeze.** The game built the whole Flash movie of the phone each time (0.8 to 1 s in one frame on the
-  console) and destroyed it when it was put away. It is now built once, while the HUD loads, and hidden instead of destroyed
-  (`thecrew_telefono_listo`, `switch/app/src/telefono.cpp`). On the PC, from about 200 ms each time to 33 ms at most.
+- **DLC cars and missions that were already on the discs.** The Xbox store used to say what the player owned, and that store is gone. Off
+  by default; nothing is downloaded and no game data is in this repository: it only works with what your own discs hold
+  (`switch/app/src/paquetes.cpp`).
+  - `thecrew_packs`: 47 packs, with 20 cars and 200 parts. The game's own gift notice hands them over at a car dealer; then they are in the
+    phone, under the mobile garage. All 20 cars seen in the street, one by one.
+  - `thecrew_misiones_dlc`: 16 faction missions on the map. All of them start, pay and go back to free driving, but they were won with a
+    test shortcut: none has been raced to the end yet.
+  - `thecrew_coches_extra = "2523014"`: a giant mining truck that is complete on the discs and was never sold. It comes with the packs.
+  - Wild Run is not on the 360 discs: no motorbikes, no cars and no events.
+- **Faction missions pay without servers** (`thecrew_misiones_faccion`, on). Their result went to a server that no longer exists: no reward,
+  no medal and no way back to free driving. One reached its normal ending, with test jumps to lose the police. The final screen of every mission now shows
+  the money and the experience instead of zeros.
+- **A mission intro that never ends.** Now and then the cameras of an intro keep going round and the race does not start. The cause is not
+  known yet; after 90 s the mission now goes on by itself (`thecrew_intro_max`). Checked by forcing it, not in a real case.
+- **The right stick bar and the player panel open without a freeze.** The bar built 20 cards for friends that cannot exist offline
+  (254 to 282 ms in one frame on the PC, now 18 to 37), and the panel was built each time it opened (241 ms, now 16 at most). The panel
+  is prepared while the save loads and hidden instead of destroyed (`thecrew_panel_listo`, `thecrew_tarjetas_amigos`,
+  `switch/app/src/peliculas.cpp`). Its three tabs no longer repeat, and there is a picture where a loading circle used to be
+  (`herramientas/foto_jugador.py` draws it).
+- **An interior camera that stays put.** The game moves the head towards the wheel with the speed (10 cm at 70 km/h, 22 at 100). It
+  now keeps one place between the two, and rises about 2 degrees under full throttle instead of 6 to 9 (`thecrew_interior_atras`,
+  `thecrew_interior_abajo`, `thecrew_interior_velocidad`, `thecrew_interior_tirones`).
+- **Traffic that sounded as if it were drifting.** The traffic AI taps the brake several times a second, and the volume of the brake
+  squeal is the brake itself: a passing car was squealing in 65 % of the measurements. Now only real braking does (`thecrew_trafico_suave`,
+  `switch/app/src/derrape.cpp`).
+- **The phone opens without a freeze** (confirmed on the console). The game built the whole Flash movie of the phone each time (0.8 to
+  1 s in one frame on the console) and destroyed it when it was put away. It is now built once, while the HUD loads, and hidden
+  instead of destroyed (`thecrew_telefono_listo`). On the PC, from about 200 ms each time to 33 ms at most.
 - **No Uplay.** The player panel (right stick click) had an entry that starts another program of the disc; without it the game
   crashed. It now does nothing, and the tabs that only make sense online are gone: awards, statistics and faction stay
   (`thecrew_sin_pestanas_online`).
-- **More steering wheel in the interior camera**: 8 cm back and 5 cm down (`thecrew_interior_atras`, `thecrew_interior_abajo`).
-  Only looked at in one car.
 - **The car board keeps its zoom** when you turn the page.
 - **A built-in clock test**, to need less overclock: hold ZL + ZR + D-pad up for 2 s while driving. In three and a half minutes it
   takes turns with 10 combinations of CPU, GPU and memory clocks and writes the FPS of each one in `logs/medida.txt`. It needs
-  sys-clk. Never run on the console yet (`switch/app/src/relojes.cpp`).
+  sys-clk (`switch/app/src/relojes.cpp`). The first try took the whole console down (2011-0102): the clock service allows very few
+  sessions and the program kept six open. It now opens one at a time. Not tried again on the console yet.
 - **Another try at the frozen power menu** (below): on exit the program stops its other threads and asks the system to close it.
   This one can only be checked on the console.
 - **Cars that lost parts, or everything but their lights** (whole on the console now). The game skips what is hidden by comparing each object with the depth
@@ -213,12 +238,22 @@ que es el tope del juego, y de 21 a 24 en la primera carrera. Las habilidades da
 nada al mirar atrás. Botones y textos de Nintendo. Quedan tirones
 cortos: el más claro, al entrar en los talleres.
 
-**Lo último, comprobado solo en el PC:** el teléfono se abre sin el segundo de parón (se monta una vez y luego se esconde); el panel del
-jugador, sin Uplay, que cerraba el juego, ni lo que solo servía en línea; más volante en primera persona; la pizarra de coches conserva el
-zoom al pasar de página; una prueba de relojes dentro del juego (ZL + ZR + cruceta arriba 2 s) para saber cuánto overclock hace falta de
-verdad, y otro intento con el menú de apagado, que a veces se queda trabado al cerrar (esto último solo se puede ver en la consola).
+**Coches y misiones de DLC que ya venían en los discos, comprobado solo en el PC:** 20 coches y 200 piezas (`thecrew_packs`; se recogen en un
+concesionario y se eligen en el teléfono, en «Garaje móvil»), 16 misiones de facción (`thecrew_misiones_dlc`; empiezan y dan su premio, pero
+ninguna se ha corrido entera todavía) y un camión minero gigante que nunca se vendió (`thecrew_coches_extra = "2523014"`). Viene apagado, no
+se descarga nada y aquí no hay archivos del juego: solo funciona con lo que traen tus discos. Wild Run no está en los de 360. Además, las
+misiones de facción dan su premio sin servidores, y si la introducción de una misión se queda dando vueltas, sigue sola a los 90 segundos.
 
-**Justo antes, visto casi todo en la consola:** los coches ya no pierden piezas ni se quedan en las luces (se tapaban con su propia posición de
+**Lo último, comprobado solo en el PC:** la barra y el panel del stick derecho se abren y se cierran sin tirones, con sus tres pestañas
+sin repetir y una foto donde antes solo había un círculo de carga; la primera persona se queda quieta a cualquier velocidad y sube mucho
+menos al acelerar; los coches de la calle ya no chirrían como si derraparan (la IA frena a toquecitos y cada uno sonaba), y la prueba de
+relojes (ZL + ZR + cruceta arriba 2 s), que la primera vez colgó la consola entera, ya no abre conexiones de más.
+
+**Justo antes:** el teléfono se abre sin el segundo de parón (confirmado en la consola); el panel del jugador, sin Uplay, que cerraba el
+juego, ni lo que solo servía en línea; la pizarra de coches conserva el zoom al pasar de página, y otro intento con el menú de apagado, que
+a veces se queda trabado al cerrar.
+
+**Un poco antes, visto casi todo en la consola:** los coches ya no pierden piezas ni se quedan en las luces (se tapaban con su propia posición de
 hace unos cuadros); los edificios no desaparecen medio segundo; la vista interior ya no tiembla (es un fallo del juego original, arreglado
 también en los parches de la 360) y los semáforos no salen de golpe; la pizarra de coches de los talleres se abre acercada, para poder
 leerla; fuera los puntos verdes de las habilidades y la clasificación en línea de la pantalla final.
@@ -227,7 +262,7 @@ leerla; fuera los puntos verdes de las habilidades y la clasificación en línea
 platino pagan más; fuera el recuadro azul del grupo, siempre cargando; cierre más ordenado, por lo del menú de apagado, y una compilación
 optimizada con las medidas tomadas en la consola.
 
-**Un poco antes, visto en la consola:** premios de las habilidades (antes salía una tarjeta vacía de «nivel 99»); sin parpadeo al mirar atrás
+**Antes, visto en la consola:** premios de las habilidades (antes salía una tarjeta vacía de «nivel 99»); sin parpadeo al mirar atrás
 desde dentro del coche; la distancia de dibujo se acerca sola cuando el juego no llega a 30; el mapa ya no rehace el HUD al cerrarse, y un
 6,7 % menos de instrucciones en lo que más se usa.
 

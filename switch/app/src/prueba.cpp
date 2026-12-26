@@ -442,6 +442,8 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
 }  // namespace
 
 namespace thecrew {
+bool EnEstado(const char* texto) { return Ruta().find(texto) != std::string::npos; }
+
 void Avisa(const std::string& t) {
   const std::lock_guard<std::mutex> g(avisos_m);
   avisos += t;

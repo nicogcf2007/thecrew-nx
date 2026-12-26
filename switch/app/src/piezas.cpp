@@ -4,6 +4,7 @@
 // (r3 -> habilidad, r4 medalla de 1 a 4, r5 -> pieza, r6 -> ya la tienes). Aqui se rellena la respuesta con esa misma pieza.
 // Lo mismo con la experiencia y el dinero: el juego los calcula antes de enviar la habilidad (823FBB68: los de la zona, ZoneXp_By_Skill y
 // ZoneDollar_By_Skill, por sus factores) y el servidor los devolvia con el extra de la medalla (skill_medal_bonus, en la tabla de progresion).
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -18,6 +19,9 @@
 REXCVAR_DEFINE_BOOL(thecrew_piezas, true, "The Crew", "Al completar una habilidad, entregar la pieza que toca segun la medalla (antes la mandaba el servidor)");
 
 REXCVAR_DEFINE_BOOL(thecrew_premio_habilidad, true, "The Crew", "Al completar una habilidad, sumar su experiencia y su dinero (antes los mandaba el servidor)");
+
+void CrewRegalos(const PPCContext& ctx, uint8_t* base, uint32_t marcha);  // paquetes.cpp
+uint32_t CrewClase(uint8_t* base, uint32_t mision);
 
 extern "C" REX_FUNC(__imp__sub_834756C0);
 extern "C" REX_FUNC(__imp__sub_823FBB68);
@@ -41,7 +45,7 @@ extern "C" REX_FUNC(sub_8261D0A0);  // plantilla, nivel y rareza -> pieza
 extern "C" REX_FUNC(sub_8292DCA0);  // ya la tienes?
 
 namespace {
-constexpr uint32_t kApp = 0x83AFE088, kPeticionHabilidad = 0x7958, kRespuestaMision = 0x820157EC;  // en el servicio (+0x1510): peticion +0x88, respuesta +0x8C
+constexpr uint32_t kApp = 0x83AFE088, kPeticionHabilidad = 0x7958, kPeticionRegalos = 0x75C8, kRespuestaMision = 0x820157EC;  // en el servicio (+0x1510): peticion +0x88, respuesta +0x8C
 
 constexpr uint32_t kProgresion = 0x15F8, kExpNivel = 0x128, kNivelMaximo = 0x128;  // exp. para pasar del nivel n: +0x128 + 4n
 std::atomic<uint32_t> g_exp{0}, g_dinero{0};  // lo que vale la ultima habilidad enviada
@@ -189,6 +193,33 @@ uint64_t PiezaDeMision(PPCContext& ctx, uint8_t* base, uint64_t mision, uint32_t
   return pieza;
 }
 
+// Lo que ensena la pantalla final (82C0E438): experiencia +0x70 y dinero +0x74, +0x78 y +0x7C. Los ponia el servidor; vacios, salian ceros aunque el
+// premio se diera. La cuenta es la de recompensas() en parches.py: por segundo[nivel] x factor x medalla, mas el dinero de regalo de la mision.
+// Las de faccion pagan segun lo que duran (+0x300: 0 corta, 1 media, 2 larga) y el nivel del jugador, no el de la mision: es lo que anuncia su ficha
+constexpr uint32_t kFactor = 0x51C, kFactorFaccion = 0x534;  // experiencia y, detras, dinero
+bool DeFaccion(uint8_t* base, uint32_t mision) {
+  const uint32_t clase = CrewClase(base, mision);
+  return clase >= 4 && clase <= 6 && REX_LOAD_U32(mision + 0x300) <= 2;
+}
+void Ensena(PPCContext& ctx, uint8_t* base, uint32_t peticion, uint32_t respuesta, int medalla) {
+  const uint32_t app = REX_LOAD_U32(kApp), tabla = REX_LOAD_U32(app + kProgresion), jugador = REX_LOAD_U32(REX_LOAD_U32(app + 0x1514) + 0x474);
+  ctx.r3.u64 = REX_LOAD_U32(app + 0x14CC), ctx.r4.u64 = peticion + 0x30;
+  sub_82390DD8(ctx, base);
+  sub_823F15E0(ctx, base);
+  const uint32_t mision = ctx.r3.u32;
+  if (!mision || !tabla || !jugador || !REX_LOAD_U8(mision + 0x32C)) return;
+  const bool faccion = DeFaccion(base, mision);
+  const uint32_t factor = tabla + (faccion ? kFactorFaccion + 12 * REX_LOAD_U32(mision + 0x300) : kFactor);
+  const uint32_t maximo = REX_LOAD_U32(mision + 0x320), suyo = REX_LOAD_U32(jugador + 0x20), nivel = maximo && !faccion ? std::min(suyo, maximo) : suyo;
+  const auto f = [&](uint32_t donde) { return std::bit_cast<float>(REX_LOAD_U32(donde)); };
+  const uint32_t m = 4 * (medalla > 1 ? medalla - 1 : 0);
+  const auto exp = static_cast<uint32_t>(f(tabla + 0x1F8 + 4 * nivel) * f(factor) * f(tabla + 0x594 + m));
+  const auto dinero = static_cast<uint32_t>(f(tabla + 0x2C0 + 4 * nivel) * f(factor + 4) * f(tabla + 0x5A4 + m)) + REX_LOAD_U32(mision + 0x394);
+  REX_STORE_U32(respuesta + 0x70, suyo < REX_LOAD_U32(tabla + kNivelMaximo) ? exp : 0);
+  for (const uint32_t c : {0x74u, 0x78u, 0x7Cu}) REX_STORE_U32(respuesta + c, dinero);
+  REXLOG_INFO("[piezas] se ensenan {} de experiencia y {} de dinero", exp, dinero);
+}
+
 // Mision acabada (respuesta 820157EC). Peticion: +0x30 cual, +0x38 puntos
 void EntregaMision(PPCContext& ctx, uint8_t* base, uint32_t peticion, uint32_t respuesta) {
   const uint32_t lista = respuesta + 0x3C, puntos = REX_LOAD_U32(peticion + 0x38);
@@ -198,6 +229,7 @@ void EntregaMision(PPCContext& ctx, uint8_t* base, uint32_t peticion, uint32_t r
   int medalla = -1;
   bool tiene = false;
   const uint64_t pieza = PiezaDeMision(ctx, base, mision, puntos, medalla, nivel, tiene);
+  Ensena(ctx, base, peticion, respuesta, medalla);
   if (pieza && pieza != ~0ull && !tiene) {
     ctx.r3.u64 = lista;
     sub_823C0998(ctx, base);
@@ -210,9 +242,15 @@ void EntregaMision(PPCContext& ctx, uint8_t* base, uint32_t peticion, uint32_t r
 }
 }  // namespace
 
-#if defined(_WIN32)
-// Pruebas en el PC: con un archivo "gana" que lleve los puntos, la mision en marcha acaba ganada con ellos
+void CrewIntroduccion(const PPCContext& ctx, uint8_t* base);  // paquetes.cpp
 extern "C" REX_FUNC(__imp__sub_82475FF0);  // la mision, cada cuadro; +0x568 fase
+#if !defined(_WIN32)
+extern "C" REX_FUNC(sub_82475FF0) {
+  __imp__sub_82475FF0(ctx, base);
+  CrewIntroduccion(ctx, base);
+}
+#else
+// Pruebas en el PC: con un archivo "gana" que lleve los puntos, la mision en marcha acaba ganada con ellos
 extern "C" REX_FUNC(sub_8246C988);          // darla por ganada
 extern "C" REX_FUNC(sub_82D62778);          // entidad, a que otra, 0 y con que velocidad
 // Con un archivo "llega" que lleve las direcciones del jugador y de otra entidad (la meta), salta alli, como en el paso TeleportEntity.
@@ -236,6 +274,7 @@ static uint32_t g_puntos_prueba = 0;
 extern "C" REX_FUNC(sub_82475FF0) {
   const uint32_t mision = ctx.r3.u32;
   __imp__sub_82475FF0(ctx, base);
+  CrewIntroduccion(ctx, base);
   static uint32_t vez = 0, antes_fase = 0;
   const uint32_t fase = REX_LOAD_U32(mision + 0x568);
   if (fase != antes_fase) REXLOG_INFO("[piezas] prueba: mision {:08X} fase {:X} -> {:X}, marcas {:08X}", mision, antes_fase, fase, REX_LOAD_U32(mision + 0x59C));
@@ -265,8 +304,10 @@ extern "C" REX_FUNC(sub_834756C0) {
   }
 #endif
   __imp__sub_834756C0(ctx, base);
+  const uint32_t servicio = REX_LOAD_U32(REX_LOAD_U32(kApp) + 0x1510);
+  if (servicio && marcha == servicio + kPeticionRegalos) return CrewRegalos(ctx, base, marcha);
   if (!REXCVAR_GET(thecrew_piezas)) return;
-  const uint32_t servicio = REX_LOAD_U32(REX_LOAD_U32(kApp) + 0x1510), peticion = REX_LOAD_U32(marcha + 0x88), respuesta = REX_LOAD_U32(marcha + 0x8C);
+  const uint32_t peticion = REX_LOAD_U32(marcha + 0x88), respuesta = REX_LOAD_U32(marcha + 0x8C);
   const bool habilidad = servicio && marcha == servicio + kPeticionHabilidad;
   if (!habilidad && (!peticion || !respuesta || REX_LOAD_U32(respuesta) != kRespuestaMision)) return;
   const PPCContext antes = ctx;
@@ -286,7 +327,18 @@ extern "C" REX_FUNC(arreglo_recompensas) {
   const int medalla = MedallaDeMision(ctx, base, hueco, puntos);
   ctx = antes;
   ctx.r27.u64 = medalla > 1 ? medalla - 1 : 0;
-  __imp__arreglo_recompensas(ctx, base);
+  const uint32_t mision = ctx.r3.u32, tabla = REX_LOAD_U32(REX_LOAD_U32(kApp) + kProgresion);
+  if (tabla && mision && DeFaccion(base, mision)) {  // la rutina no conoce los factores de faccion: se le ponen en el sitio de los de siempre
+    const uint32_t suyo = tabla + kFactorFaccion + 12 * REX_LOAD_U32(mision + 0x300), nivel = REX_LOAD_U32(mision + 0x320);
+    const uint64_t antes_factor = REX_LOAD_U64(tabla + kFactor);
+    REX_STORE_U64(tabla + kFactor, REX_LOAD_U64(suyo));
+    REX_STORE_U32(mision + 0x320, 0);
+    __imp__arreglo_recompensas(ctx, base);
+    REX_STORE_U64(tabla + kFactor, antes_factor);
+    REX_STORE_U32(mision + 0x320, nivel);
+  } else {
+    __imp__arreglo_recompensas(ctx, base);
+  }
   ctx.r27 = antes.r27;
 }
 

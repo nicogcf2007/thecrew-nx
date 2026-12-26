@@ -63,9 +63,13 @@ void Pon(uint8_t* base, uint32_t d, float f) {
 }
 }  // namespace
 // Donde van los ojos: +0x3D8 el asiento de este coche mas +0x408 lo que se levantan sobre el (al lado, adelante, arriba: 0, 0,15 y 0,88 m)
-// dan +0x344. Muy cerca del volante, que se sale por abajo: aqui un poco mas atras y mas bajo. Con 18 cm atras ya tapa el reposacabezas.
-REXCVAR_DEFINE_DOUBLE(thecrew_interior_atras, 0.08, "The Crew", "Vista interior: metros que se echa atras la cabeza (0: como el juego)");
-REXCVAR_DEFINE_DOUBLE(thecrew_interior_abajo, 0.05, "The Crew", "Vista interior: metros que baja la cabeza (0: como el juego)");
+// dan +0x344. A eso el juego le suma dos curvas segun la velocidad (+0x32C adelante, +0x324 arriba): 10 cm mas cerca del volante a 70 km/h,
+// 22 a 100 y 27 a 300. Parado se ven demasiado los brazos y rapido casi solo el volante. Aqui la distancia es siempre la misma, a medio camino:
+// lo que hay a unos 75 km/h.
+REXCVAR_DEFINE_DOUBLE(thecrew_interior_atras, -0.05, "The Crew", "Vista interior: metros que se echa atras la cabeza (negativo: hacia el volante; 0: como el juego parado)");
+REXCVAR_DEFINE_DOUBLE(thecrew_interior_abajo, 0.055, "The Crew", "Vista interior: metros que baja la cabeza (0: como el juego)");
+REXCVAR_DEFINE_DOUBLE(thecrew_interior_velocidad, 0.0, "The Crew", "Vista interior: cuanto se acerca al volante con la velocidad (0: nada; 1: como el juego)");
+REXCVAR_DEFINE_DOUBLE(thecrew_interior_tirones, 0.25, "The Crew", "Vista interior: cuanto se levanta al acelerar, al frenar y con el nitro (0: nada; 1: como el juego)");
 namespace {
 void Sienta(uint8_t* base, uint32_t c) {
   static uint32_t camara = 0;
@@ -116,6 +120,42 @@ extern "C" REX_FUNC(sub_82712500) {
   if (!REXCVAR_GET(thecrew_camara_atras)) __imp__sub_82712500(ctx, base);
 }
 
+namespace {
+bool Interior(uint8_t* base, uint32_t c) { return REX_LOAD_U32(c) == 0x8203E898 && REX_LOAD_U8(c + 0x380); }
+#if defined(_WIN32)
+void Anota(uint8_t* base, uint32_t c, uint32_t v, uint32_t cabeceo, uint32_t alabeo, uint32_t sitio, float dt);
+#endif
+}  // namespace
+// r9: lo que se mueven los ojos (llega a cero); las curvas de la velocidad. r7: el cabeceo, que con el acelerador a fondo o el nitro sube 12
+// grados en 0,2 s y baja en 3 (8270F8C8: +0x4C, +0x50 y +0x54)
+extern "C" REX_FUNC(__imp__sub_82716578);
+extern "C" REX_FUNC(sub_82716578) {
+  const uint32_t c = ctx.r3.u32, sube = ctx.r7.u32, sitio = ctx.r9.u32;
+#if defined(_WIN32)
+  const uint32_t v = ctx.r4.u32, cabeceo = ctx.r6.u32, alabeo = ctx.r8.u32;
+  const float dt = float(ctx.f1.f64);
+#endif
+  __imp__sub_82716578(ctx, base);
+  if (Interior(base, c)) {
+    Pon(base, sube, Real(base, sube) * float(REXCVAR_GET(thecrew_interior_tirones)));
+    for (uint32_t i = 4; i <= 8; i += 4) Pon(base, sitio + i, Real(base, sitio + i) * float(REXCVAR_GET(thecrew_interior_velocidad)));
+  }
+#if defined(_WIN32)
+  Anota(base, c, v, cabeceo, alabeo, sitio, dt);
+#endif
+}
+// Los demas tirones (cambio de marcha, golpes...). r4 sitio (lo pone), r5 cabeceo y r6 alabeo (les suma), en radianes
+extern "C" REX_FUNC(__cuerpo__sub_82718F70);
+extern "C" REX_FUNC(__imp__sub_82718F70) {
+  const uint32_t c = ctx.r3.u32, sitio = ctx.r4.u32, giros[2] = {ctx.r5.u32, ctx.r6.u32};
+  if (!Interior(base, c)) return __cuerpo__sub_82718F70(ctx, base);
+  const float antes[2] = {Real(base, giros[0]), Real(base, giros[1])}, k = float(REXCVAR_GET(thecrew_interior_tirones));
+  __cuerpo__sub_82718F70(ctx, base);
+  for (uint32_t i = 0; i < 12; i += 4) Pon(base, sitio + i, Real(base, sitio + i) * k);
+  for (int i = 0; i < 2; ++i) Pon(base, giros[i], antes[i] + (Real(base, giros[i]) - antes[i]) * k);
+}
+extern "C" REX_FUNC(sub_82718F70) { __imp__sub_82718F70(ctx, base); }
+
 #if defined(_WIN32)
 // Pruebas en el PC: con thecrew_camara_notas, "camara.bin" con lo que cambia la camara interior en cada cuadro (temblor)
 #include <chrono>
@@ -127,11 +167,8 @@ std::mutex g_vuelca;
 uint8_t g_foto[0x20 + 0x480 + 0x240];
 uint32_t g_foto_n = 0;
 }  // namespace
-extern "C" REX_FUNC(__imp__sub_82716578);
-extern "C" REX_FUNC(sub_82716578) {
-  const uint32_t c = ctx.r3.u32, v = ctx.r4.u32, a = ctx.r6.u32, b = ctx.r8.u32, d = ctx.r9.u32;
-  const float dt = float(ctx.f1.f64);
-  __imp__sub_82716578(ctx, base);
+namespace {
+void Anota(uint8_t* base, uint32_t c, uint32_t v, uint32_t a, uint32_t b, uint32_t d, float dt) {
   if (!REXCVAR_GET(thecrew_camara_notas)) return;
   std::lock_guard<std::mutex> l(g_vuelca);
   std::memcpy(g_foto, &dt, 4);
@@ -143,6 +180,7 @@ extern "C" REX_FUNC(sub_82716578) {
   std::memcpy(g_foto + 0x20, base + c, 0x480);
   std::memcpy(g_foto + 0x4A0, base + v, 0x240);
 }
+}  // namespace
 void crew_camara_vuelca(const uint8_t* datos, uint32_t cuadro) {
   if (!REXCVAR_GET(thecrew_camara_notas)) return;
   static FILE* f = std::fopen("camara.bin", "wb");

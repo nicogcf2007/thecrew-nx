@@ -6,12 +6,12 @@ import re, sys, pathlib
 # obstaculos de la IA (guarida.cpp), sesion en linea (online.cpp), cuadro de la pagina de la wiki (wiki.cpp),
 # camara de lo tapado y su uso (oclusion.cpp), vistas y distancias (distancias.cpp), tarjeta de la pieza ganada (online.cpp), respuestas locales (piezas.cpp),
 # valor de una habilidad y su respuesta al guardarse (piezas.cpp), nombre de un participante y modo del panel del grupo (hud.cpp), abrir una pelicula (online.cpp),
-# acercar la pizarra de coches y empezar a elegir en ella (hud.cpp)
+# acercar la pizarra de coches y empezar a elegir en ella (hud.cpp), siguiente medalla en la pantalla de premio y esconder los packs sin comprar (paquetes.cpp)
 FUNCIONES = {'8270F468': 2, '8355CFF0': 4, '8355CE30': 1, '83A1EC08': 4, '83593AF8': 6, '824CEA00': 4, '82ACF860': 1,
              '835D0838': 1, '835D1A98': 1, '835D0300': 1, '835D14B8': 1, '82C06F70': 5, '834756C0': 1, '823FBB68': 1, '82A59B38': 2, '82BC65F8': 5, '82ADDDF8': 6, '82AC4848': 2,
-             '82FD80F0': 1, '82A06140': 2, '82A12650': 2, '825ECF78': 11, '82AB3300': 3, '82475FF0': 2}  # la ultima solo para pruebas en el PC (piezas.cpp)
-# solo dentro de esa funcion: abrir la partida al entrar (online.cpp); abrir y cerrar el telefono (telefono.cpp); lo tapado de cada objeto (oclusion.cpp)
-DENTRO = {'82C2E030': ('822DCC50',), '82AB6F88': ('823A4060',), '82AAE2F8': ('8239EB88',), '83639730': ('83623730', '836393A8')}
+             '82FD80F0': 1, '82A06140': 2, '82A12650': 2, '825ECF78': 11, '82AB3300': 3, '82C06CF8': 6, '82A58058': 1, '82475FF0': 2}  # la ultima: una mision, en cada cuadro (piezas.cpp)
+# solo dentro de esa funcion: abrir la partida al entrar y la foto del jugador (online.cpp); abrir y cerrar el telefono y el panel del jugador (peliculas.cpp); lo tapado de cada objeto (oclusion.cpp)
+DENTRO = {'82C2E030': ('822DCC50',), '82374A50': ('8239A790', '826116D0'), '82AB6F88': ('823A4060',), '82AAE2F8': ('8239EB88',), '82AAEF38': ('823A4060',), '82A83868': ('8239EB88',), '83639730': ('83623730', '836393A8')}
 # Fallo del juego (temblor en la vista interior): cada pieza movil manda su posicion partida en entero y fraccion para que la GPU no la
 # redondee (a 80 km del origen un float salta de 8 en 8 mm), pero 8274A440 las manda cambiadas: matriz = entero + fraccion, resto = parte
 # entera. Con v60 y v61 cruzados va como en las demas funciones (8256E828, 833DF740...). En el ejecutable son 8274A5A4 y 8274A5A8
@@ -23,9 +23,13 @@ W = b'\tsimde_mm_store_ps(ctx.v4.f32, simde_mm_mul_ps(simde_mm_load_ps(ctx.v5.f3
 METE = {'8363A1A8': (b'#include "../src/cercania.inc"', W, b'\tCrewCercania(ctx.v4.f32, ctx.v124.f32);')}
 # El gancho de 83623730 necesita r30 y r31 de 83639730, que en el C++ optimizado son variables de la funcion: van en r8 y r9
 PASA = (b'\tsub_83623730(ctx, base);', b'\tctx.r8.u64 = %sr30.u64; ctx.r9.u64 = %sr31.u64;')
+# Todas sus llamadas, vengan de donde vengan, pasan por la app: el cuerpo cambia de nombre y __imp__sub_X lo pone peliculas.cpp (crear, destruir,
+# ensenar y avanzar una pelicula de los menus, llamar a una funcion suya, las tarjetas de amigos y el cuadro del panel del jugador) o camara.cpp (lo que se
+# mueve la camara al acelerar y con el nitro) o paquetes.cpp (el texto de un identificador)
+ENVUELVE = ('823A4060', '8239EB88', '8236F668', '82374118', '82367520', '82417ED8', '82AB2780', '82718F70', '833F4B90')
 TODAS = re.compile(rb'\t(?:__imp__)?sub_(' + '|'.join(FUNCIONES).encode() + rb')\(ctx, base\);')
 for carpeta in sys.argv[1:]:
-    cambiadas = 0
+    cambiadas = envueltas = 0
     hechas = dict.fromkeys(FUNCIONES, 0)
     for f in sorted(f for x in ('recomp', 'hot') for f in pathlib.Path(carpeta).glob(f'thecrew_{x}.*.cpp')):
         t = f.read_bytes(); n = t
@@ -54,7 +58,11 @@ for carpeta in sys.argv[1:]:
             i = n.rfind(b'DEFINE_REX_FUNC(', 0, k); d = b'n_' if b'n_r30' in n[i:k] else b'ctx.'; nl = b'\r\n' if b'\r\n' in n[i:k] else b'\n'
             if (que := PASA[1] % (d, d)) not in n[i:k]: n = n[:k] + que + nl + n[k:]
             cambiadas += 1
+        for x in ENVUELVE:
+            n = n.replace(b'\nDEFINE_REX_FUNC(sub_' + x.encode() + b') {', b'\n/*DEFINE_REX_FUNC(*/REX_EXTERN(__cuerpo__sub_' + x.encode() + b') {')
+            envueltas += n.count(b'REX_EXTERN(__cuerpo__sub_' + x.encode() + b') {')
         if n != t: f.write_bytes(n); print(f)
     assert hechas == FUNCIONES, (carpeta, hechas)
+    assert envueltas == len(ENVUELVE), envueltas
     assert cambiadas == sum(map(len, CAMBIA.values())) + len(METE) + 1, cambiadas
     print(carpeta, 'bien')

@@ -15,6 +15,7 @@ void IniciaPrueba(rex::Runtime* runtime, std::filesystem::path carpeta, int minu
                   std::function<void()> fin);
 void TerminaPrueba();
 void OlvidaTirones();  // solo en la Switch: al cerrar
+bool EnEstado(const char* texto);  // si el estado del juego contiene ese texto («Freeride»)
 void Avisa(const std::string& t);  // a medida.txt, con la siguiente linea
 // Medida de relojes (relojes.cpp)
 void RelojesMando(uint8_t* estado);
