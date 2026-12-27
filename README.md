@@ -51,7 +51,11 @@ Done and checked on the PC; on the console only where it says so:
   - `thecrew_misiones_dlc`: 16 faction missions on the map. All of them start, pay and go back to free driving, but they were won with a
     test shortcut: none has been raced to the end yet.
   - `thecrew_coches_extra = "2523014"`: a giant mining truck that is complete on the discs and was never sold. It comes with the packs.
-  - Wild Run is not on the 360 discs: no motorbikes, no cars and no events.
+  - Wild Run is not on the 360 discs: no motorbikes, no cars and no events (but see the next point).
+- **Wild Run cars, and a motorbike, from your own PC copy** ([docs/WILDRUN.md](docs/WILDRUN.md)). The 360 version never got them. New tools
+  convert models, textures, materials, collisions and database records of a PC copy you own to the 360's formats: 12 cars, of which the
+  Mazda RX7 and the Nissan 240Z have been driven, and a Ducati Monster 1200 S. The game has no physics for two wheels, so the bike runs on
+  those of a very narrow car: it does not lean and has no rider. Only on the PC so far.
 - **Faction missions pay without servers** (`thecrew_misiones_faccion`, on). Their result went to a server that no longer exists: no reward,
   no medal and no way back to free driving. One reached its normal ending, with test jumps to lose the police. The final screen of every mission now shows
   the money and the experience instead of zeros.
@@ -202,7 +206,7 @@ See [docs/BUILD.md](docs/BUILD.md). It is long and has only been done on one Win
 | `switch/shaders/pasos/` | The shader chain, step by step |
 | `switch/fh1sdk`, `referencia/fh1-nx` | Submodules: the SDK and FH1-nx |
 | `sdk/` | Our changes to the SDK, FFmpeg and the shader tools, as patches, and the script that applies them |
-| `herramientas/` | Disc and executable tools |
+| `herramientas/` | Disc and executable tools; `pc_*.py`, the Wild Run converter |
 
 Code comments are mostly in Spanish.
 
@@ -244,6 +248,10 @@ concesionario y se eligen en el teléfono, en «Garaje móvil»), 16 misiones de
 ninguna se ha corrido entera todavía) y un camión minero gigante que nunca se vendió (`thecrew_coches_extra = "2523014"`). Viene apagado, no
 se descarga nada y aquí no hay archivos del juego: solo funciona con lo que traen tus discos. Wild Run no está en los de 360. Además, las
 misiones de facción dan su premio sin servidores.
+
+**Coches de Wild Run y una moto, sacados de tu copia de PC** ([docs/WILDRUN.md](docs/WILDRUN.md)), de momento solo en el PC: la versión de 360
+nunca los tuvo. Hay 12 coches convertidos (conducidos, el Mazda RX7 y el Nissan 240Z) y una Ducati Monster 1200 S, que va sobre la física de
+un coche muy estrecho: no se inclina ni lleva piloto.
 
 **Lo último, comprobado solo en el PC:** la barra y el panel del stick derecho se abren y se cierran sin tirones, con sus tres pestañas
 sin repetir y una foto donde antes solo había un círculo de carga; la primera persona se queda quieta a cualquier velocidad y sube mucho

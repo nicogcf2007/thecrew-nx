@@ -6,10 +6,10 @@ import re, sys, pathlib
 # obstaculos de la IA (guarida.cpp), sesion en linea (online.cpp), cuadro de la pagina de la wiki (wiki.cpp),
 # camara de lo tapado y su uso (oclusion.cpp), vistas y distancias (distancias.cpp), tarjeta de la pieza ganada (online.cpp), respuestas locales (piezas.cpp),
 # valor de una habilidad y su respuesta al guardarse (piezas.cpp), nombre de un participante y modo del panel del grupo (hud.cpp), abrir una pelicula (online.cpp),
-# acercar la pizarra de coches y empezar a elegir en ella (hud.cpp), siguiente medalla en la pantalla de premio y esconder los packs sin comprar (paquetes.cpp)
+# acercar la pizarra de coches y empezar a elegir en ella (hud.cpp), siguiente medalla en la pantalla de premio esconder los packs sin comprar y apuntar una pieza entregada (paquetes.cpp)
 FUNCIONES = {'8270F468': 2, '8355CFF0': 4, '8355CE30': 1, '83A1EC08': 4, '83593AF8': 6, '824CEA00': 4, '82ACF860': 1,
              '835D0838': 1, '835D1A98': 1, '835D0300': 1, '835D14B8': 1, '82C06F70': 5, '834756C0': 1, '823FBB68': 1, '82A59B38': 2, '82BC65F8': 5, '82ADDDF8': 6, '82AC4848': 2,
-             '82FD80F0': 1, '82A06140': 2, '82A12650': 2, '825ECF78': 11, '82AB3300': 3, '82C06CF8': 6, '82A58058': 1, '82475FF0': 2}  # la ultima: una mision, en cada cuadro (piezas.cpp)
+             '82FD80F0': 1, '82A06140': 2, '82A12650': 2, '825ECF78': 11, '82AB3300': 3, '82C06CF8': 6, '82A58058': 1, '83471080': 2, '82475FF0': 2}  # la ultima: una mision, en cada cuadro (piezas.cpp)
 # solo dentro de esa funcion: abrir la partida al entrar y la foto del jugador (online.cpp); abrir y cerrar el telefono y el panel del jugador (peliculas.cpp); lo tapado de cada objeto (oclusion.cpp)
 DENTRO = {'82C2E030': ('822DCC50',), '82374A50': ('8239A790', '826116D0'), '82AB6F88': ('823A4060',), '82AAE2F8': ('8239EB88',), '82AAEF38': ('823A4060',), '82A83868': ('8239EB88',), '83639730': ('83623730', '836393A8')}
 # Fallo del juego (temblor en la vista interior): cada pieza movil manda su posicion partida en entero y fraccion para que la GPU no la
@@ -18,6 +18,8 @@ DENTRO = {'82C2E030': ('822DCC50',), '82374A50': ('8239A790', '826116D0'), '82AB
 V = lambda a, b: (b'simde_mm_store_ps(ctx.v%d.f32, simde_mm_round_ps(simde_mm_load_ps(ctx.v62.f32), ' % a,
                   b'simde_mm_store_ps(ctx.v%d.f32, simde_mm_sub_ps(simde_mm_load_ps(ctx.v62.f32), simde_mm_load_ps(ctx.v%d.f32)));' % (b, a))
 CAMBIA = {'8274A440': list(zip(V(61, 60), V(60, 61)))}
+# La ficha de un coche en el servidor se rechazaba si una pieza de carroceria pasaba de la 7680 (coches de Wild Run, paquetes.cpp)
+TOPES = {'82C69278': (b', 7680, xer)', b', 65535, xer)', 2)}
 # La distancia de dibujo rebajada no cuenta para lo cercano (app/src/cercania.inc)
 W = b'\tsimde_mm_store_ps(ctx.v4.f32, simde_mm_mul_ps(simde_mm_load_ps(ctx.v5.f32), simde_mm_load_ps(ctx.v7.f32)));'
 METE = {'8363A1A8': (b'#include "../src/cercania.inc"', W, b'\tCrewCercania(ctx.v4.f32, ctx.v124.f32);')}
@@ -48,6 +50,11 @@ for carpeta in sys.argv[1:]:
                 assert c.count(viejo) + c.count(nuevo) == 1, (f, x, viejo)
                 c = c.replace(viejo, nuevo); cambiadas += 1
             n = n[:i] + c + n[j:]
+        for x, (viejo, nuevo, veces) in TOPES.items():
+            i = n.find(b'DEFINE_REX_FUNC(sub_' + x.encode() + b') {'); j = n.find(b'\n}', i)
+            if i < 0: continue
+            assert n[i:j].count(viejo) + n[i:j].count(nuevo) == veces, (f, x)
+            n = n[:i] + n[i:j].replace(viejo, nuevo) + n[j:]; cambiadas += 1
         for x, (inc, donde, que) in METE.items():
             i = n.find(b'DEFINE_REX_FUNC(sub_' + x.encode() + b') {'); j = n.find(b'\n}', i)
             if i < 0: continue
@@ -64,5 +71,5 @@ for carpeta in sys.argv[1:]:
         if n != t: f.write_bytes(n); print(f)
     assert hechas == FUNCIONES, (carpeta, hechas)
     assert envueltas == len(ENVUELVE), envueltas
-    assert cambiadas == sum(map(len, CAMBIA.values())) + len(METE) + 1, cambiadas
+    assert cambiadas == sum(map(len, CAMBIA.values())) + len(METE) + len(TOPES) + 1, cambiadas
     print(carpeta, 'bien')

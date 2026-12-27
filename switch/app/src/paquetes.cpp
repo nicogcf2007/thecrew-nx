@@ -17,6 +17,8 @@
 REXCVAR_DEFINE_BOOL(thecrew_packs, false, "The Crew", "Los coches y piezas de los packs que vienen en los discos cuentan como comprados");
 // 2523014 es el camion gigante (Giant_Truck_A1): esta entero en los discos, pero el juego no lo vende ni viene en ningun pack
 REXCVAR_DEFINE_STRING(thecrew_coches_extra, "", "The Crew", "Coches que se entregan junto a los packs: sus ids (STARTER_KIT) en hexadecimal, separados por comas");
+static uint32_t g_hueco = 0;  // entrega solo para los coches extra: donde se puso el id prestado en la lista de coches de un pack ya dado, y el que habia
+static uint64_t g_habia = 0;
 
 extern "C" REX_FUNC(__imp__sub_824DA488);  // entrega(servicio de packs, pack)
 extern "C" REX_FUNC(sub_82A22F48);         // gestor, id -> pack
@@ -28,6 +30,7 @@ extern "C" REX_FUNC(sub_82A4DDA0);         // jugador, modelo, version -> ya lo 
 extern "C" REX_FUNC(sub_823CD060);         // lista de coches entregados -> uno mas
 extern "C" REX_FUNC(sub_823C05D8);         // lista de mascaras de piezas -> una mas
 extern "C" REX_FUNC(sub_834717F8);         // el servidor: coche nuevo con sus piezas
+extern "C" REX_FUNC(__imp__sub_83471080);
 
 extern "C" REX_FUNC(sub_827D3328);  // modelos, id -> el suyo
 REXCVAR_DECLARE(uint32_t, user_language);
@@ -60,7 +63,7 @@ void CrewPacks(const PPCContext& ctx, uint8_t* base) {
   s_jugador = jugador;
   // Tabla hash con su lista: siguiente +0, clave +8, pack +0x18. Tipos: 0 creditos, 1 pase de temporada, 2 pack del mes, 3 pack de coche, 4 premio de Uplay
   const uint32_t lista = REX_LOAD_U32(gestor + 0x134);
-  uint32_t vistos = 0, dados = 0;
+  uint32_t vistos = 0, dados = 0, ultimo = 0;
   const uint32_t pila = ctx.r1.u32 - 0x200, entregados = jugador + 0x4E4;  // los que ya se entregaron (en la partida, DLCSet)
   REX_STORE_U32(pila, ctx.r1.u32);
   if (const uint32_t modelos = REX_LOAD_U32(app + 0x16FC)) {
@@ -76,13 +79,39 @@ void CrewPacks(const PPCContext& ctx, uint8_t* base) {
     PPCContext x = ctx;
     x.r1.u64 = pila, x.r3.u64 = pila + 0x1C0, x.r4.u64 = entregados, x.r5.u64 = pack + 0x10;
     sub_824E4628(x, base);
+    if (REX_LOAD_U32(pack + 0x138) >> 14) ultimo = pack;
     if (REX_LOAD_U32(pila + 0x1C0) != REX_LOAD_U32(entregados + 4)) continue;
     x = ctx;
     x.r3.u64 = servicio, x.r4.u64 = pack;
     __imp__sub_824DA488(x, base);
     ++dados;
   }
-  REXLOG_INFO("[packs] {} en los discos, {} por entregar", vistos, dados);
+  // Los coches extra van en la entrega de un pack. Si ya se dieron todos, el juego no pide nada: se le presta el primer extra que falte a uno de ellos
+  const std::string extra = !dados && ultimo && !g_hueco ? REXCVAR_GET(thecrew_coches_extra) : std::string();
+  bool aparte = false;
+  for (const char* c = extra.c_str(); *c && !aparte;) {
+    char* fin;
+    const uint64_t cual = std::strtoull(c, &fin, 16);
+    c = fin == c ? c + 1 : fin;
+    if (!cual) continue;
+    const uint32_t id = pila + 0x1C0, modelo = id + 8, version = id + 0x10;
+    REX_STORE_U64(id, cual), REX_STORE_U64(modelo, ~0ull), REX_STORE_U64(version, ~0ull);
+    PPCContext x = ctx;
+    x.r1.u64 = pila, x.r3.u64 = REX_LOAD_U32(app + 0x14F8), x.r4.u64 = id, x.r5.u64 = modelo, x.r6.u64 = version;
+    sub_8261B9D8(x, base);
+    if (!(x.r3.u32 & 0xFF)) continue;  // la tabla no lo conoce (el camion): no se sabe si ya lo tiene
+    x = ctx;
+    x.r1.u64 = pila, x.r3.u64 = jugador, x.r4.u64 = modelo, x.r5.u64 = version;
+    sub_82A4DDA0(x, base);
+    if (x.r3.u32 & 0xFF) continue;
+    g_hueco = REX_LOAD_U32(ultimo + 0x134), g_habia = REX_LOAD_U64(g_hueco);
+    REX_STORE_U64(g_hueco, cual);
+    x = ctx;
+    x.r3.u64 = servicio, x.r4.u64 = ultimo;
+    __imp__sub_824DA488(x, base);
+    aparte = true;
+  }
+  REXLOG_INFO("[packs] {} en los discos, {} por entregar{}", vistos, dados, aparte ? "; coches extra aparte" : "");
 }
 
 // Al entrar, el juego esconde los coches y piezas de los packs que la tienda no da por comprados (+0x18 de cada coche, +0x1C6 de cada preparacion):
@@ -93,6 +122,20 @@ extern "C" REX_FUNC(sub_82A58058) {
   REXLOG_INFO("[packs] {} sin comprar segun la tienda: no se esconden", REX_LOAD_U32(ctx.r4.u32 + 4) >> 14);
 }
 
+// El servidor apunta las piezas de carroceria entregadas en 0x78 mapas de 64 bits: de la 7680 en adelante (coches de Wild Run) rechazaba el coche
+// entero. Esas van sin apuntar, como nuevas: el coche (r5, si hay) se la pone igual en su hueco (r6), y la de antes queda detras
+extern "C" REX_FUNC(sub_83471080) {
+  const uint32_t pieza = ctx.r7.u32 & 0xFFFF, hueco = ctx.r6.u32;
+  if (pieza < 0x78 * 64 || pieza == 0xFFFF || hueco < 0xB || hueco > 0x18) return __imp__sub_83471080(ctx, base);
+  REX_STORE_U8(ctx.r8.u32, 0);
+  if (ctx.r5.u32 && !(ctx.r9.u32 & 0xFF)) {
+    const uint32_t sitio = REX_LOAD_U32(ctx.r5.u32 + 4 * (hueco + 0x24));
+    REX_STORE_U16(sitio + 0xA, REX_LOAD_U16(sitio + 8));
+    REX_STORE_U16(sitio + 8, pieza);
+  }
+  ctx.r3.u64 = 0;
+}
+
 // Al recoger los regalos el juego pide hasta 10 packs (peticion +0x30: cuantos +8, punteros +0x14, id en +8) y espera la respuesta: codigo +8 (0 bien),
 // creditos +0x34 y coches +0x38 (hasta 20, como los de la compra). Las piezas se guardan aqui como las guarda 82A5A5B8. marcha: la peticion en marcha
 void CrewRegalos(const PPCContext& antes, uint8_t* base, uint32_t marcha) {
@@ -100,6 +143,7 @@ void CrewRegalos(const PPCContext& antes, uint8_t* base, uint32_t marcha) {
   const uint32_t sesion = REX_LOAD_U32(app + 0x1514), jugador = sesion ? REX_LOAD_U32(sesion + 0x474) : 0;
   const uint32_t peticion = REX_LOAD_U32(marcha + 0x88), respuesta = REX_LOAD_U32(marcha + 0x8C);
   if (!REXCVAR_GET(thecrew_packs) || !gestor || !datos || !jugador || !peticion || !respuesta) return;
+  if (const uint32_t hueco = std::exchange(g_hueco, 0u)) REX_STORE_U64(hueco, g_habia);
   const uint32_t pila = antes.r1.u32 - 0x400, id = pila + 0x100, clase = id + 8, modelo = id + 0x10, version = id + 0x18, fallo = id + 0x20, opciones = id + 0x40;
   const uint32_t inventario = jugador + 0x2E8, fabrica = svc + 0x8290 + 0x910, cualquiera = 0x83A92A30;  // -1
   REX_STORE_U32(pila, antes.r1.u32);
@@ -127,12 +171,13 @@ void CrewRegalos(const PPCContext& antes, uint8_t* base, uint32_t marcha) {
     REX_STORE_U64(modelo, ~0ull), REX_STORE_U64(version, ~0ull);
     if (!(llama(sub_8261B9D8, datos, id, modelo, version) & 0xFF) || (llama(sub_82A4DDA0, jugador, modelo, version) & 0xFF)) return;
     const uint32_t nuevo = llama(sub_823CD060, respuesta + 0x38);
+    REX_STORE_U64(fallo, ~0ull);
     if (!nuevo) return;
     vacia(fabrica + 0x10), vacia(fabrica + 0x344);
     for (int m = 0; m < 0x78; ++m) llama(sub_823C05D8, fabrica + 0x344);
     const uint32_t mal = llama(sub_834717F8, fabrica, cual, opciones, fabrica, fallo, nuevo, 0);
     if (mal) REX_STORE_U32(respuesta + 0x40, REX_LOAD_U32(respuesta + 0x40) - 1);
-    REXLOG_INFO("[packs] coche {:X} (modelo {:X}, version {:X}){}", cual, REX_LOAD_U64(modelo), REX_LOAD_U64(version), mal ? ": no se pudo" : "");
+    REXLOG_INFO("[packs] coche {:X} (modelo {:X}, version {:X}){}", cual, REX_LOAD_U64(modelo), REX_LOAD_U64(version), mal ? fmt::format(": no se pudo ({:X}, {:X})", mal, REX_LOAD_U64(fallo)) : "");
     coches += !mal;
   };
   const uint32_t cuantos = REX_LOAD_U32(peticion + 0x38);

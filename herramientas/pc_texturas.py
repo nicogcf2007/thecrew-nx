@@ -1,0 +1,92 @@
+"""Convierte texturas .xbt de The Crew de PC (DDS) al formato de Xbox 360 (mosaico de Xenos, 1/4 de resolucion).
+  python -X utf8 herramientas/pc_texturas.py --prueba RUTA...   convierte texturas que hay en las dos versiones y las compara con la buena"""
+import sys,struct
+import numpy as np
+def l2(n): return max(n-1,0).bit_length()
+def desp(x,y,pitch,b):
+    """GetTiledOffset2D con vectores: x,y en bloques, pitch en bloques, b = log2 de los bytes por bloque"""
+    pitch=(pitch+31)&~31; m=((x>>5)+(y>>5)*(pitch>>5))<<(b+7); u=((x&7)+((y&0xE)<<2))<<b
+    o=m+((u&~0xF)<<1)+(u&0xF)+((y&1)<<4)
+    return ((o&~0x1FF)<<3)+((y&16)<<7)+((o&0x1C0)<<2)+((((y&8)>>2)+(x>>3)&3)<<6)+(o&0x3F)
+def cola(w,h,mip):
+    """GetPackedMipOffset en bloques de 4x4: (nivel empaquetado?, x, y)"""
+    lw,lh=l2(w),l2(h); s=min(lw,lh)
+    if s>4+mip: return False,0,0
+    base=max(s-4,0); p=mip-base
+    if p<3: x,y=(0,16>>p) if lw>lh else (16>>p,0)
+    else:
+        o=(1<<((lw if lw>lh else lh)-base))>>(p-2); x,y=(o,0) if lw>lh else (0,o)
+    return True,x//4,y//4
+def niveles(w,h,mips,bb):
+    """por nivel: (desplazamiento dentro de los datos, pitch en bloques, x, y, ancho y alto en bloques) y el tamano total; la base y los niveles van en paginas de 4 KB"""
+    r=[]; al=lambda v,n:(v+n-1)//n*n; p2=lambda v:1<<l2(v)
+    pb=al(max(al(w,128)//4,1),32); alto=al((h+3)//4,32); pos=0; fijo=None
+    for k in range(mips):
+        em,x,y=cola(w,h,k); bw,bh=((max(w>>k,1)+3)//4,(max(h>>k,1)+3)//4)
+        if k==0: r.append((0,pb,x,y,bw,bh)); pos=al(pb*alto*bb,4096); continue
+        if em and fijo is not None: r.append((*fijo,x,y,bw,bh)); continue
+        n=k if not em else max(min(l2(w),l2(h))-4,0)
+        pk=al(max((max(p2(w)>>n,1)+3)//4,1),32); ak=al(max((max(p2(h)>>n,1)+3)//4,1),32); r.append((pos,pk,x,y,bw,bh))
+        if em: fijo=(pos,pk)
+        pos+=al(pk*ak*bb,4096)
+    return r,pos
+def v16(a): return a.reshape(-1,2)[:,::-1].reshape(a.shape)
+def cabecera(w,h,mips,fmt,bb,g3=0xd10):
+    r,tot=niveles(w,h,mips,bb); base=r[1][0] if mips>1 else 0; pitch=(w+127)//128*128//32
+    return struct.pack('>13I',3,1,0,0,0,0xffff0000,0xffff0000,0x80000002|pitch<<22,fmt|0x40,(h-1)<<13|(w-1),g3,(mips-1)<<6,(base if mips>1 else 0)|0xa00)
+def mosaico(nv,w,h,bb):
+    """nv: matrices (alto,ancho,bb) en bloques, ya en el formato final"""
+    r,tot=niveles(w,h,len(nv),bb); o=np.zeros(tot,np.uint8); b={8:3,16:4}[bb]
+    for (p,pk,x0,y0,bw,bh),m in zip(r,nv):
+        y,x=np.mgrid[0:bh,0:bw]; d=p+desp(x+x0,y+y0,pk,b); o[(d[...,None]+np.arange(bb)).ravel()]=v16(np.ascontiguousarray(m[:bh,:bw])).ravel()
+    return o.tobytes()
+def lee360(b):
+    """(w,h,formato,[bloques por nivel]) de un .xbt de 360"""
+    g=struct.unpack_from('>6I',b,68); w,h=(g[2]&0x1fff)+1,(g[2]>>13&0x1fff)+1; n=(g[4]>>6&15)+1; f=g[1]&63; bb=8 if f==18 else 16
+    d=np.frombuffer(b,np.uint8,offset=92); r,_=niveles(w,h,n,bb); s=[]
+    for p,pk,x0,y0,bw,bh in r:
+        y,x=np.mgrid[0:bh,0:bw]; q=p+desp(x+x0,y+y0,pk,3 if bb==8 else 4); s.append(v16(d[(q[...,None]+np.arange(bb)).ravel()].reshape(bh,bw,bb)))
+    return w,h,f,s
+def leepc(a):
+    n,=struct.unpack_from('<I',a,8); h,w=struct.unpack_from('<2I',a,n+12); m=max(struct.unpack_from('<I',a,n+28)[0],1); cc=a[n+84:n+88].decode('latin1'); bb=8 if cc=='DXT1' else 16
+    p=n+128; s=[]
+    if cc not in('DXT1','DXT5','ATI2'): return w,h,cc,None
+    for k in range(m):
+        bw,bh=(max(w>>k,1)+3)//4,(max(h>>k,1)+3)//4; s.append(np.frombuffer(a,np.uint8,bw*bh*bb,p).reshape(bh,bw,bb)); p+=bw*bh*bb
+    return w,h,cc,s
+def bc4(b):
+    """bloques (...,8) -> (...,16) valores"""
+    b=b.astype(np.int32); a0,a1=b[...,0:1],b[...,1:2]; c=sum(b[...,2+i].astype(np.int64)<<(8*i) for i in range(6)); i=np.stack([(c>>(3*k))&7 for k in range(16)],-1)
+    t8=np.concatenate([a0,a1]+[((7-k)*a0+k*a1)/7 for k in range(1,7)],-1); t6=np.concatenate([a0,a1]+[((5-k)*a0+k*a1)/5 for k in range(1,5)]+[a0*0,a0*0+255],-1)
+    return np.take_along_axis(np.where(a0>a1,t8,t6),i,-1)
+def color(b,dxt1=True):
+    """bloques de color (...,8) -> (...,16,3)"""
+    b=b.astype(np.int64); c0,c1=b[...,0]|b[...,1]<<8,b[...,2]|b[...,3]<<8
+    q=lambda c:np.stack([(c>>11&31)*255/31,(c>>5&63)*255/63,(c&31)*255/31],-1); A,B=q(c0),q(c1); g=(c0>c1)[...,None]|(not dxt1)
+    t=np.stack([A,B,np.where(g,(2*A+B)/3,(A+B)/2),np.where(g,(A+2*B)/3,0)],-2); i=sum(b[...,4+k]<<(8*k) for k in range(4)); i=np.stack([(i>>(2*k))&3 for k in range(16)],-1)
+    return np.take_along_axis(t,i[...,None],-2)
+def verde(v):
+    """valores (...,16) -> bloque de color con el dato en el canal verde (rojo a 255 y azul a 0, como las de 360)"""
+    a,b=v.max(-1),v.min(-1); hi=np.round(a*63/255).astype(np.int64); lo=np.round(b*63/255).astype(np.int64); A,B=hi*255/63,lo*255/63
+    p=np.stack([A,B,(2*A+B)/3,(A+2*B)/3],-1); i=np.abs(v[...,None]-p[...,None,:]).argmin(-1); i[hi==lo]=0
+    c0,c1=hi<<5|0xF800,lo<<5|0xF800; ix=sum(i[...,k].astype(np.int64)<<(2*k) for k in range(16))
+    return np.stack([c0&255,c0>>8,c1&255,c1>>8]+[ix>>(8*k)&255 for k in range(4)],-1).astype(np.uint8)
+def nm(b): return np.concatenate([b[...,0:8],verde(bc4(b[...,8:16]))],-1)      # ATI2 (x,y) -> DXT5 (alfa=x, verde=y)
+def xbt(a,quita=2):
+    w,h,cc,s=leepc(a); n,=struct.unpack_from('<I',a,8)
+    if s is None: raise ValueError('formato sin convertir '+repr(cc))
+    q=min(quita,len(s)-1); s=s[q:]; w,h=max(w>>q,1),max(h>>q,1)
+    if cc=='ATI2': s=[nm(b) for b in s]
+    bb=8 if cc=='DXT1' else 16; f=18 if cc=='DXT1' else 20
+    c=a[:4][::-1] if a[:4]==b'TBX\0' else a[:4]
+    return b'\0XBT'+struct.pack('>3I',0x0f,0x28,4)+b''.join(a[i:i+4][::-1] for i in range(16,32,4))+a[32:n]+cabecera(w,h,len(s),f,bb)+mosaico(s,w,h,bb)
+if __name__=='__main__':
+    sys.path.insert(0,'herramientas')
+    from pc_coches import depc,dex
+    val=lambda f,b:np.concatenate([bc4(b[...,:8])[...,None],color(b[...,8:],False)],-1) if f==20 else color(b)
+    for n in sys.argv[2:]:
+        a,b=depc(n),dex(n); c=xbt(a); C,B=lee360(c),lee360(b); d=[i for i in range(92) if c[i]!=b[i]]
+        print('##',n[-70:],leepc(a)[:3],'bytes',len(c),len(b),'cabecera distinta en',d); 
+        if C[:3]!=B[:3]: print('   tamano',C[:3],B[:3]); continue
+        for k,(p,q) in enumerate(zip(C[3],B[3])):
+            e=np.abs(val(C[2],p)-val(B[2],q)); print('   nivel %d %4dx%-4d bloques iguales %3.0f%%  error medio por canal'%(k,p.shape[1]*4,p.shape[0]*4,100*(p==q).all(-1).mean()),np.round(e.reshape(-1,e.shape[-1]).mean(0),1),'medias',np.round(val(C[2],p).reshape(-1,e.shape[-1]).mean(0)),np.round(val(B[2],q).reshape(-1,e.shape[-1]).mean(0)))
