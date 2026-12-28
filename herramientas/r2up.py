@@ -104,7 +104,7 @@ class Biblio:
         n,A,H=e; h=[s.aelem(x) for x in H]; m=[0 if len(x)<256 else 2 if len(x)<65536 else 3 for x in h]; r=[M,s.anom(n),abits(alista([0]*len(A),0)+alista(m,1))]
         for a,t,v in A:
             r.append(s.anom(a))
-            if t in(0x11,0x12,0x13,0x14): r.append(b'\x12'+v.encode('latin1')+b'\0' if v else b'\0')
+            if t in(0x11,0x12,0x13,0x14): assert not v or '\0' not in v,(a,v); r.append(b'\x12'+v.encode('latin1')+b'\0' if v else b'\0')
             else: r.append(bytes([t])+(v or b''))
         for x,k in zip(h,m): r.append((len(x).to_bytes(k,'little') if k else b'')+x)
         return b''.join(r)

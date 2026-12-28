@@ -34,6 +34,7 @@ class Trad:
         if len(d) in(4,8):
             v=int.from_bytes(d,'little')
             if v in(0,2**32-1 if len(d)==4 else 2**64-1): return 0,None
+            if v<0x100000: return ent(v)      # un numero (el enlace de un bloque de mision: Message, Type...), no un resumen: que uno salga tan bajo es casi imposible
             w=(s.d32 if len(d)==4 else s.d64).get(v)
             if w: return 0x12,w
         w=d[:-1]
@@ -44,7 +45,9 @@ class Trad:
         """(tipo,valor) como lo guarda la 360, o None si no se sabe"""
         k=s.campos.get(n)
         if n in s.texto and s.texto[n] in B:
-            w=B[s.texto[n]][:-1].decode('latin1'); return (0x12,w) if w else (0,None)
+            w=B[s.texto[n]][:-1]
+            if b'\0' not in w: return (0x12,w.decode('latin1')) if w else (0,None)
+            d=B[s.texto[n]]; return ent(int.from_bytes(d,'little',signed=True)) if len(d) in(4,8) else None      # un numero de texto, no el texto
         if n in s.texto: return s.cadena(n,d)
         if k is None: return None
         c,vec=k
@@ -55,7 +58,7 @@ class Trad:
         if len(d)==16: return dec(d,3 if vec!=4 else 4)
         if len(d)==12: return dec(d,3)
         if len(d)==8 and vec==2: return dec(d,2)
-        if len(d) not in(1,2,4,8): return ((0x12,d[:-1].decode('latin1')) if d[-1:]==b'\0' and len(d)>1 else None)
+        if len(d) not in(1,2,4,8): return ((0x12,d[:-1].decode('latin1')) if d[-1:]==b'\0' and len(d)>1 and b'\0' not in d[:-1] else None)
         if len(d)==4 and 'f' in c and (c=={'f'} or parece_dec(d)): return dec(d,1)
         if c=={'u'}: return ent(int.from_bytes(d,'little'))
         return ent(int.from_bytes(d,'little',signed=True))
@@ -98,6 +101,10 @@ def ficheros(d='pc-origen/ext/global_db_patch/'):
         b=open(d+f,'rb').read()
         if b[:4]==b'nbCF' and b.find(b'\x65\x56\xc6\xb6',16,26)>0:
             for i,x in fichas(Fcb(b)).items(): r.setdefault(i,x)
+    alta=lambda x:dict(x[1])[ID][4:8] not in(b'',bytes(4)); t={i for i,x in r.items() if alta(x)}; B='pc-origen/ext/global_db/'
+    if t and d!=B:      # el parche no repite todas: si el numero solo sale como entidad (0x20000000...), la ficha es la de la copia sin parches
+        for i,x in ficheros(B).items():
+            if i in t and not alta(x): r[i]=x
     return r
 def plano(e):
     return e[0],[(n,('s',v) if t in(17,18,19,20) else (t,v)) for n,t,v in e[1]],[plano(h) for h in e[2]]

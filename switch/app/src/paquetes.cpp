@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -19,6 +20,7 @@ REXCVAR_DEFINE_BOOL(thecrew_packs, false, "The Crew", "Los coches y piezas de lo
 REXCVAR_DEFINE_STRING(thecrew_coches_extra, "", "The Crew", "Coches que se entregan junto a los packs: sus ids (STARTER_KIT) en hexadecimal, separados por comas");
 static uint32_t g_hueco = 0;  // entrega solo para los coches extra: donde se puso el id prestado en la lista de coches de un pack ya dado, y el que habia
 static uint64_t g_habia = 0;
+static bool g_faltan = false;  // en la ultima entrega no cupieron todos los extra (20): al volver a conducir se pide otra, para la siguiente visita
 
 extern "C" REX_FUNC(__imp__sub_824DA488);  // entrega(servicio de packs, pack)
 extern "C" REX_FUNC(sub_82A22F48);         // gestor, id -> pack
@@ -51,16 +53,18 @@ static bool Tiene(const PPCContext& ctx, uint8_t* base, uint32_t pila, uint32_t 
 }
 
 // Lo llama el panel del jugador en cada cuadro (peliculas.cpp). Una vez por partida cargada
+void crew_retos_mapa(const PPCContext& ctx, uint8_t* base);  // retos.cpp
 void CrewPacks(const PPCContext& ctx, uint8_t* base) {
+  crew_retos_mapa(ctx, base);
   static uint32_t s_jugador = 0;
   const uint32_t app = REX_LOAD_U32(0x83AFE088), servicio = REX_LOAD_U32(app + 0x1518), gestor = REX_LOAD_U32(app + 0x16A0);
   const uint32_t sesion = REX_LOAD_U32(app + 0x1514), jugador = sesion ? REX_LOAD_U32(sesion + 0x474) : 0;
-  if (jugador == s_jugador || !REXCVAR_GET(thecrew_packs)) return;
+  if ((jugador == s_jugador && !g_faltan) || !REXCVAR_GET(thecrew_packs)) return;
   if (!jugador) return void(s_jugador = 0);
   // Con packs pendientes al iniciar sesion el juego abre su pantalla de regalos y espera para siempre a que el servidor los entregue: conduciendo ya no
   static uint32_t s_cuadro = 0;
   if (++s_cuadro % 32 || !servicio || !gestor || !thecrew::EnEstado("Freeride")) return;
-  s_jugador = jugador;
+  s_jugador = jugador, g_faltan = false;
   // Tabla hash con su lista: siguiente +0, clave +8, pack +0x18. Tipos: 0 creditos, 1 pase de temporada, 2 pack del mes, 3 pack de coche, 4 premio de Uplay
   const uint32_t lista = REX_LOAD_U32(gestor + 0x134);
   uint32_t vistos = 0, dados = 0, ultimo = 0;
@@ -166,19 +170,20 @@ void CrewRegalos(const PPCContext& antes, uint8_t* base, uint32_t marcha) {
   REX_STORE_U32(respuesta + 0x34, REX_LOAD_U32(jugador + 0x7C));
   for (uint32_t i = 0; i < 7; ++i) REX_STORE_U64(opciones + 8 * i, ~0ull);  // sin elegir pintura ni acabados: los de serie
   uint32_t piezas = 0, coches = 0, sin = 0;
-  const auto coche = [&](uint64_t cual) {
+  const auto coche = [&](uint64_t cual) {  // falso: en esta respuesta no caben mas (20)
     REX_STORE_U64(id, cual);
     REX_STORE_U64(modelo, ~0ull), REX_STORE_U64(version, ~0ull);
-    if (!(llama(sub_8261B9D8, datos, id, modelo, version) & 0xFF) || (llama(sub_82A4DDA0, jugador, modelo, version) & 0xFF)) return;
+    if (!(llama(sub_8261B9D8, datos, id, modelo, version) & 0xFF) || (llama(sub_82A4DDA0, jugador, modelo, version) & 0xFF)) return true;
     const uint32_t nuevo = llama(sub_823CD060, respuesta + 0x38);
     REX_STORE_U64(fallo, ~0ull);
-    if (!nuevo) return;
+    if (!nuevo) return false;
     vacia(fabrica + 0x10), vacia(fabrica + 0x344);
     for (int m = 0; m < 0x78; ++m) llama(sub_823C05D8, fabrica + 0x344);
     const uint32_t mal = llama(sub_834717F8, fabrica, cual, opciones, fabrica, fallo, nuevo, 0);
     if (mal) REX_STORE_U32(respuesta + 0x40, REX_LOAD_U32(respuesta + 0x40) - 1);
     REXLOG_INFO("[packs] coche {:X} (modelo {:X}, version {:X}){}", cual, REX_LOAD_U64(modelo), REX_LOAD_U64(version), mal ? fmt::format(": no se pudo ({:X}, {:X})", mal, REX_LOAD_U64(fallo)) : "");
     coches += !mal;
+    return true;
   };
   const uint32_t cuantos = REX_LOAD_U32(peticion + 0x38);
   for (uint32_t i = 0; i < cuantos && i < 10; ++i) {
@@ -202,20 +207,28 @@ void CrewRegalos(const PPCContext& antes, uint8_t* base, uint32_t marcha) {
     }
     for (uint32_t k = 0, n = REX_LOAD_U32(pack + 0x138) >> 14; k < n; ++k) coche(REX_LOAD_U64(REX_LOAD_U32(pack + 0x134) + 8 * k));
   }
-  static uint32_t s_extra = 0;  // la tabla de coches no conoce los extra: no se sabe si ya los tiene. Uno por jugador y sesion
-  const std::string extra = s_extra == jugador ? std::string() : REXCVAR_GET(thecrew_coches_extra);
-  s_extra = jugador;
-  for (const char* c = extra.c_str(); *c;) {
-    char* fin;
-    if (const uint64_t cual = std::strtoull(c, &fin, 16)) coche(cual);
-    c = fin == c ? c + 1 : fin;
+  // La tabla de coches no conoce algunos extra (el camion): no se sabe si ya los tiene. Una vez por jugador y sesion; los que no caben, con los packs siguientes
+  static uint32_t s_extra = 0;
+  static std::vector<uint64_t> s_quedan;
+  if (std::exchange(s_extra, jugador) != jugador) {
+    s_quedan.clear();
+    const std::string extra = REXCVAR_GET(thecrew_coches_extra);
+    for (const char* c = extra.c_str(); *c;) {
+      char* fin;
+      if (const uint64_t cual = std::strtoull(c, &fin, 16)) s_quedan.push_back(cual);
+      c = fin == c ? c + 1 : fin;
+    }
   }
-  REXLOG_INFO("[packs] {} packs pedidos: {} piezas y {} coches nuevos, {} piezas que no se pudieron dar", cuantos, piezas, coches, sin);
+  while (!s_quedan.empty() && coche(s_quedan.front())) s_quedan.erase(s_quedan.begin());
+  g_faltan = !s_quedan.empty();
+  REXLOG_INFO("[packs] {} packs pedidos: {} piezas y {} coches nuevos, {} piezas que no se pudieron dar; quedan {}", cuantos, piezas, coches, sin, s_quedan.size());
 }
 
 // Las misiones de los DLC (faccion, 16) tambien estan en los discos, apagadas: la mision con +0x350 a 0 y su marca del mapa escondida (+4). Los
 // servidores las encendian. Con ellas encendidas, el juego decide cuales estan abiertas como con las demas (8263B4A0: habilidades 33 a 37)
 REXCVAR_DEFINE_BOOL(thecrew_misiones_dlc, false, "The Crew", "Las misiones de los DLC que vienen en los discos salen en el mapa");
+// +0x2F8 es la preparacion que pide (1 calle, 2 todoterreno, 3 rendimiento, 4 rally, 5 circuito) y +0x310 el nivel desde el que se abre
+REXCVAR_DEFINE_BOOL(thecrew_misiones_libres, false, "The Crew", "Las misiones de faccion y de los DLC se corren con cualquier coche preparado para la calle y desde el nivel 1");
 extern "C" REX_FUNC(sub_82667118);  // marcas, id -> la suya
 extern "C" REX_FUNC(sub_8263B4A0);  // sesion, jugador, id de la recien hecha (-1): que misiones estan abiertas
 static constexpr uint32_t kClaseMision = 0x3A8;  // 0, 2 y 3 historia y habilidades, 1 PvP, 4 a 6 faccion
@@ -236,10 +249,13 @@ void CrewMisiones(const PPCContext& ctx, uint8_t* base) {
   if (++s_cuadro % 32 || !misiones || !marcas || !thecrew::EnEstado("Freeride")) return;
   s_jugador = jugador;
   const uint32_t lista = REX_LOAD_U32(misiones + 0x390), hay = REX_LOAD_U32(misiones + 0x394) >> 14;
-  uint32_t puestas = 0;
+  uint32_t puestas = 0, libres = 0;
   for (uint32_t i = 0; i < hay; ++i) {
     const uint32_t m = REX_LOAD_U32(lista + 4 * i);
-    if (!m || REX_LOAD_U32(m + kClaseMision) != 4 || REX_LOAD_U8(m + 0x350)) continue;
+    if (!m || REX_LOAD_U32(m + kClaseMision) != 4) continue;
+    if (REX_LOAD_U32(m + 0x2F8) > 5) REX_STORE_U32(m + 0x2F8, 1);  // Drift, Drag y Monster: preparaciones que la 360 no tiene; valen las de calle
+    if (REXCVAR_GET(thecrew_misiones_libres)) REX_STORE_U32(m + 0x2F8, 1), REX_STORE_U32(m + 0x310, 1), ++libres;
+    if (REX_LOAD_U8(m + 0x350)) continue;
     PPCContext x = ctx;
     x.r3.u64 = marcas, x.r4.u64 = m + 8;
     sub_82667118(x, base);
@@ -248,12 +264,12 @@ void CrewMisiones(const PPCContext& ctx, uint8_t* base) {
     REX_STORE_U8(x.r3.u32 + 4, 0);
     ++puestas;
   }
-  if (puestas) {
+  if (puestas || libres) {
     PPCContext x = ctx;
     x.r3.u64 = sesion, x.r4.u64 = jugador, x.r5.u64 = 0x83A92A30;  // -1
     sub_8263B4A0(x, base);
   }
-  REXLOG_INFO("[misiones] {} en los discos, {} de DLC encendidas", hay, puestas);
+  REXLOG_INFO("[misiones] {} en los discos, {} de DLC encendidas, {} sin requisitos", hay, puestas, libres);
 }
 
 // Fin de una mision (r3): el resultado de las de faccion iba al servidor de facciones, que no existe: ni premio, ni medalla, ni volver a conducir (su

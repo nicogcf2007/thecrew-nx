@@ -1,7 +1,10 @@
 // Vista desde dentro del coche. El juego la trae (CameraInterior, la numero 6 del gestor de camaras) pero en la 360 el boton
 // de cambiar de camara se la salta a proposito. Aqui entra en la vuelta como una mas.
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <iterator>
+#include <cstdio>
 #include <string>
 
 #include <fmt/format.h>
@@ -67,16 +70,40 @@ void Pon(uint8_t* base, uint32_t d, float f) {
 // 22 a 100 y 27 a 300. Parado se ven demasiado los brazos y rapido casi solo el volante. Aqui la distancia es siempre la misma, a medio camino:
 // lo que hay a unos 75 km/h.
 REXCVAR_DEFINE_DOUBLE(thecrew_interior_atras, -0.05, "The Crew", "Vista interior: metros que se echa atras la cabeza (negativo: hacia el volante; 0: como el juego parado)");
-REXCVAR_DEFINE_DOUBLE(thecrew_interior_abajo, 0.055, "The Crew", "Vista interior: metros que baja la cabeza (0: como el juego)");
+REXCVAR_DEFINE_DOUBLE(thecrew_interior_abajo, 0.055, "The Crew", "Vista interior: metros que baja la cabeza en el Mustang GT 2011 y el Shelby GT500 2013 (los demas coches, como el juego)");
 REXCVAR_DEFINE_DOUBLE(thecrew_interior_velocidad, 0.0, "The Crew", "Vista interior: cuanto se acerca al volante con la velocidad (0: nada; 1: como el juego)");
 REXCVAR_DEFINE_DOUBLE(thecrew_interior_tirones, 0.25, "The Crew", "Vista interior: cuanto se levanta al acelerar, al frenar y con el nitro (0: nada; 1: como el juego)");
 namespace {
+// Los 5,5 cm se midieron en el Mustang GT de 2011. En los demas coches tapan la carretera: van como en el juego, salvo los que tienen aqui su medida.
+// Se conocen por lo que su ficha levanta los ojos (adelante y arriba, en metros)
+struct Asiento { float adelante, arriba, baja; };
+constexpr Asiento kAsientos[] = {{.15f, .88f, 1.f}, {.13f, .87f, 1.f}};  // Mustang GT 2011 y Shelby GT500 2013: el mismo interior
+float Baja(float y, float z) {
+  for (const Asiento& a : kAsientos)
+    if (std::fabs(y - a.adelante) < .002f && std::fabs(z - a.arriba) < .002f) return a.baja * float(REXCVAR_GET(thecrew_interior_abajo));
+  return 0.f;
+}
 void Sienta(uint8_t* base, uint32_t c) {
   static uint32_t camara = 0;
   static float suyo[2]{}, puesto[2]{};  // adelante y arriba: lo del juego y lo que queda
   const float ahora[2] = {Real(base, c + 0x40C), Real(base, c + 0x410)};
   if (camara != c || ahora[0] != puesto[0] || ahora[1] != puesto[1]) camara = c, suyo[0] = ahora[0], suyo[1] = ahora[1];
-  const float quiere[2] = {suyo[0] - float(REXCVAR_GET(thecrew_interior_atras)), suyo[1] - float(REXCVAR_GET(thecrew_interior_abajo))};
+  float baja = Baja(suyo[0], suyo[1]);
+#if defined(_WIN32)
+  static float s_prueba = 1e9f;  // pruebas: "asiento" con los metros que baja, sin salir del juego
+  static uint32_t s_n = 0;
+  if (REXCVAR_GET(thecrew_camara_notas)) {
+    if (++s_n % 16 == 0) {
+      s_prueba = 1e9f;
+      if (FILE* f = std::fopen("asiento", "r")) {
+        if (std::fscanf(f, "%f", &s_prueba) != 1) s_prueba = 1e9f;
+        std::fclose(f);
+      }
+    }
+    if (s_prueba < 1.f) baja = s_prueba;
+  }
+#endif
+  const float quiere[2] = {suyo[0] - float(REXCVAR_GET(thecrew_interior_atras)), suyo[1] - baja};
   for (int i = 0; i < 2; ++i) {
     if (quiere[i] == ahora[i]) continue;
     Pon(base, c + 0x40C + 4 * i, quiere[i]);
@@ -109,11 +136,57 @@ extern "C" REX_FUNC(sub_8271E350) {
     for (uint32_t p = REX_LOAD_U32(ctx.r1.u32), i = 0; p && i < 14; ++i, p = REX_LOAD_U32(p)) s += fmt::format(" {:08X}", REX_LOAD_U32(p - 8));
     REXLOG_INFO("[camara] pila {:08X}{}", uint32_t(ctx.lr), s);
   }
-  if (antes == modo && ++n % 60) return;
+  static float s_asiento = 0;  // al cambiar de coche, siempre
+  const float asiento = Real(base, c + 0x3D8) + Real(base, c + 0x3DC) * 8 + Real(base, c + 0x3E0) * 64 + Real(base, c + 0x40C) * 512;
+  if (antes == modo && asiento == s_asiento && ++n % 60) return;
+  s_asiento = asiento;
   auto f = [&](uint32_t d) { return Real(base, c + d); };
+  REXLOG_INFO("[camara] asiento {:.3f} {:.3f} {:.3f}", f(0x3D8), f(0x3DC), f(0x3E0));
   REXLOG_INFO("[camara] interior {:08X} modo {} suya {} | giro {:.3f} -> {:.3f} | campo {:.3f} base {:.3f} | 33C {:.3f} 344 {:.3f} {:.3f} {:.3f} | 384 {:.3f} {:.3f} {:.3f} | 408 {:.3f} {:.3f} {:.3f} | 414 {:.3f} {:.3f} {:.3f}",
               c, modo, REX_LOAD_U8(c + 0x380), f(0x34), f(0x38), f(0x100), f(4), f(0x33C), f(0x344), f(0x348), f(0x34C), f(0x384), f(0x388), f(0x38C), f(0x408), f(0x40C), f(0x410), f(0x414), f(0x418), f(0x41C));
 }
+// Donde va sentado quien conduce (r3 camara, r4 vehiculo): el juego lo mide en el esqueleto del conductor y entonces lee de la ficha de camaras cuanto se
+// levantan los ojos. El piloto de las motos de Wild Run no tiene esqueleto (es una pieza mas) y se quedaba con lo de fabrica, un metro, a la altura del
+// manillar. Sin conductor, el sitio de la ficha es el definitivo.
+extern "C" REX_FUNC(sub_82725E90);
+extern "C" REX_FUNC(sub_82725B08);
+extern "C" REX_FUNC(__imp__sub_82721338);
+extern "C" REX_FUNC(sub_82721338) {
+  const uint32_t c = ctx.r3.u32, coche = ctx.r4.u32;
+  __imp__sub_82721338(ctx, base);
+  if (ctx.r3.u32 || !coche || Real(base, c + 0x3D8) != 0.f || Real(base, c + 0x3DC) != 0.f || Real(base, c + 0x3E0) != 0.f) return;
+  PPCContext x = ctx;
+  x.r3.u64 = coche;
+  sub_82725E90(x, base);
+  const uint32_t ficha = x.r3.u32;
+  if (!ficha) return;
+  for (uint32_t i = 0; i < 12; i += 4) Pon(base, c + 0x408 + i, Real(base, ficha + 0x2C + i)), Pon(base, c + 0x344 + i, Real(base, ficha + 0x2C + i));
+  x.r4.u64 = c + 0x414;
+  sub_82725B08(x, base);
+  Pon(base, c + 0x420, Real(base, ficha + 0x60));
+}
+
+// Tope de los ojos (r3 camara): 10 cm por debajo de lo mas alto de la carroceria. En una moto eso es el manillar y la cabeza va por encima: sin tope.
+extern "C" REX_FUNC(__imp__sub_8270FD10);
+extern "C" REX_FUNC(sub_8270FD10) {
+  const uint32_t c = ctx.r3.u32;
+  if (REX_LOAD_U32(c) == 0x8203E898 && Real(base, c + 0x3D8) == 0.f && Real(base, c + 0x3DC) == 0.f && Real(base, c + 0x3E0) == 0.f) return;
+  __imp__sub_8270FD10(ctx, base);
+}
+
+// La partida guarda con cada coche el numero de su ficha de camaras (+0x2F8, y el modelo en +0x2E8). Las motos entregadas antes de tener la suya
+// (herramientas/pc_moto.py) llevan la del coche del que salieron: se cambia al montarlo.
+extern "C" REX_FUNC(__imp__sub_828114A0);
+extern "C" REX_FUNC(sub_828114A0) {
+  static constexpr uint32_t kMotos[] = {0x7937FEF, 0x7937FF0, 0x7938586, 0x793AA4F, 0x793E2FE, 0x793EC06, 0x79411E2, 0x79422AC,
+                                        0x7942447, 0x7942C5E, 0x79437A7, 0x7943A46, 0x7943D39, 0x794A4F3, 0x794B0C1, 0x794BE8C};  // en el orden de MOTOS
+  const uint32_t e = ctx.r3.u32;
+  if (uint32_t(REX_LOAD_U32(e + 0x2FC)) == 0x7903606 && !uint32_t(REX_LOAD_U32(e + 0x2F8)))
+    for (uint32_t i = 0; i < std::size(kMotos); ++i)
+      if (uint32_t(REX_LOAD_U32(e + 0x2EC)) == kMotos[i]) REX_STORE_U32(e + 0x2FC, 0x7E10070 + 0x100 * i);
+  __imp__sub_828114A0(ctx, base);
+}
+
 // Su campo de vision: en el modo 1 vuelve al de base, mas estrecho; con el giro no hace falta
 extern "C" REX_FUNC(__imp__sub_82712500);
 extern "C" REX_FUNC(sub_82712500) {
@@ -191,3 +264,36 @@ void crew_camara_vuelca(const uint8_t* datos, uint32_t cuadro) {
   if (cuadro % 16 == 0) std::fflush(f);
 }
 #endif
+
+// Camaras de detras segun el tamano del coche (r3 camara, r4 coche): suma al alto k1 * (alto del coche - el de referencia) y a la distancia k2 * lo mismo
+// mas k3 * (largo - el de referencia). En la lejana de casi todos k1 = 1 y k2 = 0: con un Escalade la camara sube medio metro sin echarse atras y el techo
+// tapa el parachoques. Desde 30 cm por encima de la referencia (un turismo no llega), lo que
+// sobra sube la mitad y ademas aleja la camara
+REXCVAR_DEFINE_DOUBLE(thecrew_camara_altos, 2.6, "The Crew", "Camaras de detras en coches altos: metros que se alejan por cada metro de mas (0: como el juego)");
+extern "C" REX_FUNC(__imp__sub_82712128);
+extern "C" REX_FUNC(sub_82360FF0);
+extern "C" REX_FUNC(sub_8347DFB0);
+extern "C" REX_FUNC(sub_82712128) {
+  const uint32_t c = ctx.r3.u32;
+#if defined(_WIN32)
+  if (REXCVAR_GET(thecrew_camara_notas) && ctx.r4.u32 && REX_LOAD_U32(ctx.r4.u32 + 0x4F4)) {  // pruebas: la fisica del coche entera, para buscar datos en ella
+    PPCContext x = ctx;
+    x.r3 = x.r4;
+    sub_82360FF0(x, base);
+    const uint32_t g = x.r3.u32 ? REX_LOAD_U32(x.r3.u32 + 0x84) : 0;
+    if (g) {
+      x.r3.u64 = g;
+      sub_8347DFB0(x, base);
+      if (FILE* f = std::fopen("fisica.bin", "wb")) std::fwrite(base + x.r3.u32, 1, 0x1000, f), std::fclose(f);
+    }
+  }
+#endif
+  __imp__sub_82712128(ctx, base);
+  const float aleja = float(REXCVAR_GET(thecrew_camara_altos)), mas = Real(base, c + 0x44C) - Real(base, c + 0x364) - .3f;
+  if (REXCVAR_GET(thecrew_camara_notas) && ctx.r3.u32)
+    REXLOG_INFO("[camara] {:08X} alto {:.2f} (ref {:.2f}) largo {:.2f} (ref {:.2f}) k {:.2f} {:.2f} {:.2f} -> alto {:.2f} atras {:.2f}", c, Real(base, c + 0x44C), Real(base, c + 0x364),
+                Real(base, c + 0x450), Real(base, c + 0x360), Real(base, c + 0x368), Real(base, c + 0x36C), Real(base, c + 0x370), Real(base, c + 0x458), Real(base, c + 0x454));
+  if (!ctx.r3.u32 || aleja <= 0.f || mas <= 0.f || mas > 1.f) return;
+  if (Real(base, c + 0x368) > .5f) Pon(base, c + 0x458, Real(base, c + 0x458) - .5f * mas);
+  Pon(base, c + 0x454, Real(base, c + 0x454) + aleja * mas);
+}

@@ -27,8 +27,8 @@ METE = {'8363A1A8': (b'#include "../src/cercania.inc"', W, b'\tCrewCercania(ctx.
 PASA = (b'\tsub_83623730(ctx, base);', b'\tctx.r8.u64 = %sr30.u64; ctx.r9.u64 = %sr31.u64;')
 # Todas sus llamadas, vengan de donde vengan, pasan por la app: el cuerpo cambia de nombre y __imp__sub_X lo pone peliculas.cpp (crear, destruir,
 # ensenar y avanzar una pelicula de los menus, llamar a una funcion suya, las tarjetas de amigos y el cuadro del panel del jugador) o camara.cpp (lo que se
-# mueve la camara al acelerar y con el nitro) o paquetes.cpp (el texto de un identificador)
-ENVUELVE = ('823A4060', '8239EB88', '8236F668', '82374118', '82367520', '82417ED8', '82AB2780', '82718F70', '833F4B90')
+# mueve la camara al acelerar y con el nitro) o moto.cpp (colocar una pieza: 827F1980) o paquetes.cpp (el texto de un identificador) o fichas.cpp (leer las fichas: 833F4B90 y las cuatro que van detras)
+ENVUELVE = ('823A4060', '8239EB88', '8236F668', '82374118', '82367520', '82417ED8', '82AB2780', '82718F70', '833F4B90', '83538790', '835389F0', '83538B60', '83539520', '8353A1E8', '827F1980')
 TODAS = re.compile(rb'\t(?:__imp__)?sub_(' + '|'.join(FUNCIONES).encode() + rb')\(ctx, base\);')
 for carpeta in sys.argv[1:]:
     cambiadas = envueltas = 0

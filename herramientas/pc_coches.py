@@ -8,7 +8,7 @@ X=glob.glob(ORIGINAL+'/0000000000000000/555308CB/00000002/*/data_xenon/**/*.fat'
 def apunta():
     """({clave: (fat, comprimido, tamano)} de PC, el ultimo parche manda; {clave: (fat, comprimido)} de la 360, con los del disco)"""
     from fat_cambia import indice
-    p={int(h,16):(f,n,t) for f in('vehicles','vehicles_patch','vehicles_patch_1','global','global_patch','global_patch_1') for h,(_,_,t,n,_) in indice(D+f+'.fat')[1].items()}; x={}
+    p={int(h,16):(f,n,t) for f in('startchunk_patch','startchunk_patch_1','common_patch','common_patch_1','world_patch','world_patch_1','vehicles','vehicles_patch','vehicles_patch_1','global','global_patch','global_patch_1') for h,(_,_,t,n,_) in indice(D+f+'.fat')[1].items()}; x={}
     for f in X+glob.glob('juego/disco2/data_xenon/**/*.fat',recursive=True):
         for h,(_,_,_,n,_) in indice(f)[1].items(): x.setdefault(int(h,16),(os.path.basename(f)[:-4],n))
     return p,x

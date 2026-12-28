@@ -9,6 +9,7 @@
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
+#include <rex/filesystem/deferred_save.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/vfs.h>
 #include <rex/logging.h>
@@ -36,6 +37,9 @@ REXCVAR_DECLARE(std::string, user_data_root);
 REXCVAR_DECLARE(std::string, user_name);
 REXCVAR_DECLARE(uint32_t, user_language);
 REXCVAR_DEFINE_BOOL(thecrew_idioma_consola, true, "The Crew", "Usar el idioma de la consola (false: el de user_language)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(thecrew_guardado_fondo, true, "The Crew",
+                    "Escribir la partida en la tarjeta en segundo plano: sin esto el juego se para al empezar y acabar cada habilidad")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(thecrew_prueba_min, 0, "The Crew",
                      "Prueba automatica: entra en la partida, conduce estos minutos, escribe medida.txt y sale (0: no; "
@@ -117,6 +121,7 @@ class TheCrewApp : public rex::ReXApp {
 
   void OnPostSetup() override {
     // La partida va en cache:\The Crew\1.gameSave y el juego enlaza cache: con \Device\cache1 (o cache0)
+    if (REXCVAR_GET(thecrew_guardado_fondo)) rex::filesystem::deferred_save::Enable(".gameSave");
     for (const char* n : {"\\Device\\cache0", "\\Device\\cache1"}) {
       auto d = std::make_unique<rex::filesystem::HostPathDevice>(n, std::filesystem::absolute(cache_root()), false);
       if (!d->Initialize() || !runtime()->file_system()->RegisterDevice(std::move(d))) {
@@ -138,12 +143,20 @@ class TheCrewApp : public rex::ReXApp {
     }
   }
 
-  void OnShutdown() override { thecrew::TerminaPrueba(); }
+  void OnShutdown() override {
+    AcabaDeGuardar();
+    thecrew::TerminaPrueba();
+  }
+
+  static void AcabaDeGuardar() {
+    if (!rex::filesystem::deferred_save::Finish(8000)) REXLOG_ERROR("Cierre: la partida NO llego entera a la tarjeta; queda la anterior");
+  }
 
 #if defined(__SWITCH__)
   // El proceso acaba con hilos aun vivos: antes, la GPU se queda sin trabajo pendiente y el sonido parado, para no
   // dejarle nada a medias al sistema. Con limite de tiempo: el cierre no puede colgarse.
   void OnHardExit() override {
+    AcabaDeGuardar();
     thecrew::OlvidaTirones();
     thecrew::RelojesSuelta();
     thecrew::TerminaPerfil();
@@ -156,6 +169,8 @@ class TheCrewApp : public rex::ReXApp {
     const int hilos = RexSwitchQuietOtherThreads();
     REXLOG_INFO("Cierre: GPU y pantalla {}, sonido 0x{:X}, {} hilos apartados", gpu ? "cerradas" : "NO cerradas a tiempo", sonido, hilos);
   }
+#else
+  void OnHardExit() override { AcabaDeGuardar(); }
 #endif
 };
 

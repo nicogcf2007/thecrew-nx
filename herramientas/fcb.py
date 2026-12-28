@@ -20,4 +20,6 @@ class Fcb:
         for _ in range(h): x,p=s._ob(p); H.append(x)
         return o,p
 ENT,ID=h32('Entity'),h32('ID')
-def fichas(f): return {U(dict(x[1])[ID])[0]:x for x in f.raiz[2] if x[0]==ENT and ID in dict(x[1])}
+def fichas(f):
+    """numero -> ficha. Las entidades (0x20000000 en la mitad alta) comparten numero con alguna ficha: gana la ficha"""
+    r=[(dict(x[1])[ID],x) for x in f.raiz[2] if x[0]==ENT and ID in dict(x[1])]; return {U(i)[0]:x for i,x in sorted(r,key=lambda y:y[0][4:8] in(b'',b'\0\0\0\0'))}

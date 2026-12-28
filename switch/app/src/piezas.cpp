@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <utility>
@@ -119,6 +120,7 @@ int MedallaDeMision(PPCContext& ctx, uint8_t* base, uint32_t hueco, uint32_t pun
   sub_82390DD8(ctx, base);
   sub_823F15E0(ctx, base);
   if (!ctx.r3.u32) return -1;
+  REXLOG_INFO("[piezas] medallas de la mision: {} / {} / {} / {}", REX_LOAD_U32(ctx.r3.u32 + 0x370), REX_LOAD_U32(ctx.r3.u32 + 0x36C), REX_LOAD_U32(ctx.r3.u32 + 0x368), REX_LOAD_U32(ctx.r3.u32 + 0x364));
   ctx.r4.u64 = puntos;
   sub_829C8170(ctx, base);
   return ctx.r3.s32;
@@ -243,11 +245,14 @@ void EntregaMision(PPCContext& ctx, uint8_t* base, uint32_t peticion, uint32_t r
 }  // namespace
 
 void CrewIntroduccion(const PPCContext& ctx, uint8_t* base);  // paquetes.cpp
+void crew_retos_cuadro(PPCContext& ctx, uint8_t* base);  // retos.cpp
+int crew_retos_puntos();
 extern "C" REX_FUNC(__imp__sub_82475FF0);  // la mision, cada cuadro; +0x568 fase
 #if !defined(_WIN32)
 extern "C" REX_FUNC(sub_82475FF0) {
   __imp__sub_82475FF0(ctx, base);
   CrewIntroduccion(ctx, base);
+  crew_retos_cuadro(ctx, base);
 }
 #else
 // Pruebas en el PC: con un archivo "gana" que lleve los puntos, la mision en marcha acaba ganada con ellos
@@ -256,25 +261,44 @@ extern "C" REX_FUNC(sub_82D62778);          // entidad, a que otra, 0 y con que 
 // Con un archivo "llega" que lleve las direcciones del jugador y de otra entidad (la meta), salta alli, como en el paso TeleportEntity.
 // En una mision o conduciendo sin mision (libre.cpp)
 void crew_prueba_llega(PPCContext& ctx, uint8_t* base) {
+  static uint32_t jugador = 0, meta = 0;
+  static float a[3];  // con tres numeros detras, a ese sitio; y se le vuelve a llevar unas cuantas veces, hasta que el suelo este cargado
+  static int leidos = 0, quedan = 0;
   if (FILE* x = std::fopen("llega", "rb")) {
-    uint32_t jugador = 0, meta = 0;
-    const bool vale = std::fscanf(x, "%x %x", &jugador, &meta) == 2;
+    int veces = 10;
+    leidos = std::min(5, std::fscanf(x, "%x %x %f %f %f %d", &jugador, &meta, a, a + 1, a + 2, &veces));
     std::fclose(x);
     std::remove("llega");
-    REXLOG_INFO("[piezas] prueba: el jugador {:08X} salta a {:08X}", jugador, meta);
-    if (vale) {
-      const PPCContext antes = ctx;
-      ctx.r3.u64 = jugador, ctx.r4.u64 = meta, ctx.r6.u64 = 0, ctx.f1.f64 = 10;
-      sub_82D62778(ctx, base);
-      ctx = antes;
-    }
+    quedan = leidos == 5 ? veces : leidos >= 2 ? 1 : 0;
+    REXLOG_INFO("[piezas] prueba: el jugador {:08X} salta a {:08X} ({:.0f} {:.0f} {:.0f})", jugador, meta, a[0], a[1], a[2]);
   }
+  if (!quedan) return;
+  --quedan;
+  const PPCContext antes = ctx;
+  if (leidos == 5) {  // la meta: una copia del jugador, con otro sitio
+    meta = (ctx.r1.u32 - 0x2000) & ~15u;
+    for (uint32_t o = 0; o < 0x300; o += 4) REX_STORE_U32(meta + o, REX_LOAD_U32(jugador + o));
+    const auto real = [&](uint32_t o) { return std::bit_cast<float>(REX_LOAD_U32(o)); };
+    const float v[3] = {real(meta + 0x1F4), real(meta + 0x1F8), real(meta + 0x1FC)};
+    int sitios = 0;
+    for (uint32_t o = meta + 0x180; o < meta + 0x260; o += 4) {
+      if (!(std::abs(real(o) - v[0]) < 5) || !(std::abs(real(o + 4) - v[1]) < 5) || !(std::abs(real(o + 8) - v[2]) < 5)) continue;
+      for (int i = 0; i < 3; ++i) REX_STORE_U32(o + 4 * i, std::bit_cast<uint32_t>(a[i]));
+      ++sitios, o += 8;
+    }
+    REXLOG_INFO("[piezas] prueba: de {:.0f} {:.0f} {:.0f}, {} sitios", v[0], v[1], v[2], sitios);
+    ctx.r1.u64 = meta - 0x400;
+  }
+  ctx.r3.u64 = jugador, ctx.r4.u64 = meta, ctx.r6.u64 = 0, ctx.f1.f64 = 10;
+  sub_82D62778(ctx, base);
+  ctx = antes;
 }
 static uint32_t g_puntos_prueba = 0;
 extern "C" REX_FUNC(sub_82475FF0) {
   const uint32_t mision = ctx.r3.u32;
   __imp__sub_82475FF0(ctx, base);
   CrewIntroduccion(ctx, base);
+  crew_retos_cuadro(ctx, base);
   static uint32_t vez = 0, antes_fase = 0;
   const uint32_t fase = REX_LOAD_U32(mision + 0x568);
   if (fase != antes_fase) REXLOG_INFO("[piezas] prueba: mision {:08X} fase {:X} -> {:X}, marcas {:08X}", mision, antes_fase, fase, REX_LOAD_U32(mision + 0x59C));
@@ -295,9 +319,33 @@ extern "C" REX_FUNC(sub_82475FF0) {
 }
 #endif
 
+#if defined(_WIN32)
+// Pruebas: por donde va la preparacion de una mision (+0x26C, de 0 a 0x17)
+extern "C" REX_FUNC(__imp__sub_82E343E0);
+extern "C" REX_FUNC(sub_82E343E0) {
+  const uint32_t yo = ctx.r3.u32;
+  __imp__sub_82E343E0(ctx, base);
+  REXLOG_INFO("[piezas] prueba: preparar {:08X} empieza, paso {}, mision {:08X}, meta {:08X}{:08X}", yo, REX_LOAD_U32(yo + 0x26C), REX_LOAD_U32(yo + 0x290), REX_LOAD_U32(yo + 0x278), REX_LOAD_U32(yo + 0x27C));
+}
+extern "C" REX_FUNC(__imp__sub_82E33108);
+extern "C" REX_FUNC(sub_82E33108) {
+  const uint32_t yo = ctx.r3.u32;
+  REXLOG_INFO("[piezas] prueba: preparar {:08X} acaba en el paso {}", yo, REX_LOAD_U32(yo + 0x26C));
+  __imp__sub_82E33108(ctx, base);
+}
+extern "C" REX_FUNC(__imp__sub_82E35778);
+extern "C" REX_FUNC(sub_82E35778) {
+  const uint32_t yo = ctx.r3.u32, a = REX_LOAD_U32(yo + 0x26C);
+  __imp__sub_82E35778(ctx, base);
+  if (const uint32_t b = REX_LOAD_U32(yo + 0x26C); a != b) REXLOG_INFO("[piezas] prueba: preparar {:08X} paso {} -> {}", yo, a, b);
+}
+#endif
+
 // Lo que contesta cada servicio local (parches.py): r4 -> la peticion en marcha
 extern "C" REX_FUNC(sub_834756C0) {
   const uint32_t marcha = ctx.r4.u32;
+  if (const int puntos = crew_retos_puntos(); puntos >= 0)
+    if (const uint32_t p = REX_LOAD_U32(marcha + 0x88), r = REX_LOAD_U32(marcha + 0x8C); p && r && REX_LOAD_U32(r) == kRespuestaMision) REX_STORE_U32(p + 0x38, uint32_t(puntos));
 #if defined(_WIN32)
   if (const uint32_t p = REX_LOAD_U32(marcha + 0x88), r = REX_LOAD_U32(marcha + 0x8C); g_puntos_prueba && p && r && REX_LOAD_U32(r) == kRespuestaMision) {
     REX_STORE_U32(p + 0x38, std::exchange(g_puntos_prueba, 0u));

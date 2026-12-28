@@ -22,9 +22,25 @@ CLASES={
  ('hkpConvexTranslateShape',):(80,48,{8:0x00040000},F(12,24,1)+F(32,64,4),{48:24}),
  ('hkpBoxShape',):(64,48,{8:0x00040000},F(12,24,1)+F(32,48,4),{}),
  ('hkpConvexVerticesShape',):(128,112,{8:0x00040000},F(12,24,1)+F(32,48,8)+F(68,88,3)+F(88,112,2),{80:64,104:84}),
+ ('hkpCapsuleShape',):(80,64,{8:0x00040000},F(12,24,1)+F(16,32,1)+F(32,48,8),{}),
+ ('hkpMoppBvTreeShape',):(112,64,{8:0x00040000},F(12,24,1),{40:20,88:52}),
+ ('hkpMoppCode',):(64,48,{},F(16,16,4)+F(36,40,2),{32:32}),                                                        # +44: un byte (48 en PC)
+ ('hkpStorageExtendedMeshShape',):(352,272,{8:0x00040000},F(12,24,1)+F(124,172,5)+F(144,192,8)+F(180,232,1)+F(228,296,1),{}),
+ ('hkpStorageExtendedMeshShapeMeshSubpartStorage',):(144,112,{},[],{}),
+ ('hkpStorageExtendedMeshShapeShapeSubpartStorage',):(64,48,{},[],{}),
  ('hkpCylinderShape',):(112,96,{8:0x00040000,24:0x3f4ccccd},F(12,24,1)+F(20,40,1)+F(32,48,16),{}),
 }
-MATRIZ={('hkpPhysicsData',24):(8,4),('hkpPhysicsSystem',16):(8,4),('hkpPhysicsSystem',32):(8,4),('hkpListShape',48):(32,16)}   # tablas de punteros
+# hkArray (puntero, cuantos, capacidad): 16 bytes en PC y 12 en 360
+LISTAS={('hkpStorageExtendedMeshShape',):[(240,184),(256,196),(272,208),(320,240),(336,252)],
+ ('hkpStorageExtendedMeshShapeMeshSubpartStorage',):[(16+16*i,8+12*i) for i in range(8)],('hkpStorageExtendedMeshShapeShapeSubpartStorage',):[(16+16*i,8+12*i) for i in range(3)]}
+def malla(x,p,y,o):                                        # una TrianglesSubpart (144 -> 112)
+    for a,b in((0,0),(64,36)): y[o+b:o+b+4]=x[p+a:p+a+2][::-1]+x[p+a+2:p+a+4][::-1]
+    for a,b in((24,16),(32,20),(48,28),(68,40),*((124+4*i,92+4*i) for i in range(5))): y[o+b:o+b+4]=x[p+a:p+a+4][::-1]
+    y[o+44:o+48]=x[p+72:p+74][::-1]+x[p+74:p+76]
+def formas(x,p,y,o):                                       # una ShapesSubpart (80 -> 64)
+    y[o:o+4]=x[p:p+2][::-1]+x[p+2:p+4][::-1]
+    for a,b in((40,24),(44,28),*((48+4*i,32+4*i) for i in range(8))): y[o+b:o+b+4]=x[p+a:p+a+4][::-1]
+MATRIZ={('hkpPhysicsData',24):(8,4),('hkpPhysicsSystem',16):(8,4),('hkpPhysicsSystem',32):(8,4),('hkpListShape',48):(32,16),('hkpStorageExtendedMeshShape',320):(8,4),('hkpStorageExtendedMeshShape',336):(8,4),('hkpStorageExtendedMeshShape',256,32):(8,4)}   # tablas de punteros
 def bloques(A):
     r=sorted([(o,c) for o,c in A['obj']]+[(t,s) for s,t in A['loc']],key=lambda x:x[0]); ini=[x[0] for x in r]+[len(A['d'])]; s=[]
     for i,(o,c) in enumerate(r):
@@ -33,7 +49,9 @@ def bloques(A):
         s.append((o,ini[i+1],k))
     return s
 al=lambda n:(n+15)&~15
-def convierte(a):
+# superficies (campo 12 de cada forma) que conoce la 360; las que PC anadio despues (rampas del Monster y demas) pasan a la corriente
+SUPERFICIES={0,1,2,5,12,13,*range(110,112),*range(120,136),140,*range(142,145),155,156,157,164,170,174,176,210}; CAMBIA_SUP={112:110,134:130,165:164}
+def convierte(a,mundo=False):
     A=lee(a); d=A['d']; B=bloques(A); sal=bytearray(); nuevo={}; mapa=[]
     for i,j,k in B:
         x=d[i:j]; nuevo[i]=len(sal)
@@ -43,6 +61,14 @@ def convierte(a):
             for o,s in cop: y[o:o+4]=x[s:s+4][::-1]
             if k==('hkpRigidBody',):                        # campos de un byte: tipo de movimiento (3 suelto, 5 fijo), calidad...
                 y[40:44]=x[72:76]; y[412:416]=x[540:544]; y[232:236]=x[352:353]+b'\x0f\xc0\0'; y[404:408]=b'\0\0\x3d'+(b'\x4c' if x[352]==5 else b'\x4d')
+            if k in LISTAS:
+                pt=dict(LISTAS[k])
+                for s,o in LISTAS[k]:
+                    for z in(4,8): y[o+z:o+z+4]=x[s+4+z:s+8+z][::-1]
+            if mundo and k[0].endswith('Shape') and k[0] not in('hkpListShape','hkpStorageExtendedMeshShape'):
+                v,=struct.unpack_from('>I',y,12); struct.pack_into('>I',y,12,v if v in SUPERFICIES or v>255 else CAMBIA_SUP.get(v,0))
+            if k==('hkpMoppCode',): y[44]=x[48]
+            if k==('hkpStorageExtendedMeshShape',): y[20:24]=x[40:44]; y[220:224]=x[288:292]; malla(x,48,y,32)
             f=lambda s,pt=pt:pt[s]
         elif k==('hkRootLevelContainer',0): n=len(x)//24; y=bytearray(12*n); f=lambda s:s//2
         elif k in MATRIZ:
@@ -51,6 +77,15 @@ def convierte(a):
             y=bytearray()
             for q in range(0,len(x)//16*16,16): c,z,v=struct.unpack_from('<IIi',x,q); y+=struct.pack('>IIq',c,z,v)
             f=None
+        elif k==('hkpStorageExtendedMeshShape',240):
+            n=len(x)//144; y=bytearray(112*n); f=None
+            for q in range(n): malla(x,144*q,y,112*q)
+        elif k==('hkpStorageExtendedMeshShape',256):
+            n=len(x)//80; y=bytearray(64*n); f=lambda s:s//80*64+{32:20}[s%80]
+            for q in range(n): formas(x,80*q,y,64*q)
+        elif k==('hkpStorageExtendedMeshShape',272): y=b''.join(x[q:q+2][::-1] for q in range(0,len(x),2)); f=None      # medias
+        elif k==('hkpMoppCode',32): y=x; f=None
+        elif k in(('hkpStorageExtendedMeshShapeMeshSubpartStorage',16),('hkpStorageExtendedMeshShapeMeshSubpartStorage',64)): y=b''.join(x[q:q+4][::-1] for q in range(0,len(x),4)); f=None
         elif k[0]=='hkpConvexVerticesShape': y=b''.join(x[q:q+4][::-1] for q in range(0,len(x),4)); f=None
         elif k[0] in('hkRootLevelContainer','hkpPhysicsSystem','hkpRigidBody'): n=x.index(b'\0')+1; y=x[:n]+bytes(al(len(sal)+n)-len(sal)-n); f=None       # texto
         else: raise ValueError('bloque sin convertir '+repr(k))

@@ -72,14 +72,47 @@ def verde(v):
     c0,c1=hi<<5|0xF800,lo<<5|0xF800; ix=sum(i[...,k].astype(np.int64)<<(2*k) for k in range(16))
     return np.stack([c0&255,c0>>8,c1&255,c1>>8]+[ix>>(8*k)&255 for k in range(4)],-1).astype(np.uint8)
 def nm(b): return np.concatenate([b[...,0:8],verde(bc4(b[...,8:16]))],-1)      # ATI2 (x,y) -> DXT5 (alfa=x, verde=y)
+def alfa(v):
+    """valores (...,16) de 0 a 255 -> bloque de transparencia de DXT5"""
+    a,b=v.max(-1),v.min(-1); a,b=np.round(a).astype(np.int64),np.round(b).astype(np.int64); p=np.stack([a,b]+[((7-k)*a+k*b)/7 for k in range(1,7)],-1); i=np.abs(v[...,None]-p[...,None,:]).argmin(-1); i[a==b]=0
+    x=sum(i[...,k].astype(np.int64)<<(3*k) for k in range(16)); return np.stack([a,b]+[x>>(8*k)&255 for k in range(6)],-1).astype(np.uint8)
+def tinta(c):
+    """colores (...,16,3) de 0 a 255 -> bloque de color de cuatro tonos, entre los dos extremos del eje en el que mas cambian"""
+    m=c.mean(-2,keepdims=True); d=c-m; cov=np.einsum('...ki,...kj->...ij',d,d); eje=np.linalg.eigh(cov)[1][...,-1]; t=np.einsum('...ki,...i->...k',d,eje)
+    q=lambda x:(lambda y:(y[...,0]*31/255+.5).astype(np.int64)<<11|(y[...,1]*63/255+.5).astype(np.int64)<<5|(y[...,2]*31/255+.5).astype(np.int64))(np.clip(m[...,0,:]+x[...,None]*eje,0,255))
+    c0,c1=q(t.max(-1)),q(t.min(-1)); c0,c1=np.maximum(c0,c1),np.minimum(c0,c1); f=lambda c:np.stack([(c>>11&31)*255/31,(c>>5&63)*255/63,(c&31)*255/31],-1); A,B=f(c0),f(c1)
+    p=np.stack([A,B,(2*A+B)/3,(A+2*B)/3],-2); i=((c[...,:,None,:]-p[...,None,:,:])**2).sum(-1).argmin(-1); i[c0==c1]=0; x=sum(i[...,k].astype(np.int64)<<(2*k) for k in range(16))
+    return np.stack([c0&255,c0>>8,c1&255,c1>>8]+[x>>(8*k)&255 for k in range(4)],-1).astype(np.uint8)
+def sueltos(a):
+    """los formatos raros de PC, a DXT5: DXT3 y 32 bits sin comprimir"""
+    n,=struct.unpack_from('<I',a,8); h,w=struct.unpack_from('<2I',a,n+12); m=max(struct.unpack_from('<I',a,n+28)[0],1); cc=a[n+84:n+88]; p=n+128; s=[]
+    bits,*mas=struct.unpack_from('<5I',a,n+88)
+    if cc!=b'DXT3' and (bits!=32 or sorted(mas[:3])!=[0xff,0xff00,0xff0000]): return None
+    for k in range(m):
+        x,y=max(w>>k,1),max(h>>k,1); bw,bh=(x+3)//4,(y+3)//4
+        if cc==b'DXT3':
+            b=np.frombuffer(a,np.uint8,bw*bh*16,p).reshape(bh,bw,16); p+=b.size; v=np.stack([b[...,j//2]>>(4*(j&1))&15 for j in range(16)],-1)*17.; s.append(np.concatenate([alfa(v),b[...,8:]],-1))
+        else:
+            v=np.frombuffer(a,'<u4',x*y,p).reshape(y,x); p+=4*x*y; v=np.pad(v,((0,bh*4-y),(0,bw*4-x)),'edge'); d=lambda q:(v&q).astype(np.float64)/(q&-q) if q else np.full(v.shape,255.)
+            v=np.stack([d(q) for q in mas],-1).reshape(bh,4,bw,4,4).transpose(0,2,1,3,4).reshape(bh,bw,16,4); s.append(np.concatenate([alfa(v[...,3]),tinta(v[...,:3])],-1))
+    return s
 def xbt(a,quita=2):
     w,h,cc,s=leepc(a); n,=struct.unpack_from('<I',a,8)
+    if s is None: s=sueltos(a)
     if s is None: raise ValueError('formato sin convertir '+repr(cc))
     q=min(quita,len(s)-1); s=s[q:]; w,h=max(w>>q,1),max(h>>q,1)
     if cc=='ATI2': s=[nm(b) for b in s]
     bb=8 if cc=='DXT1' else 16; f=18 if cc=='DXT1' else 20
     c=a[:4][::-1] if a[:4]==b'TBX\0' else a[:4]
     return b'\0XBT'+struct.pack('>3I',0x0f,0x28,4)+b''.join(a[i:i+4][::-1] for i in range(16,32,4))+a[32:n]+cabecera(w,h,len(s),f,bb)+mosaico(s,w,h,bb)
+def goma(b,brillo=40/255):
+    """la sombra de una goma de PC (_ao, gris) -> la textura _s de las de 360: rojo y azul la sombra, verde el brillo. Sin esto la goma refleja como un espejo"""
+    w,h,f,s=lee360(b); assert f==18; r=[]
+    for m in s:
+        m=m.astype(np.int64); c=[m[...,0]|m[...,1]<<8,m[...,2]|m[...,3]<<8]; i=sum(m[...,4+k]<<(8*k) for k in range(4)); g=c[0]>c[1]
+        d=[x&0xF81F|np.round((x>>5&63)*brillo).astype(np.int64)<<5 for x in c]; i=np.where(g&(d[0]<=d[1]),0,i)
+        r.append(np.stack([d[0]&255,d[0]>>8,d[1]&255,d[1]>>8]+[i>>(8*k)&255 for k in range(4)],-1).astype(np.uint8))
+    return b[:92]+mosaico(r,w,h,8)
 if __name__=='__main__':
     sys.path.insert(0,'herramientas')
     from pc_coches import depc,dex

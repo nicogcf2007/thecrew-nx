@@ -51,11 +51,12 @@ Done and checked on the PC; on the console only where it says so:
   - `thecrew_misiones_dlc`: 16 faction missions on the map. All of them start, pay and go back to free driving, but they were won with a
     test shortcut: none has been raced to the end yet.
   - `thecrew_coches_extra = "2523014"`: a giant mining truck that is complete on the discs and was never sold. It comes with the packs.
-  - Wild Run is not on the 360 discs: no motorbikes, no cars and no events (but see the next point).
-- **Wild Run cars, and a motorbike, from your own PC copy** ([docs/WILDRUN.md](docs/WILDRUN.md)). The 360 version never got them. New tools
-  convert models, textures, materials, collisions and database records of a PC copy you own to the 360's formats: 12 cars, of which the
-  Mazda RX7 and the Nissan 240Z have been driven, and a Ducati Monster 1200 S. The game has no physics for two wheels, so the bike runs on
-  those of a very narrow car: it does not lean and has no rider. Only on the PC so far.
+  - Wild Run is not on the 360 discs (but see the next point).
+- **Wild Run, from your own PC copy** ([docs/WILDRUN.md](docs/WILDRUN.md)). The 360 version never got it. The tools convert the vehicles, missions
+  and map of a PC copy you own to the 360's formats: 105 vehicles (44 cars, 45 Monster, Drift and Drag versions and 16 motorbikes with their
+  riders), 371 missions and the arenas, ramps and tracks that the expansion put on the map. Seen on the PC build, where one car does not load
+  and 28 missions have been tried; on a console, only the Ducati so far. The game has no physics for two wheels, so the bikes run
+  on those of a very narrow car.
 - **Faction missions pay without servers** (`thecrew_misiones_faccion`, on). Their result went to a server that no longer exists: no reward,
   no medal and no way back to free driving. One reached its normal ending, with test jumps to lose the police. The final screen of every mission now shows
   the money and the experience instead of zeros.
@@ -249,9 +250,10 @@ ninguna se ha corrido entera todavía) y un camión minero gigante que nunca se 
 se descarga nada y aquí no hay archivos del juego: solo funciona con lo que traen tus discos. Wild Run no está en los de 360. Además, las
 misiones de facción dan su premio sin servidores.
 
-**Coches de Wild Run y una moto, sacados de tu copia de PC** ([docs/WILDRUN.md](docs/WILDRUN.md)), de momento solo en el PC: la versión de 360
-nunca los tuvo. Hay 12 coches convertidos (conducidos, el Mazda RX7 y el Nissan 240Z) y una Ducati Monster 1200 S, que va sobre la física de
-un coche muy estrecho: no se inclina ni lleva piloto.
+**Wild Run, sacado de tu copia de PC** ([docs/WILDRUN.md](docs/WILDRUN.md)): la versión de 360 nunca lo tuvo. Son 105 vehículos (44 coches, 45
+versiones Monster, Drift y Drag y 16 motos con su piloto), 371 misiones y las arenas, rampas y pistas que la expansión puso en el mapa.
+Comprobado en el PC, donde un coche no carga y se han probado 28 misiones; en la consola, de momento, solo la Ducati. Las motos van
+sobre la física de un coche muy estrecho.
 
 **Lo último, comprobado solo en el PC:** la barra y el panel del stick derecho se abren y se cierran sin tirones, con sus tres pestañas
 sin repetir y una foto donde antes solo había un círculo de carga; la primera persona se queda quieta a cualquier velocidad y sube mucho

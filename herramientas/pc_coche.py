@@ -18,6 +18,18 @@ def tabla(cache='herramientas/.materiales-360.pkl'):
         for m in rmtl(b,'>') if b else ():
             if m not in vis and N.clave(m) in en360: vis.add(m); d=dex(m); d and M.aprende(t,d)
     pickle.dump(t,open(cache,'wb')); return t
+def tabla_mundo(cache='herramientas/.materiales-mundo.pkl'):
+    """la de los coches y ademas las plantillas de los materiales del decorado de la 360"""
+    if os.path.exists(cache): return pickle.load(open(cache,'rb'))
+    from pc_coches import X; from fat_cambia import indice
+    t={}
+    for w in X:
+        if re.search('voices|sounds|video|tutorial|localization|vehicles|_db',w): continue
+        for h,v in indice(w)[1].items():
+            if v[2]>4000 or v[1] and v[1]>4000: continue
+            b=lee(w,int(h,16))
+            if b and b[:4]==b'\0MAT' and t.get(M.plantilla(b),(0,))[0]<400: M.aprende(t,b)
+    t.update(tabla()); pickle.dump(t,open(cache,'wb')); return t
 def rutas(coche):
     """archivos de un coche de PC cuyos nombres no estan en la 360: se prueban los finales de ruta de los demas coches"""
     f=set(); m0=coche.split('\\')[1]; base='graphics\\vehicles\\'+coche+'\\'; r=set()
@@ -30,9 +42,9 @@ def coche(ruta):
 def saca(q):
     """archivo de PC por su nombre o por su numero"""
     c=q if isinstance(q,int) else N.clave(q); return lee(D+pc[c][0]+'.fat',c) if c in pc else None
-def convierte(archivos):
+def convierte(archivos,mundo=False):
     """archivos: {nombre en la 360: nombre o numero en PC}. Devuelve {'HASH16': (nombre, bytes)} con lo que la 360 no tiene, y los avisos"""
-    s={}; av=[]; mt=collections.OrderedDict(); tx=collections.OrderedDict(); t=tabla(); falta=lambda n:N.clave(n) not in en360
+    s={}; av=[]; mt=collections.OrderedDict(); tx=collections.OrderedDict(); t=tabla_mundo() if mundo else tabla(); falta=lambda n:N.clave(n) not in en360
     def pon(n,f):
         try: s['%016X'%N.clave(n)]=(n,f())
         except Exception as e: av.append('%s: %s %s'%(n,type(e).__name__,e))
@@ -41,7 +53,7 @@ def convierte(archivos):
         if n.endswith('.xbg'):
             for m in rmtl(a): mt[m]=1
             if falta(n): pon(n,lambda:G.xbg(a,n))
-        elif n.endswith('.hkx') and falta(n): pon(n,lambda:H.convierte(a))
+        elif n.endswith('.hkx') and falta(n): pon(n,lambda:H.convierte(a,mundo))
         elif n.endswith('.xbt'): tx[n]=archivos[n]
         elif n.endswith('.bac') and falta(n): pon(n,lambda:a)
     for m in mt:

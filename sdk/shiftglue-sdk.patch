@@ -25,6 +25,49 @@ index b9fe2dc..bad4def 100644
    MemoryReader memoryReader_;
  
    // Notify all PENDING functions that a new function was added
+diff --git a/include/rex/filesystem/deferred_save.h b/include/rex/filesystem/deferred_save.h
+new file mode 100644
+index 0000000..b7c16d4
+--- /dev/null
++++ b/include/rex/filesystem/deferred_save.h
+@@ -0,0 +1,37 @@
++/**
++ * the-crew-nx: saved games written to the disk by a background thread.
++ *
++ * The Crew rewrites its whole save (650 KB) from its main thread every time a skill starts or ends: on the Switch the game
++ * stood still for 260 to 1,000 ms while the SD card took it. Here those files live in RAM: the game reads and writes the
++ * copy, and a low priority thread takes it to the disk afterwards. The new contents go to "<name>.new", which only then
++ * takes the place of the old file, so a power cut in the middle leaves the previous save, never half of one.
++ */
++#pragma once
++
++#include <cstdint>
++#include <filesystem>
++#include <memory>
++#include <string>
++
++#include <rex/filesystem.h>
++
++namespace rex::filesystem::deferred_save {
++
++// Files of writable host folders whose name ends in `suffix` ("": none, the default). Before mounting them.
++void Enable(const std::string& suffix);
++bool Handles(const std::filesystem::path& host_path);
++
++// Finishes what an interrupted write left in this folder and the ones inside. Before listing it.
++void Recover(const std::filesystem::path& folder);
++
++// What the game must see, which the disk may not have yet. False: ask the disk.
++bool Look(const std::filesystem::path& host_path, bool* exists, uint64_t* size);
++
++std::unique_ptr<FileHandle> Open(const std::filesystem::path& host_path, bool writes);
++void Create(const std::filesystem::path& host_path);  // empty, or empties the one there is
++void Remove(const std::filesystem::path& host_path);
++
++// Writes at once what is pending and waits for it. False: not everything reached the disk in that time.
++bool Finish(uint32_t milliseconds);
++
++}  // namespace rex::filesystem::deferred_save
 diff --git a/include/rex/filesystem/devices/host_path_file.h b/include/rex/filesystem/devices/host_path_file.h
 index 26b28a7..f95cb50 100644
 --- a/include/rex/filesystem/devices/host_path_file.h
@@ -991,10 +1034,18 @@ index 205e19c..e2a68d2 100644
  unsigned RexSwitchAppCoreMask(void);
  bool RexSwitchMoveCurrentThreadToSystemCore(int priority);  /* priority -1: unchanged. False without a system core */
 diff --git a/src/filesystem/CMakeLists.txt b/src/filesystem/CMakeLists.txt
-index 9385f6c..1b1dd7f 100644
+index 9385f6c..9f83c9a 100644
 --- a/src/filesystem/CMakeLists.txt
 +++ b/src/filesystem/CMakeLists.txt
-@@ -15,6 +15,7 @@ add_library(rexfilesystem OBJECT
+@@ -2,6 +2,7 @@ add_library(rexfilesystem OBJECT
+     device.cpp
+     entry.cpp
+     virtual_file_system.cpp
++    devices/deferred_save.cpp
+     devices/disc_image_device.cpp
+     devices/disc_image_entry.cpp
+     devices/disc_image_file.cpp
+@@ -15,6 +16,7 @@ add_library(rexfilesystem OBJECT
      devices/null_file.cpp
      devices/pack_device.cpp
      devices/pack_storage_switch.cpp
@@ -1002,8 +1053,471 @@ index 9385f6c..1b1dd7f 100644
      devices/startup_trace.cpp
      devices/stfs_container_device.cpp
      devices/stfs_container_entry.cpp
+diff --git a/src/filesystem/devices/deferred_save.cpp b/src/filesystem/devices/deferred_save.cpp
+new file mode 100644
+index 0000000..7c50e91
+--- /dev/null
++++ b/src/filesystem/devices/deferred_save.cpp
+@@ -0,0 +1,320 @@
++#include <rex/filesystem/deferred_save.h>
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include <rex/logging.h>
++#include <rex/platform.h>
++#include <rex/string.h>
++
++#if REX_PLATFORM_SWITCH
++extern "C" void RexSwitchSetCurrentThreadPriority(int priority);
++#endif
++
++namespace rex::filesystem::deferred_save {
++namespace {
++using Clock = std::chrono::steady_clock;
++constexpr auto kQuiet = std::chrono::milliseconds(150);       // the game deletes, creates and writes: only the end counts
++constexpr auto kGone = std::chrono::milliseconds(2000);       // deleted and not created again: it was meant
++constexpr auto kForgotten = std::chrono::milliseconds(3000);  // still open after this long: written all the same
++constexpr auto kRetry = std::chrono::milliseconds(5000);
++constexpr size_t kPiece = 64 * 1024;  // so that the game's reads get their turn at the card
++constexpr const char* kNew = ".new";
++
++struct Saved {
++  std::filesystem::path path;
++  std::vector<uint8_t> data;
++  bool exists = false;
++  int handles = 0;  // of those that can write
++  uint64_t version = 0, written = 0;
++  Clock::time_point changed{}, not_before{};
++};
++
++struct State {
++  std::mutex lock;
++  std::condition_variable wake, done;
++  std::string suffix;
++  std::map<std::filesystem::path, std::shared_ptr<Saved>> files;
++  bool started = false, hurry = false;
++};
++
++State& G() {
++  static State* s = new State();  // the thread outlives static destruction
++  return *s;
++}
++
++std::filesystem::path NewPath(const std::filesystem::path& path) {
++  auto p = path;
++  p += kNew;
++  return p;
++}
++
++bool ReadAll(const std::filesystem::path& path, std::vector<uint8_t>* out) {
++  std::error_code ec;
++  const auto size = std::filesystem::file_size(path, ec);
++  if (ec) return false;
++  auto handle = FileHandle::OpenExisting(path, FileAccess::kGenericRead);
++  if (!handle) return false;
++  out->resize(size_t(size));
++  size_t at = 0;
++  while (at < out->size()) {
++    size_t n = 0;
++    if (!handle->Read(at, out->data() + at, out->size() - at, &n) || !n) return false;
++    at += n;
++  }
++  return true;
++}
++
++// The new file takes the old one's place. Horizon does not rename over a file that exists.
++bool Replace(const std::filesystem::path& from, const std::filesystem::path& to) {
++  std::error_code ec;
++#if !REX_PLATFORM_SWITCH
++  std::filesystem::rename(from, to, ec);
++  if (!ec) return true;
++#endif
++  std::filesystem::remove(to, ec);
++  std::filesystem::rename(from, to, ec);
++  return !ec;
++}
++
++bool WriteAll(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
++  const auto fresh = NewPath(path);
++  FILE* const f = OpenFile(fresh, "wb");
++  if (!f) return false;
++  fclose(f);
++  auto handle = FileHandle::OpenExisting(fresh, FileAccess::kGenericRead | FileAccess::kGenericWrite);
++  if (!handle || !handle->SetLength(data.size())) return false;
++  for (size_t at = 0; at < data.size();) {
++    size_t n = 0;
++    if (!handle->Write(at, data.data() + at, std::min(kPiece, data.size() - at), &n) || !n) return false;
++    at += n;
++    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++  }
++  handle->Flush();
++  handle.reset();
++  return Replace(fresh, path);
++}
++
++void Loop() {
++  State& g = G();
++#if REX_PLATFORM_SWITCH
++  RexSwitchSetCurrentThreadPriority(58);
++#endif
++  std::unique_lock<std::mutex> l(g.lock);
++  for (;;) {
++    const auto now = Clock::now();
++    auto next = Clock::time_point::max();
++    std::shared_ptr<Saved> todo;
++    for (auto& [path, f] : g.files) {
++      if (f->version == f->written) continue;
++      auto when = f->changed + (f->handles ? kForgotten : f->exists ? kQuiet : kGone);
++      if (g.hurry) {
++        if (f->handles) continue;  // the game was stopped halfway through this save: the one on the disk is whole
++        when = now;
++      }
++      when = std::max(when, f->not_before);
++      if (when <= now) {
++        todo = f;
++        break;
++      }
++      next = std::min(next, when);
++    }
++    if (!todo) {
++      if (next == Clock::time_point::max()) {
++        g.wake.wait(l);
++      } else {
++        g.wake.wait_until(l, next);
++      }
++      continue;
++    }
++    const uint64_t version = todo->version;
++    const bool exists = todo->exists;
++    const std::vector<uint8_t> data = exists ? todo->data : std::vector<uint8_t>();
++    l.unlock();
++    bool good;
++    if (exists) {
++      good = WriteAll(todo->path, data);
++    } else {
++      std::error_code ec;
++      std::filesystem::remove(todo->path, ec);
++      good = !ec;
++    }
++    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - now).count();
++    if (good) {
++      REXFS_INFO("[save] '{}' {} in {:.0f} ms, in the background", rex::path_to_utf8(todo->path.filename()),
++                 exists ? std::to_string(data.size()) + " bytes" : std::string("deleted"), ms);
++    } else {
++      REXFS_ERROR("[save] '{}' could NOT be written ({} bytes, {:.0f} ms); trying again", rex::path_to_utf8(todo->path),
++                  data.size(), ms);
++    }
++    l.lock();
++    if (good) {
++      todo->written = version;
++    } else {
++      todo->not_before = Clock::now() + kRetry;
++    }
++    g.done.notify_all();
++  }
++}
++
++// With the lock held
++void Changed(State& g, Saved& f) {
++  ++f.version;
++  f.changed = Clock::now();
++  if (!g.started) {
++    g.started = true;
++    new std::thread(Loop);  // leaked on purpose: on the Switch detach() throws
++  }
++  g.wake.notify_all();
++}
++
++// With the lock held. The first time it brings the file from the disk.
++std::shared_ptr<Saved> Find(State& g, const std::filesystem::path& path) {
++  auto& f = g.files[path.lexically_normal()];
++  if (!f) {
++    f = std::make_shared<Saved>();
++    f->path = path.lexically_normal();
++    f->exists = ReadAll(f->path, &f->data);
++    if (!f->exists) f->data.clear();
++  }
++  return f;
++}
++
++class SavedHandle : public FileHandle {
++ public:
++  SavedHandle(std::shared_ptr<Saved> f, bool writes) : FileHandle(f->path), f_(std::move(f)), writes_(writes) {
++    f_->handles += writes_;
++  }
++  ~SavedHandle() override {
++    State& g = G();
++    const std::lock_guard<std::mutex> l(g.lock);
++    f_->handles -= writes_;
++    g.wake.notify_all();
++  }
++  bool Read(size_t at, void* buffer, size_t length, size_t* out) override {
++    const std::lock_guard<std::mutex> l(G().lock);
++    const size_t n = at < f_->data.size() ? std::min(length, f_->data.size() - at) : 0;
++    if (n) std::memcpy(buffer, f_->data.data() + at, n);
++    *out = n;
++    return true;
++  }
++  bool Write(size_t at, const void* buffer, size_t length, size_t* out) override {
++    State& g = G();
++    const std::lock_guard<std::mutex> l(g.lock);
++    if (f_->data.size() < at + length) f_->data.resize(at + length);
++    if (length) std::memcpy(f_->data.data() + at, buffer, length);
++    *out = length;
++    Changed(g, *f_);
++    return true;
++  }
++  bool SetLength(size_t length) override {
++    State& g = G();
++    const std::lock_guard<std::mutex> l(g.lock);
++    if (f_->data.size() != length) {
++      f_->data.resize(length);
++      Changed(g, *f_);
++    }
++    return true;
++  }
++  void Flush() override {}
++
++ private:
++  std::shared_ptr<Saved> f_;
++  bool writes_;
++};
++}  // namespace
++
++void Enable(const std::string& suffix) { G().suffix = suffix; }
++
++bool Handles(const std::filesystem::path& host_path) {
++  const std::string& suffix = G().suffix;
++  if (suffix.empty()) return false;
++  const std::string name = rex::path_to_utf8(host_path.filename());
++  return name.size() >= suffix.size() &&
++         rex::string::utf8_equal_case(std::string_view(name).substr(name.size() - suffix.size()), suffix);
++}
++
++void Recover(const std::filesystem::path& folder) {
++  if (G().suffix.empty()) return;
++  std::vector<std::filesystem::path> left;
++  std::error_code ec;
++  for (std::filesystem::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
++    if (it->path().extension() == kNew && Handles(it->path().parent_path() / it->path().stem())) left.push_back(it->path());
++  }
++  for (const auto& fresh : left) {
++    const auto path = fresh.parent_path() / fresh.stem();
++    const std::string name = rex::path_to_utf8(path.filename());
++    if (std::filesystem::exists(path, ec)) {
++      // Cut while writing: the old one is whole
++      std::filesystem::remove(fresh, ec);
++      REXFS_WARN("[save] '{}': an unfinished write was discarded; the previous save stays", name);
++    } else {
++      // Cut between removing the old one and renaming: the new one is whole
++      std::filesystem::rename(fresh, path, ec);
++      REXFS_WARN("[save] '{}': recovered from an interrupted write ({})", name, ec ? ec.message() : "good");
++    }
++  }
++}
++
++bool Look(const std::filesystem::path& host_path, bool* exists, uint64_t* size) {
++  if (!Handles(host_path)) return false;
++  State& g = G();
++  const std::lock_guard<std::mutex> l(g.lock);
++  const auto it = g.files.find(host_path.lexically_normal());
++  if (it == g.files.end()) return false;
++  *exists = it->second->exists;
++  *size = it->second->data.size();
++  return true;
++}
++
++std::unique_ptr<FileHandle> Open(const std::filesystem::path& host_path, bool writes) {
++  State& g = G();
++  const std::lock_guard<std::mutex> l(g.lock);
++  auto f = Find(g, host_path);
++  if (!f->exists) return nullptr;
++  return std::make_unique<SavedHandle>(std::move(f), writes);
++}
++
++void Create(const std::filesystem::path& host_path) {
++  State& g = G();
++  const std::lock_guard<std::mutex> l(g.lock);
++  auto f = Find(g, host_path);
++  f->exists = true;
++  f->data.clear();
++  Changed(g, *f);
++}
++
++void Remove(const std::filesystem::path& host_path) {
++  State& g = G();
++  const std::lock_guard<std::mutex> l(g.lock);
++  auto f = Find(g, host_path);
++  if (!f->exists) return;
++  f->exists = false;
++  f->data.clear();
++  Changed(g, *f);
++}
++
++bool Finish(uint32_t milliseconds) {
++  if (G().suffix.empty()) return true;
++  State& g = G();
++  std::unique_lock<std::mutex> l(g.lock);
++  if (!g.started) return true;
++  g.hurry = true;
++  g.wake.notify_all();
++  const bool good = g.done.wait_for(l, std::chrono::milliseconds(milliseconds), [&g] {
++    return std::all_of(g.files.begin(), g.files.end(),
++                       [](const auto& f) { return f.second->handles || f.second->version == f.second->written; });
++  });
++  g.hurry = false;
++  g.wake.notify_all();
++  return good;
++}
++
++}  // namespace rex::filesystem::deferred_save
+diff --git a/src/filesystem/devices/host_path_device.cpp b/src/filesystem/devices/host_path_device.cpp
+index 63b78cf..b7b644e 100644
+--- a/src/filesystem/devices/host_path_device.cpp
++++ b/src/filesystem/devices/host_path_device.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <rex/cvar.h>
+ #include <rex/filesystem.h>
++#include <rex/filesystem/deferred_save.h>
+ #include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/logging.h>
+ #include <rex/math.h>
+@@ -67,6 +68,8 @@ bool HostPathDevice::Initialize() {
+     }
+   }
+ 
++  if (!read_only_) deferred_save::Recover(host_path_);
++
+   auto root_entry = new HostPathEntry(this, nullptr, "", host_path_);
+   root_entry->attributes_ = kFileAttributeDirectory;
+   root_entry_ = std::unique_ptr<Entry>(root_entry);
+@@ -185,6 +188,11 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
+       // the scan below.
+       const auto exact_path = current_entry->host_path() / rex::to_path(part);
+       rex::filesystem::FileInfo exact_info;
++      bool exists = false;
++      uint64_t saved_size = 0;
++      if (deferred_save::Look(exact_path, &exists, &saved_size) && !exists) {
++        return nullptr;  // deleted by the game, and the disk does not know yet
++      }
+       g_stats_in_sd.fetch_add(1, std::memory_order_relaxed);
+       if (rex::filesystem::GetInfo(exact_path, &exact_info)) {
+         auto* exact_child = HostPathEntry::Create(this, current_entry, exact_path, exact_info);
+diff --git a/src/filesystem/devices/host_path_entry.cpp b/src/filesystem/devices/host_path_entry.cpp
+index 65a2e9b..a6df31d 100644
+--- a/src/filesystem/devices/host_path_entry.cpp
++++ b/src/filesystem/devices/host_path_entry.cpp
+@@ -14,6 +14,7 @@
+ #include "startup_trace.h"
+ 
+ #include <rex/filesystem.h>
++#include <rex/filesystem/deferred_save.h>
+ #include <rex/filesystem/device.h>
+ #include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/logging.h>
+@@ -21,6 +22,8 @@
+ #include <rex/memory/mapped_memory.h>
+ #include <rex/string.h>
+ 
++#include <chrono>
++
+ namespace rex::filesystem {
+ 
+ HostPathEntry::HostPathEntry(Device* device, Entry* parent, const std::string_view path,
+@@ -76,6 +79,15 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
+     return X_STATUS_SUCCESS;
+   }
+ 
++  if (!is_read_only() && deferred_save::Handles(host_path_)) {
++    auto saved = deferred_save::Open(
++        host_path_, (desired_access & (FileAccess::kGenericWrite | FileAccess::kGenericAll | FileAccess::kFileWriteData |
++                                       FileAccess::kFileAppendData)) != 0);
++    if (!saved) return X_STATUS_NO_SUCH_FILE;
++    *out_file = new HostPathFile(desired_access, this, std::move(saved));
++    return X_STATUS_SUCCESS;
++  }
++
+   // A read handle the startup preload thread opened ahead of the guest (read-only access only).
+   std::unique_ptr<rex::filesystem::FileHandle> file_handle;
+   if (is_read_only() && !(desired_access & (FileAccess::kGenericWrite | FileAccess::kFileWriteData |
+@@ -103,6 +115,12 @@ bool HostPathEntry::Truncate() {
+   if (is_read_only() || (attributes_ & kFileAttributeDirectory)) {
+     return false;
+   }
++  if (deferred_save::Handles(host_path_)) {
++    deferred_save::Create(host_path_);
++    size_ = 0;
++    allocation_size_ = 0;
++    return true;
++  }
+   auto file = rex::filesystem::OpenFile(host_path_, "wb");
+   if (!file) {
+     return false;
+@@ -120,6 +138,19 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view
+     if (!std::filesystem::create_directories(full_path)) {
+       return nullptr;
+     }
++  } else if (deferred_save::Handles(full_path)) {
++    deferred_save::Create(full_path);
++    rex::filesystem::FileInfo empty{};
++    empty.type = rex::filesystem::FileInfo::Type::kFile;
++    empty.path = host_path_;
++    empty.name = full_path.filename();
++    const auto now = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
++                                  std::chrono::system_clock::now().time_since_epoch())
++                                  .count()) *
++                         10 +
++                     116444736000000000ull;
++    empty.create_timestamp = empty.access_timestamp = empty.write_timestamp = now;
++    return std::unique_ptr<Entry>(HostPathEntry::Create(device_, this, full_path, empty));
+   } else {
+     auto file = rex::filesystem::OpenFile(full_path, "wb");
+     if (!file) {
+@@ -141,6 +172,9 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
+     // Delete entire directory and contents.
+     auto removed = std::filesystem::remove_all(full_path, ec);
+     return removed >= 1 && removed != static_cast<std::uintmax_t>(-1);
++  } else if (deferred_save::Handles(full_path)) {
++    deferred_save::Remove(full_path);
++    return true;
+   } else {
+     // Delete file.
+     return !std::filesystem::is_directory(full_path) && std::filesystem::remove(full_path, ec);
+@@ -148,6 +182,7 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
+ }
+ 
+ X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>& path_parts) {
++  if (deferred_save::Handles(host_path_)) deferred_save::Finish(5000);  // the rename is done on the disk
+   auto new_host_path = static_cast<HostPathDevice*>(device_)->host_path();
+   for (const auto& path_part : path_parts) {
+     new_host_path /= rex::to_path(path_part);
+@@ -167,6 +202,15 @@ X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>&
+ }
+ 
+ void HostPathEntry::update() {
++  bool exists = false;
++  uint64_t saved_size = 0;
++  if (deferred_save::Look(host_path_, &exists, &saved_size)) {
++    if (exists) {
++      size_ = size_t(saved_size);
++      allocation_size_ = rex::round_up(size_t(saved_size), device()->bytes_per_sector());
++    }
++    return;
++  }
+   rex::filesystem::FileInfo file_info;
+   if (!rex::filesystem::GetInfo(host_path_, &file_info)) {
+     return;
 diff --git a/src/filesystem/devices/host_path_file.cpp b/src/filesystem/devices/host_path_file.cpp
-index 1799938..28e5bb0 100644
+index 1799938..d9cbe10 100644
 --- a/src/filesystem/devices/host_path_file.cpp
 +++ b/src/filesystem/devices/host_path_file.cpp
 @@ -9,15 +9,24 @@
@@ -1031,18 +1545,19 @@ index 1799938..28e5bb0 100644
  #include <memory>
  #include <mutex>
  #include <new>
-@@ -69,6 +78,10 @@ REXCVAR_DEFINE_INT32(sa2_io_windows_max, 16, "Filesystem",
+@@ -69,6 +78,11 @@ REXCVAR_DEFINE_INT32(sa2_io_windows_max, 16, "Filesystem",
   * loading screens there is no correlation between slow reads and stutters. It is on because it
   * bounds the worst case and fixes short reads, not because a gain is expected.
   */
 +REXCVAR_DEFINE_BOOL(io_test_check_ranges, false, "Filesystem",
 +                    "PC tests only: every hit of the range cache is read again from the disk and compared");
++REXCVAR_DEFINE_STRING(io_lecturas_en, "", "Filesystem", "Tests: write every read (seconds, file, position, size) to this file");
 +REXCVAR_DEFINE_INT32(io_test_delay_us, 0, "Filesystem",
 +                     "The Crew, PC tests only: every guest file read takes this many microseconds more (a slow SD card)");
  REXCVAR_DEFINE_INT32(sa2_io_chunk_mb, 4, "Filesystem",
                       "Splits large direct reads into pieces of this many MB (0 = in a single call).");
  
-@@ -379,26 +392,34 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
+@@ -379,26 +393,34 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
   * ================================================================================================
   * The exact-range cache. See sa2_io_ranges_mb above.
   *
@@ -1088,7 +1603,7 @@ index 1799938..28e5bb0 100644
  uint64_t g_ranges_bytes = 0;
  bool g_ranges_no_memory = false;  // turned itself off for lack of RAM: not retried
  
-@@ -477,13 +498,12 @@ bool IsSweepAndNote(uint32_t id, uint64_t displacement, uint32_t request) {
+@@ -477,13 +499,12 @@ bool IsSweepAndNote(uint32_t id, uint64_t displacement, uint32_t request) {
  std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t displacement,
                                                          uint32_t request) {
    std::lock_guard lock(g_ranges_mutex);
@@ -1107,7 +1622,7 @@ index 1799938..28e5bb0 100644
  }
  
  /*
-@@ -522,6 +542,7 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
+@@ -522,6 +543,7 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
        std::lock_guard lock(g_ranges_mutex);
        had = g_ranges_bytes >> 20;
        g_ranges_no_memory = true;
@@ -1115,7 +1630,7 @@ index 1799938..28e5bb0 100644
        g_ranges.clear();
        g_ranges_bytes = 0;
      }
-@@ -535,30 +556,19 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
+@@ -535,30 +557,19 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
  
    const size_t cap = size_t(REXCVAR_GET(sa2_io_ranges_mb)) * 1024u * 1024u;
    std::lock_guard lock(g_ranges_mutex);
@@ -1155,7 +1670,7 @@ index 1799938..28e5bb0 100644
      g_ranges_evictions.fetch_add(1, std::memory_order_relaxed);
    }
    g_ranges_inputs.store(g_ranges.size(), std::memory_order_relaxed);
-@@ -627,6 +637,9 @@ HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
+@@ -627,6 +638,9 @@ HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
    if (file_handle_ && entry && entry->is_read_only() && !wants_write) {
      trace_tag_ = startup_trace::OnOpen(static_cast<HostPathDevice*>(entry->device()), entry->path());
    }
@@ -1165,7 +1680,7 @@ index 1799938..28e5bb0 100644
    if (file_handle_ && kb > 0 && entry && entry->is_read_only() && !wants_write) {
      const int64_t max = REXCVAR_GET(sa2_io_windows_max);
      if (g_live_windows.fetch_add(1, std::memory_order_relaxed) < max) {
-@@ -694,6 +707,7 @@ bool HostPathFile::FillWindow(size_t byte_offset, size_t request, std::span<uint
+@@ -694,6 +708,7 @@ bool HostPathFile::FillWindow(size_t byte_offset, size_t request, std::span<uint
  
    size_t read = 0;
    ++filled_window_;
@@ -1173,7 +1688,7 @@ index 1799938..28e5bb0 100644
    g_filled.fetch_add(1, std::memory_order_relaxed);
    if (!file_handle_->Read(byte_offset, window_.data(), window_size_, &read)) {
      // Real error. The window is turned off and the normal path answers.
-@@ -778,8 +792,73 @@ X_STATUS HostPathFile::DirectRead(std::span<uint8_t> buffer, size_t byte_offset,
+@@ -778,8 +793,82 @@ X_STATUS HostPathFile::DirectRead(std::span<uint8_t> buffer, size_t byte_offset,
    return X_STATUS_SUCCESS;
  }
  
@@ -1209,7 +1724,16 @@ index 1799938..28e5bb0 100644
 +    n += size_t(std::snprintf(salida + n, tam - n, " %s %u/%u", v[i].first.c_str(), v[i].second.first, v[i].second.second));
 +  }
 +}
-+static void AnotaLectura(const std::string& nombre, uint64_t posicion) {
++static void AnotaLectura(const std::string& nombre, uint64_t posicion, size_t bytes) {
++  if (const std::string en = REXCVAR_GET(io_lecturas_en); !en.empty()) {
++    static const auto t0 = std::chrono::steady_clock::now();
++    const std::lock_guard<std::mutex> g(g_io_m);
++    static FILE* f = std::fopen(en.c_str(), "w");
++    if (f) {
++      std::fprintf(f, "%.2f %s %llu %zu\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), nombre.c_str(), (unsigned long long)posicion, bytes);
++      std::fflush(f);
++    }
++  }
 +  const uint64_t clave = std::hash<std::string>{}(nombre) * 0x9E3779B97F4A7C15ull ^ posicion;
 +  const std::lock_guard<std::mutex> g(g_io_m);
 +  if (g_io_vistas.size() > 200000) g_io_vistas.clear();
@@ -1243,11 +1767,11 @@ index 1799938..28e5bb0 100644
  X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
                                  size_t* out_bytes_read) {
 +  const MedidaLectura medida{buffer.size()};
-+  if (entry()) AnotaLectura(std::string(entry()->name()), byte_offset);
++  if (entry()) AnotaLectura(std::string(entry()->name()), byte_offset, buffer.size());
    // No handle means a directory (see HostPathEntry::Open). A directory is enumerated, not read.
    if (!file_handle_) {
      return X_STATUS_FILE_IS_A_DIRECTORY;
-@@ -801,6 +880,21 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+@@ -801,6 +890,21 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
      }
      return X_STATUS_SUCCESS;
    }
@@ -1269,7 +1793,7 @@ index 1799938..28e5bb0 100644
    if (active_window_ && request && request <= window_size_ / kSubmissionMaxFraction) {
      // The request falls entirely within what is already in RAM.
      if (window_bytes_ && byte_offset >= window_start_ &&
-@@ -849,6 +943,16 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+@@ -849,6 +953,16 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
      if (auto data = SearchRange(cache_id_, byte_offset, uint32_t(request))) {
        const size_t n = std::min(data->size(), request);
        std::memcpy(buffer.data(), data->data(), n);
@@ -1286,7 +1810,7 @@ index 1799938..28e5bb0 100644
        *out_bytes_read = n;
        g_ranges_hits.fetch_add(1, std::memory_order_relaxed);
        g_ranges_bytes_ram.fetch_add(n, std::memory_order_relaxed);
-@@ -866,8 +970,13 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+@@ -866,8 +980,13 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
      }
    }
  
@@ -1623,6 +2147,31 @@ index 0000000..427e30f
 +Stats ReadStats();
 +
 +}  // namespace rex::filesystem::ram_store
+diff --git a/src/filesystem/virtual_file_system.cpp b/src/filesystem/virtual_file_system.cpp
+index 796fcf3..c5a6f4b 100644
+--- a/src/filesystem/virtual_file_system.cpp
++++ b/src/filesystem/virtual_file_system.cpp
+@@ -14,6 +14,7 @@
+ #include <rex/logging.h>
+ #include <rex/string.h>
+ 
++#include <rex/filesystem/deferred_save.h>
+ #include <rex/filesystem/devices/host_path_entry.h>
+ 
+ REXCVAR_DEFINE_BOOL(allow_game_relative_writes, false, "Filesystem",
+@@ -277,7 +278,11 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
+       const auto* host_path_entry = dynamic_cast<const HostPathEntry*>(parent_entry);
+       if (host_path_entry) {
+         const auto file_path = host_path_entry->host_path() / rex::to_path(entry->name());
+-        if (!std::filesystem::exists(file_path)) {
++        bool saved = false;
++        uint64_t saved_size = 0;
++        // the-crew-nx: a save the disk does not have yet is in RAM
++        if (!deferred_save::Look(file_path, &saved, &saved_size)) saved = std::filesystem::exists(file_path);
++        if (!saved) {
+           entry->Delete();
+           entry = nullptr;
+         }
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
 index 862cc49..000f1ab 100644
 --- a/src/input/input_system.cpp
