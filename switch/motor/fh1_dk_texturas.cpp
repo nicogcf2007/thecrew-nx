@@ -10,6 +10,7 @@
 // cubemaps made of resolved faces (P3).
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
@@ -26,6 +27,7 @@
 #include "fh1_dk_render.h"
 #include "fh1_dk_texturas_conv.h"
 #include "fh1_nativo_xenos.h"
+#include "fh1_texturas_pc.h"
 
 #ifndef FH1_REPLAY
 REXCVAR_DECLARE(bool, pinyon_shift_fh1_shadows);  // graphics_hooks.cpp
@@ -43,6 +45,16 @@ REXCVAR_DEFINE_INT32(fh1_nativo_anisotropico, 0, "FH1",
                      "(samplers lineales con mips). 0 = como la Xbox 360 (trilineal, borroso de lado y a lo lejos); "
                      "2, 4, 8 o 16 = mas nitido de lado, algo mas de GPU")
     .range(0, 16)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(thecrew_anisotropico, 4, "The Crew",
+                     "Filtrado anisotropico que el propio juego pide en cada textura (suelo y muros: 2, 4 u 8): se le da "
+                     "hasta este limite. 0 = no hacerle caso (borroso de lado); no toca las texturas que no lo piden")
+    .range(0, 16)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(thecrew_texturas_pc_mb, 160, "The Crew",
+                     "MB de memoria grafica para los niveles de mas detalle de las texturas de la copia de PC "
+                     "(texturas_pc.bin, junto al programa; lo hace herramientas/pc_graficos.py). 0 = las del juego")
+    .range(0, 1024)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(fh1_nativo_texturas_mb_max, 512, "FH1",
                      "Renderizador nativo: MB de la cache de texturas antes de soltar las que no se usan desde hace "
@@ -504,6 +516,12 @@ uint32_t RenderDk::SamplerDe(const uint32_t* f, bool puntual) {
   if (aniso > 1 && s.minFilter == DkFilter_Linear && s.mipFilter == DkMipFilter_Linear &&
       s.lodClampMax > s.lodClampMin) {
     s.maxAnisotropy = float(std::min(aniso, 16u));
+  }
+  // What the game asks for in its own fetch constant: 2 is 2:1, 3 is 4:1, 4 is 8:1 and 5 is 16:1.
+  static const uint32_t limite_juego = uint32_t(std::max(0, int32_t(REXCVAR_GET(thecrew_anisotropico))));
+  if (const uint32_t pide = (f[3] >> 25) & 0x7;
+      limite_juego > 1 && pide >= 2 && pide <= 5 && s.minFilter == DkFilter_Linear && s.lodClampMax > s.lodClampMin) {
+    s.maxAnisotropy = std::max(s.maxAnisotropy, float(std::min(1u << (pide - 1), std::min(limite_juego, 16u))));
   }
   const uint32_t ranura = siguiente_sampler_++;
   DkSamplerDescriptor d;
@@ -1415,6 +1433,16 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
       tiene_huella_nueva = true;
     }
   }
+  if (textura.bytes_pc) [[unlikely]] {
+    // the-crew-nx: its memory holds another texture now, and the image has the levels the PC gave the old one.
+    bytes_texturas_ -= textura.bytes;
+    DestruirImagen(textura.imagen);
+    cache_texturas_.Olvidar(clave, hash_textura);
+    texturas_.erase(clave);
+    ++generacion_texturas_;
+    return PrepararTextura(f, tipo_shader, ancho_out, alto_out, puntual, valido_hasta, es_resuelta_out, forzar,
+                           fresco_out);
+  }
   // Every level, layer after layer, untiled and in host byte order.
   const ImagenDk& img = textura.imagen;
   std::array<size_t, 16> desplazamiento_nivel{};
@@ -1578,14 +1606,147 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
   textura.validado_entero_fotograma = fotograma_;
   ++texturas_subidas_;
   bytes_subidos_ += bytes_datos_host;
+  if (!texturas_pc_mirado_) [[unlikely]] {
+    AbrirTexturasPc();
+  }
+  // The colour ones come as DXT1/DXT4_5 "as 16 bits" (51, 53): the same blocks.
+  const uint32_t formato_pc = formato == 51 ? 18 : formato == 53 ? 20 : formato;
+  if (texturas_pc_ && (formato_pc == 18 || formato_pc == 20) && !cubo && !volumen && !unidimensional && leer_base &&
+      img.niveles > 1 && !sesgada && conv_cpu == ConvCpu::Ninguna && !forzar && !((ancho | alto) & 3)) {
+    PedirTexturaPc(clave, textura, formato_pc, bytes_capa_nivel[0]);
+  }
   prueba(true);
   return listo();
+}
+
+// ---- The PC's levels (fh1_texturas_pc.h)
+
+void RenderDk::AbrirTexturasPc() {
+  texturas_pc_mirado_ = true;
+  if (REXCVAR_GET(thecrew_texturas_pc_mb) <= 0) {
+    return;
+  }
+  auto pc = std::make_shared<TexturasPc>();
+  std::string motivo;
+  const auto ruta = rex::filesystem::GetExecutableFolder() / "texturas_pc.bin";
+  if (!pc->Abrir(ruta.string(), motivo)) {
+    REXLOG_INFO("[deko3d] PC textures: {} ({})", motivo, ruta.string());
+    return;
+  }
+  REXLOG_INFO("[deko3d] PC textures: {} in the package, up to {} MB of them at a time", pc->texturas(),
+              REXCVAR_GET(thecrew_texturas_pc_mb));
+  texturas_pc_ = std::move(pc);
+}
+
+// Right after the upload: temporal_ still holds the game's levels, untiled.
+void RenderDk::PedirTexturaPc(uint64_t clave, const TexturaDk& textura, uint32_t formato, size_t bytes_nivel0) {
+  const uint64_t k = TexturasPc::Clave(temporal_.data(), bytes_nivel0, textura.imagen.ancho, textura.imagen.alto, formato);
+  const TexturasPc::Entrada* e = texturas_pc_->Buscar(k);
+  if (!e || e->formato != formato || textura.imagen.niveles + e->extra > 15) {
+    return;
+  }
+  TexturasPc::Pedido p;
+  p.clave_textura = clave;
+  p.huella = textura.huella_cruda;
+  p.entrada = e;
+  p.niveles_juego = temporal_;
+  texturas_pc_->Pedir(std::move(p));
+}
+
+void RenderDk::AtenderTexturasPc() {
+  // In batches: each one makes the draws look their textures up again (generacion_texturas_).
+  constexpr uint64_t kCadaFotogramas = 6;
+  constexpr uint64_t kBytesPorTanda = 2u << 20;  // copied in one go: half a millisecond on the console
+  constexpr uint64_t kSinUso = 240;  // frames after which one can leave its place to another
+  if (!texturas_pc_ || fotograma_ < siguiente_pc_ || !texturas_pc_->HayHechos()) {
+    return;
+  }
+  siguiente_pc_ = fotograma_ + kCadaFotogramas;
+  const uint64_t limite = uint64_t(REXCVAR_GET(thecrew_texturas_pc_mb)) << 20;
+  bytes_pc_ = 0;
+  for (const auto& [_, t] : texturas_) {
+    bytes_pc_ += t.bytes_pc;
+  }
+  if (bytes_pc_ > limite / 8 * 7) {
+    for (auto it = texturas_.begin(); it != texturas_.end() && bytes_pc_ > limite / 4 * 3;) {
+      TexturaDk& t = it->second;
+      if (t.bytes_pc && t.ultimo_uso + kSinUso < fotograma_) {
+        bytes_pc_ -= t.bytes_pc;
+        bytes_texturas_ -= t.bytes;
+        DestruirImagen(t.imagen);
+        cache_texturas_.Olvidar(it->first, decltype(cache_texturas_)::HashDe(it->first));
+        it = texturas_.erase(it);
+        ++generacion_texturas_;
+      } else {
+        ++it;
+      }
+    }
+  }
+  uint64_t puestos = 0;
+  TexturasPc::Pedido p;
+  while (puestos < kBytesPorTanda && texturas_pc_->Recoger(p)) {
+    const auto it = texturas_.find(p.clave_textura);
+    if (p.niveles_pc.empty() || it == texturas_.end()) {
+      continue;
+    }
+    TexturaDk& t = it->second;
+    const uint32_t extra = p.entrada->extra;
+    if (!t.imagen.viva || t.bytes_pc || t.huella_cruda != p.huella || t.ultimo_uso + kSinUso < fotograma_ ||
+        bytes_pc_ + p.niveles_pc.size() > limite) {
+      continue;
+    }
+    const uint32_t niveles = t.imagen.niveles + extra;
+    const uint32_t ancho = t.imagen.ancho << extra, alto = t.imagen.alto << extra;
+    const uint32_t bloque = p.entrada->formato == 18 ? 8 : 16;
+    const uint32_t total = uint32_t(p.niveles_pc.size() + p.niveles_juego.size());
+    const deko::Subida subida = Reservar(total, 256);
+    if (!subida) {
+      continue;
+    }
+    ImagenDk nueva;
+    if (!CrearImagen(nueva, DkImageType_2D, t.imagen.formato, t.imagen.ancho, t.imagen.alto, 1, niveles, 0,
+                     "texture with the PC's levels", 1, float(1u << extra))) {
+      break;  // no memory: what there is stays
+    }
+    std::memcpy(subida.cpu, p.niveles_pc.data(), p.niveles_pc.size());
+    std::memcpy(subida.cpu + p.niveles_pc.size(), p.niveles_juego.data(), p.niveles_juego.size());
+    DkCmdBuf previos = nucleo_.ComandosPrevios();
+    uint32_t en = 0;
+    for (uint32_t n = 0; n < niveles; ++n) {
+      const uint32_t w = std::max(ancho >> n, 1u), h = std::max(alto >> n, 1u);
+      const uint32_t fila = (w + 3) / 4 * bloque;
+      DkImageView vista;
+      dkImageViewDefaults(&vista, &nueva.imagen);
+      vista.mipLevelOffset = uint8_t(n);
+      const DkCopyBuf origen = {subida.gpu + en, fila, fila * ((h + 3) / 4)};
+      const DkImageRect rect = {0, 0, 0, w, h, 1};
+      dkCmdBufCopyBufferToImage(previos, &origen, &vista, &rect, 0);
+      en += fila * ((h + 3) / 4);
+    }
+    DestruirImagen(t.imagen);
+    t.imagen = nueva;
+    t.bytes_pc = uint32_t(p.niveles_pc.size());
+    t.bytes += t.bytes_pc;
+    bytes_texturas_ += t.bytes_pc;
+    bytes_pc_ += t.bytes_pc;
+    puestos += total;
+    ++puestas_pc_;
+  }
+  if (puestos) {
+    ++generacion_texturas_;
+    static uint64_t aviso = 0;  // 1, 2, 4, 7, 11... : the log stays short
+    if (uint64_t(puestas_pc_) > aviso) {
+      aviso = uint64_t(puestas_pc_) * 3 / 2;
+      REXLOG_INFO("[deko3d] PC textures: {} put in place so far, {:.1f} MB in use", puestas_pc_, bytes_pc_ / 1048576.0);
+    }
+  }
 }
 
 // Smooth incremental eviction above a soft watermark (87.5 % memory or 80 % descriptors), freeing a small per-frame
 // budget of idle textures so bulk 3,500-texture (100-181 ms) stalls do not occur mid-race. If memory or descriptors
 // still cross the hard limit (100 % memory or 87.5 % descriptors), evict down below the hard limit immediately.
 void RenderDk::SoltarTexturasSiHaceFalta() {
+  AtenderTexturasPc();
   const uint64_t limite = uint64_t(REXCVAR_GET(fh1_nativo_texturas_mb_max)) << 20;
   const uint32_t tabla = nucleo_.config().descriptores_imagen;
   const auto descriptores_en_uso = [&] { return siguiente_descriptor_ - uint32_t(descriptores_libres_.size()); };

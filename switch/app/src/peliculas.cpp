@@ -3,17 +3,21 @@
 // destruirse (+0x17C; asi va el menu de pausa) y crearlas al terminar de cargarlas. Aqui el telefono y el panel del jugador (el del stick
 // derecho) son dos de ellas: se cargan con el marcador, detras de la pantalla de carga, y luego solo se ensenan y se esconden. El telefono se
 // coloca solo en ClosePhone y OpenPhone; el panel vuelve a su primer cuadro, que es como su propia pelicula se repite cuando se prueba suelta.
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
+#include "prueba.h"
 #include "thecrew_init.h"
 
 REXCVAR_DEFINE_BOOL(thecrew_telefono_listo, true, "The Crew", "El telefono se deja preparado al cargar y se esconde en vez de destruirse: se abre sin tirones");
@@ -47,6 +51,7 @@ uint32_t Llama(PPCFunc* f, const PPCContext& ctx, uint8_t* base, uint32_t r3, ui
   return x.r3.u32;
 }
 uint32_t Gestor(uint8_t* base) { return REX_LOAD_U32(REX_LOAD_U32(0x83AFE088) + 0x14E8); }
+bool g_falta = false;  // el telefono, por preparar
 // La pelicula sigue siendo del gestor: +0x238 las cargadas, +0x2C0 las que estan cargando (de 0x28, la pelicula en +0x20)
 bool Vive(uint8_t* base, const Guardada& s) {
   const uint32_t g = Gestor(base), p = s.pelicula;
@@ -99,13 +104,11 @@ void SinVer(PPCContext& ctx, uint8_t* base, uint32_t p, std::string_view ruta) {
 }
 }  // namespace
 
-// El telefono se crea con el marcador, al cargar el mundo
+// El telefono se prepara con el marcador, y detras el panel. El marcador se crea al arrancar, antes del primer logotipo: montarlos entonces
+// paraba ese video 0,9 y 0,75 s (pruebas 22 a 25). Se apunta aqui y se hace al entrar en la partida, detras de la pantalla de carga
 extern "C" REX_FUNC(sub_82AB3300) {
   __imp__sub_82AB3300(ctx, base);
-  if (REXCVAR_GET(thecrew_telefono_listo) && ctx.r3.u32 && Gestor(base)) {
-    PPCContext x = ctx;
-    Prepara(x, base, g_telefono, ctx.r3.u32, ctx.r3.u32 + 0x13F0, "telefono");
-  }
+  if (REXCVAR_GET(thecrew_telefono_listo) && ctx.r3.u32 && Gestor(base)) g_telefono = {ctx.r3.u32}, g_falta = true;
 }
 
 // Abrir (el telefono 82AB6F88, el panel 82AAEF38): la guardada, si sigue ahi
@@ -147,6 +150,14 @@ void CrewPacks(const PPCContext& ctx, uint8_t* base);  // paquetes.cpp
 void CrewMisiones(const PPCContext& ctx, uint8_t* base);
 extern "C" REX_FUNC(__imp__sub_82AB2780) {
   const uint32_t t = ctx.r3.u32;
+  static uint32_t s_cuadro = 0;
+  if (g_falta && ++s_cuadro % 8 == 0 && thecrew::EnEstado("GameState")) {
+    g_falta = false;
+    if (g_telefono.duenno && !g_telefono.pelicula) {
+      PPCContext x = ctx;
+      Prepara(x, base, g_telefono, g_telefono.duenno, g_telefono.duenno + 0x13F0, "telefono");
+    }
+  }
   if (REXCVAR_GET(thecrew_panel_listo) && REX_LOAD_U32(t) == 0x82079C38 && !REX_LOAD_U32(t + 0x64) && g_telefono.pelicula) {
     if (t != g_panel.duenno || !Vive(base, g_panel)) {
       if (Vive(base, g_telefono)) {
@@ -182,6 +193,9 @@ extern "C" REX_FUNC(sub_82ABE180) {
     g_telefono = {};
     if (g_panel.pelicula && REX_LOAD_U32(g_panel.duenno + 0x64) != g_panel.pelicula && Vive(base, g_panel)) Llama(__imp__sub_8239EB88, ctx, base, Gestor(base), g_panel.pelicula);
     g_panel = {};
+  } else if (t == g_telefono.duenno) {
+    g_telefono = {};
+    g_falta = false;
   }
   __imp__sub_82ABE180(ctx, base);
 }
@@ -253,11 +267,41 @@ extern "C" REX_FUNC(__imp__sub_8236F668) {
   __cuerpo__sub_8236F668(ctx, base);
   if (c.Tarda() || REXCVAR_GET(thecrew_peliculas_ms) == 1) REXLOG_INFO("[pelicula] {:016X} {:08X}: {} en {:.0f} ms", Archivo(p), p, si ? "ensenada" : "escondida", c.ms_);
 }
+// Lo que se llevan los avances de cada pelicula: es trabajo de cada cuadro, casi todo del hilo principal
+struct Gasto {
+  double ms = 0;
+  uint32_t veces = 0, sin_ver = 0;
+};
+std::unordered_map<uint64_t, Gasto> g_gasto;
+void Apunta(uint64_t archivo, double ms, bool se_ve) {
+  static auto s_desde = std::chrono::steady_clock::now();
+  std::string linea;
+  {
+    std::lock_guard<std::mutex> l(g_cerrojo);
+    Gasto& g = g_gasto[archivo];
+    g.ms += ms, ++g.veces, g.sin_ver += !se_ve;
+    const auto ahora = std::chrono::steady_clock::now();
+    const double s = std::chrono::duration<double>(ahora - s_desde).count();
+    if (s < 30) return;
+    std::vector<std::pair<uint64_t, Gasto>> v(g_gasto.begin(), g_gasto.end());
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    double todo = 0;
+    for (const auto& x : v) todo += x.second.ms;
+    linea = fmt::format("{:.1f} ms por segundo en {} peliculas:", todo / s, v.size());
+    if (v.size() > 10) v.resize(10);
+    for (const auto& [a, x] : v) linea += fmt::format(" {:016X} {:.1f} ({:.0f} veces/s de {:.2f} ms{});", a, x.ms / s, x.veces / s, x.ms / x.veces, x.sin_ver ? fmt::format(", {} sin verse", x.sin_ver) : "");
+    g_gasto.clear();
+    s_desde = ahora;
+  }
+  REXLOG_INFO("[pelicula] avances: {}", linea);
+}
 extern "C" REX_FUNC(__imp__sub_82374118) {
   const uint32_t p = ctx.r3.u32;
   Crono c;
   __cuerpo__sub_82374118(ctx, base);
-  if (c.Tarda()) REXLOG_INFO("[pelicula] {:016X} {:08X}: un avance de {:.0f} ms", Archivo(p), p, c.ms_);
+  const bool tarda = c.Tarda();
+  if (tarda) REXLOG_INFO("[pelicula] {:016X} {:08X}: un avance de {:.0f} ms", Archivo(p), p, c.ms_);
+  if (REXCVAR_GET(thecrew_peliculas_ms) > 0) Apunta(Archivo(p), c.ms_, REX_LOAD_U32(p + 4) & 2);
 }
 extern "C" REX_FUNC(__imp__sub_82367520) {
   const uint32_t p = ctx.r3.u32, que = ctx.r4.u32;

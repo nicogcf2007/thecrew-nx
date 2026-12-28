@@ -15,6 +15,7 @@ u=lambda v:struct.pack('<I',v); f=lambda v:struct.pack('<f',v)
 NUEVOS={h32('CMissionAtom'+n):n for n in '''DragsterWarmUp WaitTutorial ArrestManagement CheckDrift CheckMonster PointDragster PointPVE StartBoost ComputeInstantChallenge
 CheckSpeedTrap CheckStuntRace VariableListNumber ChooseInstantCar ChooseSummitCar BonusPoliceArrest PointStuntRace PointTimeAttack SetNitroModifier'''.split()}
 MODERADOR={0x87AF81B2,0xC43E66FA}      # envuelven un numero o un si/no del trafico
+LLEGADA={0x793A320:0x76AD85B,0x793B795:0x761EB39}      # al cruzar la meta de los Drag: la 360 no da nunca por acabada esa pelicula y la prueba se queda ahi; las de sus carreras
 PUNTOS={'derrape':0x7D01,'aire':0x7D02}      # un GetSpeed con este enlace en VarEntID no da la velocidad: da los puntos que lleva la prueba (switch/app/src/retos.cpp)
 def anda(o):
     yield o
@@ -75,6 +76,7 @@ def adapta_una(ficha,C):
     for i in g.b:      # los modos y paneles de pantalla que la 360 no tiene: los de una prueba contra el reloj
         n=g.clase(i)
         if n=='MissionHUDGroupMode' and U(g.dato(i,'Type'))>6: g.pon(i,'Type',u(2))
+        if n=='VariableArchetype' and int.from_bytes(g.dato(i,'Entity') or b'','little') in LLEGADA: g.pon(i,'Entity',LLEGADA[int.from_bytes(g.dato(i,'Entity'),'little')].to_bytes(8,'little'))
         if n=='HideEntities': g.paso(i)      # la 360 lo tiene, pero no lo usa ninguna mision suya
         if n=='HudIconType' and U(g.dato(i,'Type'))>7: g.pon(i,'Type',u(4 if U(g.dato(i,'Type'))==0xF else 3))      # con un icono desconocido no cambia ni el titulo
         if n=='MissionHUDType' and U(g.dato(i,'Type'))>0x21: g.pon(i,'Type',u({0x23:1,0x28:1}.get(U(g.dato(i,'Type')),7)))

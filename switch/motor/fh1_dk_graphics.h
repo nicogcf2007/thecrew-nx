@@ -121,8 +121,11 @@ class Deko3dCommandProcessor final : public rex::graphics::CommandProcessor {
   static constexpr uint64_t kMuestrasCargaGuardia = 20000;
   bool cargas_muestreo_ = true;
   struct CuentasCargas {
-    uint64_t cargas = 0, por_muestra = 0, por_bytes = 0, por_version = 0, con_huella = 0, guardia = 0;
+    uint64_t cargas = 0, por_muestra = 0, por_bytes = 0, por_version = 0, con_huella = 0, guardia = 0, en_linea = 0;
   } cargas_;
+  // The shader of these bytes, by their hash (created the first time).
+  ShaderDk* ShaderPorHuella(rex::graphics::xenos::ShaderType shader_type, const uint32_t* host_address,
+                            uint32_t dword_count);
   std::unordered_map<uint64_t, UltimoCargado> ultimos_cargados_;
   fh1::nativo::CacheDirecta<uint64_t, UltimoCargado> cache_cargados_;  // in front of it (fh1_hash_corto.h)
 

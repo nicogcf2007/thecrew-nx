@@ -63,6 +63,13 @@ REXCVAR_DEFINE_INT32(fh1_cargas_por_bytes, 2, "FH1",
                      "20000 such compares checked against the whole")
     .range(0, 2)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(crew_cargas_en_linea, 0, "The Crew",
+                     "Shader loads whose microcode is in the command stream itself (IM_LOAD_IMMEDIATE, ~200 a frame): 1 "
+                     "found by their hash alone; 0 also remembered by their address, which moves with the ring (a copy "
+                     "of the microcode and a map entry each, all freed every ~20 frames), as before; 2 every load by "
+                     "its hash (to test this path). 0 until tried on a console")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Off by default since 2026-10-28: the console's sessions replaced 8-15 buffers in thousands of swaps while its scans,
 // captures and their lists cost the ring thread about 4-5 % (docs/progress.md).
 REXCVAR_DEFINE_BOOL(fh1_saltar_buffers_mosaico, false, "FH1",
@@ -85,6 +92,8 @@ REXCVAR_DEFINE_BOOL(fh1_capture_resolved, true, "FH1",
 namespace fh1::video_nativo {
 void AlSwap(uint64_t ultimo_gpu_ns);  // fh1_video_nativo.cpp
 }
+extern std::atomic<float> crew_hora_juego;  // the-crew-nx: fh1_dk_dibujos.cpp (thecrew_color_pc)
+void crew_lluvia_swap(uint8_t* ambiente);   // the-crew-nx: fh1_dk_lluvia.cpp (thecrew_lluvia)
 extern std::atomic<uint32_t> crew_cuadro_gpu;  // the-crew-nx: swaps processed (switch/app/src/oclusion.cpp)
 REXCVAR_DECLARE(int32_t, fh1_untile_height);
 // The FPS cap (src/renderer/fh1_ajustes_graficos.cpp): "30", "60" or "unlimited".
@@ -346,6 +355,17 @@ gr::Shader* Deko3dCommandProcessor::LoadShader(gr::xenos::ShaderType shader_type
   // ones that address held last time instead of hashed (XXH3 over ~0.7 KB a load was a few ms a frame at 1 GHz).
   // Any byte that differs (D3D's patches of a vertex shader's fetches) takes the hash below.
   const uint64_t direccion = (uint64_t(guest_address) << 32) | (uint64_t(dword_count) << 1) | (vertices ? 1 : 0);
+  const size_t bytes = size_t(dword_count) * 4;
+  // The Crew: an inline load is given with its host pointer's low half as its address (CommandProcessor::
+  // ExecutePacketType3_IM_LOAD_IMMEDIATE), so it never repeats: it goes straight to the hash. (If physical memory
+  // started at a multiple of 4 GB an IM_LOAD would look the same; there the loads stay as they were.)
+  const int32_t en_linea = REXCVAR_GET(crew_cargas_en_linea);
+  const auto baja = [](const void* p) { return uint32_t(reinterpret_cast<uintptr_t>(p)); };
+  if (en_linea && (en_linea == 2 || (baja(host_address) == guest_address && baja(memory_->physical_membase()) != 0))) {
+    ++cargas_.cargas;
+    ++cargas_.en_linea;
+    return ShaderPorHuella(shader_type, host_address, dword_count);
+  }
   // Inline loads (IM_LOAD_IMMEDIATE) are keyed by where they sit in the ring, which moves: the map is emptied when it
   // grows past 4,096 addresses (each holds a copy of its microcode).
   if (ultimos_cargados_.size() > 4096) {
@@ -361,7 +381,6 @@ gr::Shader* Deko3dCommandProcessor::LoadShader(gr::xenos::ShaderType shader_type
   UltimoCargado& ultimo = *encontrado;
   static const int32_t por_bytes = REXCVAR_GET(fh1_cargas_por_bytes);
   ++cargas_.cargas;
-  const size_t bytes = size_t(dword_count) * 4;
   if (por_bytes >= 1) {
     UltimoCargado::Version& ultima = ultimo.versiones[0];
     if (ultima.shader && ultima.crudo.size() == dword_count) {
@@ -410,8 +429,23 @@ gr::Shader* Deko3dCommandProcessor::LoadShader(gr::xenos::ShaderType shader_type
     }
   }
   ++cargas_.con_huella;
+  ShaderDk* const shader = ShaderPorHuella(shader_type, host_address, dword_count);
+  // The newest version first; a pixel shader keeps only it, a vertex shader its last kVersionesVs.
+  if (vertices) {
+    std::rotate(ultimo.versiones.begin(), ultimo.versiones.end() - 1, ultimo.versiones.end());
+  }
+  ultimo.versiones[0].crudo.assign(host_address, host_address + dword_count);
+  ultimo.versiones[0].shader = shader;
+  return shader;
+}
+
+Deko3dCommandProcessor::ShaderDk* Deko3dCommandProcessor::ShaderPorHuella(gr::xenos::ShaderType shader_type,
+                                                                          const uint32_t* host_address,
+                                                                          uint32_t dword_count) {
+  const bool vertices = shader_type == gr::xenos::ShaderType::kVertex;
   // The guest's microcode (big-endian), hashed as stored, with the type: the same bytes load thousands of times.
-  const uint64_t hash = XXH3_64bits(host_address, bytes) ^ (vertices ? 0 : 0x9E3779B97F4A7C15ull);
+  const uint64_t hash =
+      XXH3_64bits(host_address, size_t(dword_count) * 4) ^ (vertices ? 0 : 0x9E3779B97F4A7C15ull);
   auto it = shaders_.find(hash);
   if (it == shaders_.end()) {
     auto shader = std::make_unique<ShaderDk>(shader_type, hash, host_address, dword_count, nullptr);
@@ -425,12 +459,6 @@ gr::Shader* Deko3dCommandProcessor::LoadShader(gr::xenos::ShaderType shader_type
     }
     it = shaders_.emplace(hash, std::move(shader)).first;
   }
-  // The newest version first; a pixel shader keeps only it, a vertex shader its last kVersionesVs.
-  if (vertices) {
-    std::rotate(ultimo.versiones.begin(), ultimo.versiones.end() - 1, ultimo.versiones.end());
-  }
-  ultimo.versiones[0].crudo.assign(host_address, host_address + dword_count);
-  ultimo.versiones[0].shader = it->second.get();
   return it->second.get();
 }
 
@@ -1093,7 +1121,13 @@ void Deko3dCommandProcessor::VolcadoAlSwap(uint32_t frontbuffer_ptr) {
   }
   padUpdate(&mando);
   const uint64_t botones = padGetButtons(&mando);
-  const bool pulsados = (botones & HidNpadButton_StickL) && (botones & HidNpadButton_StickR);
+  bool pulsados = (botones & HidNpadButton_StickL) && (botones & HidNpadButton_StickR);
+#ifndef __SWITCH__
+  {  // On the PC: creating logs/volcar_cuadro next to the program dumps the next frame (the replay, switch/pc-dk)
+    std::error_code sin;
+    pulsados = std::filesystem::remove(rex::filesystem::GetExecutableFolder() / "logs" / "volcar_cuadro", sin);
+  }
+#endif
   if (!pulsados) {
     volcado_soltado_ = true;
     return;
@@ -1148,6 +1182,11 @@ void Deko3dCommandProcessor::VolcadoDeDibujo(IndexBufferInfo* index_buffer_info)
       }
     }
   }
+  if (!texturas) {  // The Crew's library names no samplers: every texture fetch constant in place
+    for (uint32_t k = 0; k < 32; ++k) {
+      texturas |= (register_file_->values[kRegFetch + k * 6] & 0x3) == 2 ? 1u << k : 0u;
+    }
+  }
   volcado_->RecordDrawInputs(texturas, *vs, index_buffer_info ? index_buffer_info->guest_base : 0,
                              index_buffer_info ? uint32_t(index_buffer_info->length) : 0);
 }
@@ -1183,6 +1222,19 @@ void Deko3dCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   ++cuentas_.swaps;
   swaps_atomicos_.store(cuentas_.swaps);
   crew_cuadro_gpu.store(uint32_t(cuentas_.swaps));
+  {
+    // The time of day of the light: world (83AFE088) -> environment (+0x151C) -> +0x33C, 0 to 1. It is not the clock
+    // (+0x2F0): the game stretches it so that 4 h is 0.25 (dawn), 13 h is 0.5 and 22 h is 0.75 (dusk).
+    const auto lee = [this](uint32_t d) { return __builtin_bswap32(*memory_->TranslateVirtual<const uint32_t*>(d)); };
+    const auto vale = [](uint32_t d) { return d >= 0x40000000u && d < 0xC0000000u && !(d & 3); };
+    if (const uint32_t mundo = lee(0x83AFE088u); vale(mundo)) {
+      if (const uint32_t ambiente = lee(mundo + 0x151C); vale(ambiente)) {
+        const float dia = std::bit_cast<float>(lee(ambiente + 0x33C));
+        crew_hora_juego.store(dia >= 0.0f && dia <= 1.0f ? dia * 86400.0f : -1.0f, std::memory_order_relaxed);
+        crew_lluvia_swap(memory_->TranslateVirtual<uint8_t*>(ambiente));
+      }
+    }
+  }
   dibujos_atomicos_.store(cuentas_.dibujos);
   copias_atomicas_.store(cuentas_.copias);
   ultimo_swap_ns_.store(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1252,9 +1304,9 @@ void Deko3dCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
       swaps_antes = cuentas_.swaps;
     }
     REXLOG_INFO("[fh1-dk] shader loads: {} in total; {} pixel shaders by a sample (sampling {}, {} checked whole), {} by "
-                "their bytes, {} vertex shaders by an earlier version, {} hashed",
+                "their bytes, {} vertex shaders by an earlier version, {} hashed, {} in the command stream (hashed)",
                 cargas_.cargas, cargas_.por_muestra, cargas_muestreo_ ? "on" : "OFF", cargas_.guardia,
-                cargas_.por_bytes, cargas_.por_version, cargas_.con_huella);
+                cargas_.por_bytes, cargas_.por_version, cargas_.con_huella, cargas_.en_linea);
     REXLOG_INFO("[fh1-dk] later-tile buffers: {} replaced by their effect ({} dwords not decoded), {} captured, {} "
                 "captures refused (packets {}, registers {}, draws or resolves kept {}), {} changed since their "
                 "capture, {} entered with other bins, {} with a wait not yet met, {} with a scratch register written "

@@ -12,6 +12,20 @@ index 6bffd65..a8343fa 100644
  endif()
  
  function(rexglue_switch_configure_target target_name)
+diff --git a/include/rex/audio/switch/switch_audio_system.h b/include/rex/audio/switch/switch_audio_system.h
+index 95287f9..10ea510 100644
+--- a/include/rex/audio/switch/switch_audio_system.h
++++ b/include/rex/audio/switch/switch_audio_system.h
+@@ -68,6 +68,9 @@ class SwitchAudioSystem final : public AudioSystem {
+                         AudioDriver** out_driver) override;
+   void DestroyDriver(AudioDriver* driver) override;
+ 
++  // Before a hard exit: ends the output thread and closes the device. False: the thread did not end in time.
++  bool StopForExit(uint32_t milliseconds);
++
+  private:
+   // Holds libnx types, which stay out of this header: switch.h declares global
+   // Thread, Mutex and Event types.
 diff --git a/include/rex/codegen/function_graph.h b/include/rex/codegen/function_graph.h
 index b9fe2dc..bad4def 100644
 --- a/include/rex/codegen/function_graph.h
@@ -27,17 +41,18 @@ index b9fe2dc..bad4def 100644
    // Notify all PENDING functions that a new function was added
 diff --git a/include/rex/filesystem/deferred_save.h b/include/rex/filesystem/deferred_save.h
 new file mode 100644
-index 0000000..b7c16d4
+index 0000000..a14f9a8
 --- /dev/null
 +++ b/include/rex/filesystem/deferred_save.h
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,42 @@
 +/**
 + * the-crew-nx: saved games written to the disk by a background thread.
 + *
 + * The Crew rewrites its whole save (650 KB) from its main thread every time a skill starts or ends: on the Switch the game
 + * stood still for 260 to 1,000 ms while the SD card took it. Here those files live in RAM: the game reads and writes the
 + * copy, and a low priority thread takes it to the disk afterwards. The new contents go to "<name>.new", which only then
-+ * takes the place of the old file, so a power cut in the middle leaves the previous save, never half of one.
++ * takes the place of the old file, so a power cut in the middle leaves the previous save, never half of one. The old file
++ * stays as "<name>.bak" ("<name>.start" the one there was when the program started), for when the card breaks the last one.
 + */
 +#pragma once
 +
@@ -50,9 +65,13 @@ index 0000000..b7c16d4
 +
 +namespace rex::filesystem::deferred_save {
 +
++// Whether these bytes are a complete save. What is not is never written over the one on the disk.
++using Whole = bool (*)(const uint8_t* data, size_t size);
++
 +// Files of writable host folders whose name ends in `suffix` ("": none, the default). Before mounting them.
-+void Enable(const std::string& suffix);
++void Enable(const std::string& suffix, Whole whole = nullptr);
 +bool Handles(const std::filesystem::path& host_path);
++bool IsOurs(const std::filesystem::path& host_path);  // the copies kept next to a save: the game must not see them
 +
 +// Finishes what an interrupted write left in this folder and the ones inside. Before listing it.
 +void Recover(const std::filesystem::path& folder);
@@ -636,6 +655,91 @@ index 9d081c7..b625780 100644
  #ifdef __cplusplus
  }
  #endif
+diff --git a/src/audio/switch/switch_audio_system.cpp b/src/audio/switch/switch_audio_system.cpp
+index e297f78..2ac5855 100644
+--- a/src/audio/switch/switch_audio_system.cpp
++++ b/src/audio/switch/switch_audio_system.cpp
+@@ -14,6 +14,7 @@
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
++#include <utility>
+ 
+ #include <rex/assert.h>
+ #include <rex/audio/conversion.h>
+@@ -26,6 +27,7 @@
+ // Passive counters: the audio thread neither writes reports nor pauses the game.
+ extern "C" void RexSwitchPerfAdd(unsigned id, u64 value);
+ extern "C" void RexSwitchPerfMax(unsigned id, u64 value);
++extern "C" void RexSwitchPerfSetThreadName(u32 handle, const char* name);
+ extern "C" bool RexSwitchMoveCurrentThreadToSystemCore(int priority);
+ extern "C" void RexSwitchSampleCoreIdle(void);
+ 
+@@ -68,6 +70,8 @@ constexpr u64 kPumpIntervalNs = 1'000'000'000ull * SwitchAudioDriver::kChannelSa
+ constexpr size_t kTargetQueuedFrames = 6;
+ constexpr size_t kMinQueuedFrames = 2;
+ 
++std::atomic<SwitchAudioSystem*> g_open{nullptr};  // RexSwitchAudioStop
++
+ }  // namespace
+ 
+ /* --- driver ------------------------------------------------------------------ */
+@@ -176,6 +180,7 @@ SwitchAudioSystem::SwitchAudioSystem(runtime::FunctionDispatcher* function_dispa
+     : AudioSystem(function_dispatcher) {}
+ 
+ SwitchAudioSystem::~SwitchAudioSystem() {
++  g_open.store(nullptr, std::memory_order_release);
+   StopOutput();
+ }
+ 
+@@ -268,6 +273,7 @@ bool SwitchAudioSystem::StartOutput() {
+     return false;
+   }
+   output_->thread_created = true;
++  g_open.store(this, std::memory_order_release);
+   rc = threadStart(&output_->thread);
+   if (R_FAILED(rc)) {
+     REXLOG_ERROR("SwitchAudioSystem: threadStart failed: 0x{:08X}", rc);
+@@ -299,6 +305,31 @@ void SwitchAudioSystem::StopOutput() {
+   output_.reset();
+ }
+ 
++// the-crew-nx (2026-12-28): the process closes without destroying this object, and the output thread was left running on the
++// system core, at 0x2A, over a stopped device. The thread ends first (it looks at 'running' every 5 ms), then the device closes.
++bool SwitchAudioSystem::StopForExit(uint32_t milliseconds) {
++  if (!output_) {
++    return true;
++  }
++  output_->running = false;
++  if (output_->thread_created &&
++      R_FAILED(waitSingle(waiterForThread(&output_->thread), u64(milliseconds) * 1'000'000))) {
++    return false;
++  }
++  if (std::exchange(output_->audout_started, false)) {
++    audoutStopAudioOut();
++  }
++  if (std::exchange(output_->audout_initialized, false)) {
++    audoutExit();
++  }
++  return true;
++}
++
++extern "C" bool RexSwitchAudioStop(unsigned milliseconds) {
++  SwitchAudioSystem* const audio = g_open.load(std::memory_order_acquire);
++  return !audio || audio->StopForExit(milliseconds);
++}
++
+ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
+   Output& output = *output_;
+   output.mix.fill(0.0f);
+@@ -371,6 +402,7 @@ void SwitchAudioSystem::PumpTick() {
+ 
+ void SwitchAudioSystem::OutputThreadMain() {
+   Output& output = *output_;
++  RexSwitchPerfSetThreadName(threadGetCurHandle(), "Salida de sonido");
+   // With four cores: on the system core, above the Audio Worker there (Horizon does not preempt between equal priorities).
+   const bool on_system_core = RexSwitchMoveCurrentThreadToSystemCore(kOutputThreadPriority - 1);
+   for (size_t i = 0; i < kBufferCount; ++i) {
 diff --git a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
 index 83d8928..0526f4b 100644
 --- a/src/codegen/function_graph.cpp
@@ -800,19 +904,108 @@ index f3da777..d6b1adf 100644
    for (uint32_t addr : toRemove) {
      graph.removeFunction(addr);
 diff --git a/src/core/guest_memory_switch.cpp b/src/core/guest_memory_switch.cpp
-index 6452737..121ba97 100644
+index 6452737..8114936 100644
 --- a/src/core/guest_memory_switch.cpp
 +++ b/src/core/guest_memory_switch.cpp
-@@ -17,6 +17,8 @@
+@@ -15,8 +15,25 @@
+ #include <mutex>
+ #include <vector>
  
++#include <rex/cvar.h>
  #include <rex/logging.h>
  
++/*
++ * the-crew-nx (2026-12-28): the window starts on a 2 MB boundary. virtmemFindAslr's second parameter is the size of
++ * the guard areas, not an alignment, so the window used to start on any 4 KB page (0x12801CA000 in the console logs)
++ * while its backing is 2 MB aligned: with the two out of step the kernel can only map 4 KB pages, and the whole
++ * guest memory went through a TLB that reaches 4 MB. In step, it can use 64 KB and 2 MB entries.
++ */
++REXCVAR_DEFINE_BOOL(guest_window_aligned, false, "Memory",
++                    "Switch: start the guest memory window on a 2 MB boundary, so the kernel can map it with large "
++                    "pages (false = any 4 KB page, as before). Off until tried on a console")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(guest_window_measure, false, "Memory",
++                    "Switch: the profiler's report times a read on a new page through the window and through its "
++                    "shadow (RexGmPageReadNs). Off until tried on a console");
++
 +extern "C" __attribute__((weak)) uint64_t RexIoAlmacenSuelta(uint64_t bytes);  // ram_store.cpp
 +
  namespace {
  
  constexpr size_t kPageSize  = 0x1000;
-@@ -542,6 +544,8 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
+@@ -376,7 +393,14 @@ uint8_t* RexGmInit(size_t size) {
+     if (s.base) return s.base;
+ 
+     virtmemLock();
+-    s.base = static_cast<uint8_t*>(virtmemFindAslr(size, kBlockSize));
++    if (REXCVAR_GET(guest_window_aligned)) {
++        /* One block more than needed, and the first boundary inside it. Only the window is reserved. */
++        auto* const raw = static_cast<uint8_t*>(virtmemFindAslr(size + kBlockSize, kBlockSize));
++        if (raw) {
++            s.base = reinterpret_cast<uint8_t*>(AlignUp(reinterpret_cast<size_t>(raw), kBlockSize));
++        }
++    }
++    if (!s.base) s.base = static_cast<uint8_t*>(virtmemFindAslr(size, kBlockSize));
+     if (s.base) s.reservation = virtmemAddReservation(s.base, size);
+     virtmemUnlock();
+ 
+@@ -455,6 +479,55 @@ size_t RexGmMappedBytes(void) {
+     return s.mapped;
+ }
+ 
++/*
++ * the-crew-nx: what a page of the window costs, for the profiler's report. One dependent read on each of up to 4,096
++ * pages spread over the mapped chunks, first through the window and then through the shadow (the same memory, never in
++ * step with its backing: 4 KB pages always), on different cache lines. Both read DRAM the same; the difference is the
++ * page translation. Only pages the views have mapped and nobody watches are read, under the lock, so none can fault.
++ */
++bool RexGmPageReadNs(double* window_ns, double* shadow_ns) {
++    if (!REXCVAR_GET(guest_window_measure)) return false;
++    State& s = S();
++    std::lock_guard<std::mutex> lock(s.mutex);
++    constexpr size_t kPages = 4096;
++    static uint32_t rnd = 0x9E3779B9u;
++    struct Par { const uint8_t* window; const uint8_t* shadow; };
++    std::vector<std::pair<const Chunk*, size_t>> trozos;  /* chunk, its offset in the window */
++    for (const auto& [vi, off] : s.view_mapped) {
++        const Chunk* c = ChunkAt(s, off);
++        const View& v = s.views[vi];
++        if (!c || c->offset < v.offset || c->offset + c->length > v.offset + v.length) continue;
++        trozos.push_back({c, static_cast<size_t>(v.base - s.base) + (c->offset - v.offset)});
++    }
++    if (trozos.size() < 16) return false;
++    std::vector<Par> pares;
++    pares.reserve(kPages);
++    for (size_t i = 0; i < kPages * 2 && pares.size() < kPages; i++) {
++        rnd = rnd * 1664525u + 1013904223u;
++        const auto& [c, win] = trozos[(rnd >> 8) % trozos.size()];
++        rnd = rnd * 1664525u + 1013904223u;
++        const size_t in = AlignDown((rnd >> 4) % c->length, kPageSize);
++        if (s.protection.count(win + in)) continue;
++        const size_t line = (rnd >> 26) * 64 % 2048;
++        pares.push_back({s.base + win + in + line, static_cast<const uint8_t*>(c->shadow) + in + line + 2048});
++    }
++    if (pares.size() < 256) return false;
++    /* Each address depends on the word read before it (always plus zero), so the reads cannot overlap. */
++    size_t x = 0;
++    const auto lee = [&x](const uint8_t* p) {
++        asm volatile("eor %0, %0, %0" : "+r"(x));
++        x = *reinterpret_cast<const volatile uint32_t*>(p + x);
++    };
++    const u64 t0 = armGetSystemTick();
++    for (const Par& p : pares) lee(p.window);
++    const u64 t1 = armGetSystemTick();
++    for (const Par& p : pares) lee(p.shadow);
++    const u64 t2 = armGetSystemTick();
++    *window_ns = double(armTicksToNs(t1 - t0)) / double(pares.size());
++    *shadow_ns = double(armTicksToNs(t2 - t1)) / double(pares.size());
++    return true;
++}
++
+ int RexGmProtectionMode(void) {
+     switch (g_read_only) {
+         case ReadOnly::kSi: return 1;
+@@ -542,6 +615,8 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
                                   ? kBlockSize : kPageSize;
  
          void* backing = memalign(align, sz);
@@ -821,6 +1014,23 @@ index 6452737..121ba97 100644
          if (!backing) {
              s.last_result = REX_GM_ERR_NOMEM;
              return false;
+diff --git a/src/core/guest_memory_switch.h b/src/core/guest_memory_switch.h
+index 45e8d93..8e9415e 100644
+--- a/src/core/guest_memory_switch.h
++++ b/src/core/guest_memory_switch.h
+@@ -178,6 +178,12 @@ size_t RexGmMappedBytes(void);
+  */
+ int RexGmProtectionMode(void);
+ 
++/**
++ * Time of one read on a page not in the TLB, through the window and through the shadow (nanoseconds). For the
++ * profiler's report: shows whether the window is mapped with large pages. False if there is too little mapped.
++ */
++bool RexGmPageReadNs(double* window_ns, double* shadow_ns);
++
+ /**
+  * Result of the last system call that failed, or one of the REX_GM_ERR_* codes.
+  * 0 if nothing has failed.
 diff --git a/src/core/logging.cpp b/src/core/logging.cpp
 index 6dab542..618ac68 100644
 --- a/src/core/logging.cpp
@@ -841,10 +1051,22 @@ index 6dab542..618ac68 100644
      sink->set_pattern(config.file_pattern);
      g_file_sink = sink;
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 7b86a64..4fd189d 100644
+index 7b86a64..2e7bb57 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
-@@ -933,9 +933,9 @@ bool g_joining = false;             // Loop has taken an item and not joined it
+@@ -415,7 +415,10 @@ class PosixConditionBase {
+                               ? std::chrono::steady_clock::time_point::max()
+                               : std::chrono::steady_clock::now() + timeout;
+     std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+-    if (timeout == std::chrono::milliseconds::max()) {
++    // the-crew-nx: a long wait takes the lock directly too. It is only ever held for a few instructions and the
++    // kernel lends the waiter's priority to its owner; RtlEnterCriticalSection waits in 3 s slices, so every collision
++    // on a busy section put the game's render thread to sleep for 100 us (2-6 % of its time on the console).
++    if (timeout >= std::chrono::seconds(1)) {
+       lock.lock();
+     } else {
+       while (!lock.try_lock()) {
+@@ -933,9 +936,9 @@ bool g_joining = false;             // Loop has taken an item and not joined it
   * comes back here instead of to the heap. At most PoolBlocks() blocks and PoolMaxBytes() are kept; any other block
   * goes back to the heap.
   */
@@ -858,10 +1080,18 @@ index 7b86a64..4fd189d 100644
  constexpr size_t kPoolMaxBlocks = 64;
  size_t PoolBlocks() {
 diff --git a/src/core/threading_switch.cpp b/src/core/threading_switch.cpp
-index 840fdd8..00f71cc 100644
+index 840fdd8..8df2050 100644
 --- a/src/core/threading_switch.cpp
 +++ b/src/core/threading_switch.cpp
-@@ -28,7 +28,9 @@
+@@ -21,6 +21,7 @@
+ #include <switch.h>
+ 
+ #include <errno.h>
++#include <stdarg.h>
+ #include <malloc.h>
+ #include <sched.h>
+ #include <stdio.h>
+@@ -28,7 +29,9 @@
  
  #include <cstring>
  #include <mutex>
@@ -871,7 +1101,7 @@ index 840fdd8..00f71cc 100644
  #include <rex/cvar.h>
  
  #include <sys/stat.h>
-@@ -495,6 +497,43 @@ struct IdleSample {
+@@ -495,6 +498,43 @@ struct IdleSample {
  IdleSample g_idle[4];
  }  // namespace
  
@@ -915,7 +1145,7 @@ index 840fdd8..00f71cc 100644
  Result __real_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affinity_mask);
  Result __wrap_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affinity_mask) {
    EnsureSystemCore();
-@@ -526,6 +565,74 @@ int RexSwitchInitSystemCore(void) {
+@@ -526,6 +566,193 @@ int RexSwitchInitSystemCore(void) {
    return g_system_core.load(std::memory_order_relaxed);
  }
  
@@ -953,44 +1183,163 @@ index 840fdd8..00f71cc 100644
 +  return changed;
 +}
 +
-+int RexSwitchQuietOtherThreads(void) {
-+  (void)RexSwitchSetCoreLayout(0);
-+  const Handle mine = threadGetCurHandle();
-+  auto& r = register_value();
-+  std::lock_guard<std::mutex> lock(r.m);
-+  int changed = 0;
-+  for (const auto& [thread, handle] : r.map) {
-+    if (handle != mine) changed += R_SUCCEEDED(svcSetThreadPriority(handle, 0x3B));
++/*
++ * the-crew-nx (2026-12-28): closing. The console's own menus stayed stuck after leaving with + and - (tests 6, 12, 14, 16
++ * and 18, always from the icon: four cores). Two things were left behind, and both are taken care of below:
++ *  - only the XThreads are in the registry above (xthread.cpp), so "quieting the other threads" skipped the ones made any
++ *    other way: the audio output (0x2A, on the system core and nowhere else), the profiler, the shader compiler, the log...
++ *    RexSwitchPerfThreads knows every thread of the process (switch_perf.cpp wraps threadCreate).
++ *  - the request to close went out with the game still in the "suspend me when HOME opens, but tell me" mode, with its
++ *    window open and with its threads stopped. libnx's own order (_appletCleanup) is: window closed, mode "do not
++ *    suspend", boost off, and only then ISelfController::Exit, with nobody stopped.
++ * Each step goes to a file, written and flushed on the spot with the file system's own calls: whatever the last line says
++ * is how far it got. The lines after the request say how long the process lived and what its threads were doing.
++ */
++__attribute__((weak)) int RexSwitchPerfThreads(uint32_t* handles, const char** names, int max);  // switch_perf.cpp
++void __nx_win_exit(void);  // libnx: closes the default window, its layer and vi (safe to run again)
++
++namespace {
++FsFile g_exit_file{};
++bool g_exit_open = false;
++s64 g_exit_at = 0;
++u64 g_exit_start = 0;
++
++constexpr int kExitThreads = 160;
++struct ExitThread {
++  Handle handle;
++  const char* name;
++  u64 ticks;
++};
++ExitThread g_exit_threads[kExitThreads];
++int g_exit_thread_count = 0;
++
++// Every other thread of the process, or at least the registered ones.
++void ListExitThreads() {
++  static uint32_t handles[kExitThreads];
++  static const char* names[kExitThreads];
++  int n = 0;
++  if (RexSwitchPerfThreads) {
++    n = RexSwitchPerfThreads(handles, names, kExitThreads);
++  } else {
++    auto& r = register_value();
++    std::lock_guard<std::mutex> lock(r.m);
++    for (const auto& [thread, handle] : r.map) {
++      if (n < kExitThreads) names[n] = "?", handles[n++] = handle;
++    }
 +  }
++  const Handle mine = threadGetCurHandle();
++  g_exit_thread_count = 0;
++  for (int i = 0; i < n; ++i) {
++    if (handles[i] != mine) g_exit_threads[g_exit_thread_count++] = {handles[i], names[i], 0};
++  }
++}
++}  // namespace
++
++void RexSwitchExitTraceOpen(const char* path) {
++  if (g_exit_open || !path) return;
++  g_exit_start = armGetSystemTick();
++  FsFileSystem* const sd = fsdevGetDeviceFileSystem("sdmc");
++  if (!sd) return;
++  char p[FS_MAX_PATH] = {};
++  const char* const colon = strchr(path, ':');
++  snprintf(p, sizeof(p), "%s", colon ? colon + 1 : path);
++  (void)fsFsCreateFile(sd, p, 0, 0);  // already there: fine
++  if (R_FAILED(fsFsOpenFile(sd, p, FsOpenMode_Write | FsOpenMode_Append, &g_exit_file))) return;
++  if (R_FAILED(fsFileGetSize(&g_exit_file, &g_exit_at))) g_exit_at = 0;
++  if (g_exit_at > 128 * 1024 && R_SUCCEEDED(fsFileSetSize(&g_exit_file, 0))) g_exit_at = 0;
++  g_exit_open = true;
++}
++
++void RexSwitchExitTrace(const char* format, ...) {
++  if (!g_exit_open) return;
++  static char line[512];  // only the thread that closes writes here
++  const u64 now = armGetSystemTick();
++  int n = snprintf(line, sizeof(line), "%8.2f s  +%5llu ms  ", double(armTicksToNs(now)) / 1e9,
++                   (unsigned long long)(armTicksToNs(now - g_exit_start) / 1000000));
++  va_list args;
++  va_start(args, format);
++  n += vsnprintf(line + n, sizeof(line) - size_t(n) - 1, format, args);
++  va_end(args);
++  n = std::min(n, int(sizeof(line)) - 2);
++  line[n++] = '\n';
++  if (R_SUCCEEDED(fsFileWrite(&g_exit_file, g_exit_at, line, u64(n), FsWriteOption_Flush))) g_exit_at += n;
++}
++
++int RexSwitchQuietOtherThreads(void) {
++  (void)RexSwitchSetCoreLayout(0);  // and those made from now on
++  ListExitThreads();
++  const u32 all = RexSwitchProcessCoreMask();
++  const u32 system = __builtin_popcount(all) >= 4 ? 1u << (31 - __builtin_clz(all)) : 0u;
++  int changed = 0, left = 0;
++  for (int i = 0; i < g_exit_thread_count; ++i) {
++    const ExitThread& t = g_exit_threads[i];
++    s32 preferred = 0, priority = 0;
++    u64 mask = 0;
++    const bool known = R_SUCCEEDED(svcGetThreadPriority(&priority, t.handle)) &&
++                       R_SUCCEEDED(svcGetThreadCoreMask(&preferred, &mask, t.handle));
++    if (!known) continue;  // it has ended
++    if (system && mask == system) {
++      RexSwitchExitTrace("en el nucleo del sistema: %s, prioridad 0x%X", t.name[0] ? t.name : "(sin nombre)", unsigned(priority));
++    }
++    if (system && (mask & system) &&
++        R_FAILED(__real_svcSetThreadCoreMask(t.handle, -1, (mask & ~u64(system)) ? u32(mask) & ~system : all & ~system))) {
++      ++left;
++    }
++    changed += R_SUCCEEDED(svcSetThreadPriority(t.handle, 0x3B));
++  }
++  RexSwitchExitTrace("%d hilos apartados de %d; %d no han salido del nucleo del sistema", changed, g_exit_thread_count, left);
 +  return changed;
 +}
 +
 +void RexSwitchAskToClose(void) {
++  const AppletType type = appletGetAppletType();
 +  Service* const self = appletGetServiceSession_SelfController();
-+  if (!self || !serviceIsActive(self)) return;
-+  const Handle mine = threadGetCurHandle();
-+  std::vector<Handle> others;
-+  {
-+    auto& r = register_value();
-+    std::lock_guard<std::mutex> lock(r.m);
-+    for (const auto& [thread, handle] : r.map) {
-+      if (handle != mine) others.push_back(handle);
++  if ((type != AppletType_Application && type != AppletType_SystemApplication) || !self || !serviceIsActive(self)) {
++    RexSwitchExitTrace("tipo de programa %d: salida normal de libnx", int(type));
++    return;
++  }
++  __nx_win_exit();
++  RexSwitchExitTrace("ventana devuelta");
++  const Result focus = appletSetFocusHandlingMode(AppletFocusHandlingMode_NoSuspend);
++  const Result boost = appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
++  RexSwitchExitTrace("modo sin suspender 0x%X, sin refuerzo 0x%X; se pide el cierre", focus, boost);
++  for (int i = 0; i < g_exit_thread_count; ++i) {
++    ExitThread& t = g_exit_threads[i];
++    if (R_FAILED(svcGetInfo(&t.ticks, InfoType_ThreadTickCount, t.handle, UINT64_MAX))) t.ticks = 0;
++  }
++  const u64 asked = armGetSystemTick();
++  const Result rc = serviceDispatch(self, 0);  // ISelfController::Exit
++  RexSwitchExitTrace("cierre pedido al sistema: 0x%X", rc);
++  if (R_FAILED(rc)) return;
++  // The system ends the process here. Nobody is stopped and no service is closed; if it takes long, what is running.
++  for (u64 wait_ms = 20; armTicksToNs(armGetSystemTick() - asked) < 10'000'000'000ull; wait_ms = std::min<u64>(wait_ms * 2, 1000)) {
++    svcSleepThread(s64(wait_ms) * 1'000'000);
++    const u64 elapsed = std::max<u64>(armGetSystemTick() - asked, 1);
++    u64 total = 0, most = 0;
++    const char* who = "nadie";
++    int alive = 0;
++    for (int i = 0; i < g_exit_thread_count; ++i) {
++      const ExitThread& t = g_exit_threads[i];
++      u64 ticks = 0;
++      if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, t.handle, UINT64_MAX))) continue;
++      ++alive;
++      const u64 used = ticks - t.ticks;
++      total += used;
++      if (used > most) most = used, who = t.name[0] ? t.name : "(sin nombre)";
 +    }
++    RexSwitchExitTrace("sigue vivo %llu ms despues; %d hilos, %llu %% de procesador, el que mas %s con %llu %%",
++                       (unsigned long long)(armTicksToNs(elapsed) / 1000000), alive, (unsigned long long)(total * 100 / elapsed), who,
++                       (unsigned long long)(most * 100 / elapsed));
 +  }
-+  // From here to the end only system calls: whoever is stopped may own any lock, the heap's too.
-+  for (Handle& h : others) {
-+    if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) h = INVALID_HANDLE;
-+  }
-+  if (R_SUCCEEDED(serviceDispatch(self, 0))) svcSleepThread(4'000'000'000ll);  // ISelfController::Exit
-+  for (const Handle h : others) {
-+    if (h != INVALID_HANDLE) (void)svcSetThreadActivity(h, ThreadActivity_Runnable);
-+  }
++  // libnx would sleep here for ever, with the console waiting for us. Better the system's error message than a stuck menu.
++  RexSwitchExitTrace("el sistema no ha cerrado el juego en 10 s: se acaba por las malas (svcExitProcess)");
++  svcExitProcess();
 +}
 +
  unsigned RexSwitchProcessCoreMask(void) {
    EnsureSystemCore();
    return g_process_mask.load(std::memory_order_relaxed);
-@@ -618,6 +725,19 @@ int RexSwitchEnsureForwarderNpdm(void) {
+@@ -618,6 +845,19 @@ int RexSwitchEnsureForwarderNpdm(void) {
    std::memcpy(npdm + kForwarderNpdmAci0 + 0x10, &program, 8);
    std::memcpy(npdm + kForwarderNpdmAcid + 0x210, &program, 8);
    std::memcpy(npdm + kForwarderNpdmAcid + 0x218, &program, 8);
@@ -1011,10 +1360,10 @@ index 840fdd8..00f71cc 100644
    std::snprintf(dir, sizeof(dir), "sdmc:/atmosphere/contents/%016llX/exefs", (unsigned long long)program);
    std::snprintf(path, sizeof(path), "%s/main.npdm", dir);
 diff --git a/src/core/threading_switch.h b/src/core/threading_switch.h
-index 205e19c..e2a68d2 100644
+index 205e19c..41834e6 100644
 --- a/src/core/threading_switch.h
 +++ b/src/core/threading_switch.h
-@@ -182,6 +182,18 @@ bool RexSwitchPinCurrentThreadToCore(int core);
+@@ -182,6 +182,21 @@ bool RexSwitchPinCurrentThreadToCore(int core);
  int RexSwitchInitSystemCore(void);        /* after the toml is read: applies the settings, returns the system core or -1 */
  unsigned RexSwitchProcessCoreMask(void);  /* InfoType_CoreMask, 0x7 if the kernel does not say */
  int RexSwitchSystemCore(void);
@@ -1022,12 +1371,15 @@ index 205e19c..e2a68d2 100644
 + * core; 1: the threads pinned to it (audio) there, the rest on the others; 2: as 1 and the rest on every core. Returns how
 + * many threads changed (0 with three cores). */
 +int RexSwitchSetCoreLayout(int layout);
-+/* The Crew: before the process asks the system to close it: every other registered thread off the system core and at the
-+ * lowest priority. They keep running until the system ends the process, and must not take time from its menus. */
++/* The Crew: before the process asks the system to close it: every other thread of the process off the system core and at
++ * the lowest priority. They keep running until the system ends the process, and must not take time from its menus. */
 +int RexSwitchQuietOtherThreads(void);
-+/* The Crew: the last step after that: stops every other registered thread and asks the system to close the process
-+ * (ISelfController::Exit, without closing the services first). Returns only if nobody has ended it in 4 s. */
++/* The Crew: the last step after that: gives the window back and asks the system to close the process as libnx does
++ * (ISelfController::Exit). Returns only if this is not an application or the request is refused: then __libnx_exit. */
 +void RexSwitchAskToClose(void);
++/* The Crew: the steps of closing, one line each, written and flushed at once ("sdmc:/..." or "/..."). One thread only. */
++void RexSwitchExitTraceOpen(const char* path);
++void RexSwitchExitTrace(const char* format, ...) __attribute__((format(printf, 1, 2)));
 +/* How long a thread looks at a taken mutex before it sleeps in the kernel, in microseconds (0: not at all, libnx's way). */
 +void RexSwitchSetLockSpin(unsigned microseconds);
  int RexSwitchSystemCoreMode(void);
@@ -1055,10 +1407,10 @@ index 9385f6c..9f83c9a 100644
      devices/stfs_container_entry.cpp
 diff --git a/src/filesystem/devices/deferred_save.cpp b/src/filesystem/devices/deferred_save.cpp
 new file mode 100644
-index 0000000..7c50e91
+index 0000000..d2b44ce
 --- /dev/null
 +++ b/src/filesystem/devices/deferred_save.cpp
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,399 @@
 +#include <rex/filesystem/deferred_save.h>
 +
 +#include <algorithm>
@@ -1086,15 +1438,21 @@ index 0000000..7c50e91
 +constexpr auto kGone = std::chrono::milliseconds(2000);       // deleted and not created again: it was meant
 +constexpr auto kForgotten = std::chrono::milliseconds(3000);  // still open after this long: written all the same
 +constexpr auto kRetry = std::chrono::milliseconds(5000);
++constexpr auto kMoment = std::chrono::milliseconds(25);
++constexpr int kInsist = 20;
 +constexpr size_t kPiece = 64 * 1024;  // so that the game's reads get their turn at the card
 +constexpr const char* kNew = ".new";
++constexpr const char* kPrevious = ".bak";  // the save before the last one, whole
++constexpr const char* kStart = ".start";   // the one there was when the program started
++constexpr const char* kBroken = ".broken";
 +
 +struct Saved {
 +  std::filesystem::path path;
 +  std::vector<uint8_t> data;
 +  bool exists = false;
++  bool replaced = false;  // the one of the start is already put aside
 +  int handles = 0;  // of those that can write
-+  uint64_t version = 0, written = 0;
++  uint64_t version = 0, written = 0, refused = 0;
 +  Clock::time_point changed{}, not_before{};
 +};
 +
@@ -1102,6 +1460,7 @@ index 0000000..7c50e91
 +  std::mutex lock;
 +  std::condition_variable wake, done;
 +  std::string suffix;
++  Whole whole = nullptr;
 +  std::map<std::filesystem::path, std::shared_ptr<Saved>> files;
 +  bool started = false, hurry = false;
 +};
@@ -1111,11 +1470,14 @@ index 0000000..7c50e91
 +  return *s;
 +}
 +
-+std::filesystem::path NewPath(const std::filesystem::path& path) {
++std::filesystem::path With(const std::filesystem::path& path, const char* ending) {
 +  auto p = path;
-+  p += kNew;
++  p += ending;
 +  return p;
 +}
++
++// Never half a save on the disk: neither the one of a game stopped in the middle nor one just emptied to be written again
++bool IsWhole(const std::vector<uint8_t>& data) { return !G().whole || G().whole(data.data(), data.size()); }
 +
 +bool ReadAll(const std::filesystem::path& path, std::vector<uint8_t>* out) {
 +  std::error_code ec;
@@ -1133,20 +1495,30 @@ index 0000000..7c50e91
 +  return true;
 +}
 +
-+// The new file takes the old one's place. Horizon does not rename over a file that exists.
-+bool Replace(const std::filesystem::path& from, const std::filesystem::path& to) {
-+  std::error_code ec;
-+#if !REX_PLATFORM_SWITCH
-+  std::filesystem::rename(from, to, ec);
-+  if (!ec) return true;
-+#endif
-+  std::filesystem::remove(to, ec);
-+  std::filesystem::rename(from, to, ec);
-+  return !ec;
++bool WholeOnDisk(const std::filesystem::path& path) {
++  std::vector<uint8_t> data;
++  return ReadAll(path, &data) && IsWhole(data);
 +}
 +
-+bool WriteAll(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
-+  const auto fresh = NewPath(path);
++// The old file is not deleted but put aside: ".start" the first time since the program started and ".bak" the others.
++// Someone else may be looking at it for a moment (an antivirus, on the PC): it insists before deleting it. Returns where it is now.
++std::filesystem::path PutAside(const std::filesystem::path& path, bool replaced) {
++  std::error_code ec;
++  if (!std::filesystem::exists(path, ec)) return {};
++  std::filesystem::remove(With(path, kPrevious), ec);  // of the start on, ".bak" is never older than ".start"
++  const auto aside = With(path, replaced ? kPrevious : kStart);
++  for (int i = 0; i < kInsist; ++i) {
++    if (!replaced) std::filesystem::remove(aside, ec);
++    std::filesystem::rename(path, aside, ec);
++    if (!ec) return aside;
++    std::this_thread::sleep_for(kMoment);
++  }
++  std::filesystem::remove(path, ec);
++  return {};
++}
++
++// To the file next to it, "<name>.new"
++bool WriteNew(const std::filesystem::path& fresh, const std::vector<uint8_t>& data) {
 +  FILE* const f = OpenFile(fresh, "wb");
 +  if (!f) return false;
 +  fclose(f);
@@ -1160,7 +1532,25 @@ index 0000000..7c50e91
 +  }
 +  handle->Flush();
 +  handle.reset();
-+  return Replace(fresh, path);
++  std::vector<uint8_t> back;  // what the card says it has, before giving up the old one
++  return ReadAll(fresh, &back) && back == data;
++}
++
++// The new file takes the old one's place only when it is finished. Horizon does not rename over a file that exists.
++// Wherever it is cut there is a whole save, and Recover finds it.
++bool WriteAll(const std::filesystem::path& path, const std::vector<uint8_t>& data, bool replaced) {
++  const auto fresh = With(path, kNew);
++  if (!WriteNew(fresh, data)) return false;
++  const auto aside = PutAside(path, replaced);
++  std::error_code ec, ignored;
++  for (int i = 0; i < kInsist; ++i) {
++    std::filesystem::rename(fresh, path, ec);
++    if (!ec) return true;
++    std::this_thread::sleep_for(kMoment);
++  }
++  if (!aside.empty()) std::filesystem::rename(aside, path, ignored);  // the game must always find one
++  REXFS_ERROR("[save] '{}' could not take its place: {}", rex::path_to_utf8(path.filename()), ec.message());
++  return false;
 +}
 +
 +void Loop() {
@@ -1176,6 +1566,15 @@ index 0000000..7c50e91
 +    for (auto& [path, f] : g.files) {
 +      if (f->version == f->written) continue;
 +      auto when = f->changed + (f->handles ? kForgotten : f->exists ? kQuiet : kGone);
++      if (f->exists && !IsWhole(f->data)) {
++        if (now >= f->changed + kForgotten && f->refused != f->version) {
++          f->refused = f->version;
++          REXFS_WARN("[save] '{}': half written for a while ({} bytes, {} handles); the one on the disk stays",
++                     rex::path_to_utf8(f->path.filename()), f->data.size(), f->handles);
++        }
++        if (f->refused != f->version) next = std::min(next, f->changed + kForgotten);
++        continue;
++      }
 +      if (g.hurry) {
 +        if (f->handles) continue;  // the game was stopped halfway through this save: the one on the disk is whole
 +        when = now;
@@ -1201,11 +1600,11 @@ index 0000000..7c50e91
 +    l.unlock();
 +    bool good;
 +    if (exists) {
-+      good = WriteAll(todo->path, data);
++      good = WriteAll(todo->path, data, todo->replaced);
 +    } else {
 +      std::error_code ec;
-+      std::filesystem::remove(todo->path, ec);
-+      good = !ec;
++      PutAside(todo->path, todo->replaced);
++      good = !std::filesystem::exists(todo->path, ec);
 +    }
 +    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - now).count();
 +    if (good) {
@@ -1218,6 +1617,7 @@ index 0000000..7c50e91
 +    l.lock();
 +    if (good) {
 +      todo->written = version;
++      todo->replaced = true;
 +    } else {
 +      todo->not_before = Clock::now() + kRetry;
 +    }
@@ -1242,7 +1642,11 @@ index 0000000..7c50e91
 +  if (!f) {
 +    f = std::make_shared<Saved>();
 +    f->path = path.lexically_normal();
-+    f->exists = ReadAll(f->path, &f->data);
++    std::error_code ec;
++    for (int i = 0; !(f->exists = ReadAll(f->path, &f->data)) && i < 5 && std::filesystem::exists(f->path, ec); ++i) {
++      REXFS_ERROR("[save] '{}' is there but could not be read", rex::path_to_utf8(f->path));  // not the same as a new player
++      std::this_thread::sleep_for(std::chrono::milliseconds(50));
++    }
 +    if (!f->exists) f->data.clear();
 +  }
 +  return f;
@@ -1292,7 +1696,15 @@ index 0000000..7c50e91
 +};
 +}  // namespace
 +
-+void Enable(const std::string& suffix) { G().suffix = suffix; }
++void Enable(const std::string& suffix, Whole whole) {
++  G().suffix = suffix;
++  G().whole = whole;
++}
++
++bool IsOurs(const std::filesystem::path& host_path) {
++  const auto ending = host_path.extension();
++  return (ending == kNew || ending == kPrevious || ending == kStart || ending == kBroken) && Handles(host_path.parent_path() / host_path.stem());
++}
 +
 +bool Handles(const std::filesystem::path& host_path) {
 +  const std::string& suffix = G().suffix;
@@ -1304,23 +1716,39 @@ index 0000000..7c50e91
 +
 +void Recover(const std::filesystem::path& folder) {
 +  if (G().suffix.empty()) return;
-+  std::vector<std::filesystem::path> left;
++  std::vector<std::filesystem::path> saves;
 +  std::error_code ec;
 +  for (std::filesystem::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-+    if (it->path().extension() == kNew && Handles(it->path().parent_path() / it->path().stem())) left.push_back(it->path());
++    const auto path = it->path().extension() == kNew ? it->path().parent_path() / it->path().stem() : it->path();
++    if (Handles(path) && std::find(saves.begin(), saves.end(), path) == saves.end()) saves.push_back(path);
 +  }
-+  for (const auto& fresh : left) {
-+    const auto path = fresh.parent_path() / fresh.stem();
++  for (const auto& path : saves) {
++    const auto fresh = With(path, kNew), previous = With(path, kPrevious);
 +    const std::string name = rex::path_to_utf8(path.filename());
-+    if (std::filesystem::exists(path, ec)) {
++    const bool there = std::filesystem::exists(path, ec), started = std::filesystem::exists(fresh, ec);
++    if (there && WholeOnDisk(path)) {
++      if (!started) continue;
 +      // Cut while writing: the old one is whole
 +      std::filesystem::remove(fresh, ec);
 +      REXFS_WARN("[save] '{}': an unfinished write was discarded; the previous save stays", name);
-+    } else {
-+      // Cut between removing the old one and renaming: the new one is whole
-+      std::filesystem::rename(fresh, path, ec);
-+      REXFS_WARN("[save] '{}': recovered from an interrupted write ({})", name, ec ? ec.message() : "good");
++      continue;
 +    }
++    // Missing or broken: the new one if it was finished (cut between moving the old one and renaming), or the previous one
++    const bool finished = started && WholeOnDisk(fresh);
++    std::vector<uint8_t> data;
++    if (!finished && !(((ReadAll(previous, &data) && IsWhole(data)) || (ReadAll(With(path, kStart), &data) && IsWhole(data))) &&
++                       WriteNew(fresh, data))) {
++      if (started) std::filesystem::remove(fresh, ec);
++      REXFS_ERROR("[save] '{}': {}, and there is no whole copy to put in its place", name, there ? "broken" : "missing");
++      continue;
++    }
++    if (there) {
++      std::filesystem::remove(With(path, kBroken), ec);
++      std::filesystem::rename(path, With(path, kBroken), ec);
++    }
++    std::filesystem::rename(fresh, path, ec);
++    REXFS_WARN("[save] '{}' was {}: recovered from {} ({})", name, there ? "broken" : "missing",
++               finished ? "an interrupted write" : "the previous save", ec ? ec.message() : "good");
 +  }
 +}
 +
@@ -1371,7 +1799,10 @@ index 0000000..7c50e91
 +  g.wake.notify_all();
 +  const bool good = g.done.wait_for(l, std::chrono::milliseconds(milliseconds), [&g] {
 +    return std::all_of(g.files.begin(), g.files.end(),
-+                       [](const auto& f) { return f.second->handles || f.second->version == f.second->written; });
++                       [](const auto& f) {
++                         const Saved& s = *f.second;
++                         return s.handles || s.version == s.written || (s.exists && !IsWhole(s.data));
++                       });
 +  });
 +  g.hurry = false;
 +  g.wake.notify_all();
@@ -1380,7 +1811,7 @@ index 0000000..7c50e91
 +
 +}  // namespace rex::filesystem::deferred_save
 diff --git a/src/filesystem/devices/host_path_device.cpp b/src/filesystem/devices/host_path_device.cpp
-index 63b78cf..b7b644e 100644
+index 63b78cf..4a62e8e 100644
 --- a/src/filesystem/devices/host_path_device.cpp
 +++ b/src/filesystem/devices/host_path_device.cpp
 @@ -18,6 +18,7 @@
@@ -1412,6 +1843,14 @@ index 63b78cf..b7b644e 100644
        g_stats_in_sd.fetch_add(1, std::memory_order_relaxed);
        if (rex::filesystem::GetInfo(exact_path, &exact_info)) {
          auto* exact_child = HostPathEntry::Create(this, current_entry, exact_path, exact_info);
+@@ -263,6 +271,7 @@ size_t HostPathDevice::MergeEntry(HostPathEntry* entry,
+ void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {
+   auto child_infos = rex::filesystem::ListFiles(parent_entry->host_path());
+   for (auto& child_info : child_infos) {
++    if (!read_only_ && deferred_save::IsOurs(parent_entry->host_path() / child_info.name)) continue;
+     auto child = HostPathEntry::Create(this, parent_entry,
+                                        parent_entry->host_path() / child_info.name, child_info);
+     parent_entry->children_.push_back(std::unique_ptr<Entry>(child));
 diff --git a/src/filesystem/devices/host_path_entry.cpp b/src/filesystem/devices/host_path_entry.cpp
 index 65a2e9b..a6df31d 100644
 --- a/src/filesystem/devices/host_path_entry.cpp
@@ -2913,10 +3352,43 @@ index 49e374a..8d6621f 100644
      *out_bytes_read = uint32_t(bytes_read);
    }
 diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
-index 9b7b913..fc6463d 100644
+index 9b7b913..2456fff 100644
 --- a/src/system/xmemory.cpp
 +++ b/src/system/xmemory.cpp
-@@ -2397,12 +2397,6 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
+@@ -1761,10 +1761,29 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t
+   uint32_t max_base_page_number = high_page_number + 1 - page_count;
+   if (top_down) {
+     max_base_page_number -= max_base_page_number % page_scan_stride;
+-    for (int64_t base_page_number = max_base_page_number; base_page_number >= low_page_number;
+-         base_page_number -= page_scan_stride) {
+-      if (page_table_[base_page_number].state != 0) {
++    // thecrew-nx: games that allocate every frame walked this whole table one
++    // page at a time (1% of the render thread, and up to 1 MB of the console's
++    // shared 2 MB cache). A taken page says where its region starts, so jump
++    // below it. If that finds nothing, look again page by page.
++    bool jump_regions = true;
++    for (int64_t base_page_number = max_base_page_number;; base_page_number -= page_scan_stride) {
++      if (base_page_number < low_page_number) {
++        if (!jump_regions || max_base_page_number < low_page_number) {
++          break;
++        }
++        jump_regions = false;
++        base_page_number = max_base_page_number;
++      }
++      const PageEntry& base_entry = page_table_[base_page_number];
++      if (base_entry.state != 0) {
+         // Base page not free, skip to next usable page.
++        if (jump_regions && base_entry.base_address <= base_page_number) {
++          // Highest base whose range ends before the region starts.
++          int64_t below = int64_t(base_entry.base_address) - page_count;
++          // The stride added here cancels out the loop logic.
++          base_page_number =
++              below < 0 ? -1 : below - below % page_scan_stride + page_scan_stride;
++        }
+         continue;
+       }
+       // Check requested range to ensure free.
+@@ -2397,12 +2416,6 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
  bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
    auto global_lock = global_critical_region_.Acquire(rex::thread::LockSource::kWriteWatchAnnounced);
  
@@ -2929,7 +3401,7 @@ index 9b7b913..fc6463d 100644
    // Must invalidate here because the range being released may be reused in
    // another mapping of physical memory - but callback flags are set in each
    // heap separately (https://github.com/xenia-project/xenia/issues/1559 -
-@@ -2417,7 +2411,16 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+@@ -2417,7 +2430,16 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
                       true);
    }
  
@@ -2971,6 +3443,27 @@ index 90f2dfa..0accbe1 100644
 -
    if (as_type == -1) {
      as_type = header->type;
+   }
+diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
+index 2d13ac8..a848187 100644
+--- a/src/system/xsocket.cpp
++++ b/src/system/xsocket.cpp
+@@ -110,7 +110,16 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
+ }
+ 
+ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
++#if REX_PLATFORM_WIN32
++  // the-crew-nx: on the PC (tests only) listen on this machine alone. Listening on every interface makes the Windows firewall ask
++  // for permission each time an executable with a new name runs, and nobody plays through the network here.
++  sockaddr_in local;
++  std::memcpy(&local, name, sizeof(local));
++  if (local.sin_addr.s_addr == htonl(INADDR_ANY)) local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  int ret = bind(native_handle_, (sockaddr*)&local, sizeof(local));
++#else
+   int ret = bind(native_handle_, (sockaddr*)name, name_len);
++#endif
+   if (ret < 0) {
+     return X_STATUS_UNSUCCESSFUL;
    }
 diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
 index ee8ff6a..86de84a 100644
@@ -3115,18 +3608,19 @@ index ee8ff6a..86de84a 100644
        // Set thread ID override. This is used by logging.
        rex::thread::set_current_thread_id(thread->handle());
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index 67d74ff..87d8dc4 100644
+index 67d74ff..418ac67 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
-@@ -63,6 +63,7 @@ extern "C" {
+@@ -63,6 +63,8 @@ extern "C" {
  extern u32 __nx_applet_exit_mode;
  NX_NORETURN void __libnx_exit(int rc);
  void RexSwitchNeonProbe(void);
 +void RexSwitchAskToClose(void);       // threading_switch.cpp
++void RexSwitchExitTrace(const char* format, ...);
  void RexSwitchRedirectStderr(void);  // switch_crash_hooks.c
  }
  #endif
-@@ -642,7 +643,12 @@ void ReXApp::LaunchModule() {
+@@ -642,7 +644,12 @@ void ReXApp::LaunchModule() {
        OnGuestThreadExit(main_thread.get());
        REXLOG_INFO("Execution complete");
        if (!shutting_down_.load(std::memory_order_acquire)) {
@@ -3140,7 +3634,7 @@ index 67d74ff..87d8dc4 100644
        }
      });
    });
-@@ -681,6 +687,7 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
+@@ -681,6 +688,7 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
      if (rex::ppc::ProbeDump(path))
        REXLOG_INFO("Probe data written to {}", path.string());
    }
@@ -3148,14 +3642,15 @@ index 67d74ff..87d8dc4 100644
    REXLOG_INFO("Title terminated; hard-exiting process.");
    rex::FlushLogging();
  #if REX_PLATFORM_SWITCH
-@@ -691,6 +698,10 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
+@@ -691,6 +699,11 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
    // occurred"): with __nx_applet_exit_mode = 1, libnx closes the services and
    // sends ISelfController::Exit. See windowed_app_main_switch.cpp.
    std::fflush(nullptr);
-+  // the-crew-nx: launched from the icon the process owns the four cores, and the console's power menu stuttered after
-+  // closing (tests 12 and 14) while some fifty threads kept running until the system ended the process. They are stopped
-+  // first and the request goes out at once, straight to the system; if nobody ends us in 4 s, the way below.
++  // the-crew-nx: the same request, step by step and written down (threading_switch.cpp says why). It comes back only when
++  // this is not an application or the system refuses: then, libnx's way.
++  RexSwitchExitTrace("registro escrito");
 +  RexSwitchAskToClose();
++  RexSwitchExitTrace("se sigue por la salida de libnx");
    __nx_applet_exit_mode = 1;
    __libnx_exit(0);
  #else
@@ -3203,7 +3698,7 @@ index 6a9e6f6..d0b9235 100644
  
  
 diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
-index 3f96915..d107851 100644
+index 3f96915..e6bfd72 100644
 --- a/src/ui/switch_perf.cpp
 +++ b/src/ui/switch_perf.cpp
 @@ -44,6 +44,7 @@
@@ -3243,7 +3738,17 @@ index 3f96915..d107851 100644
  extern "C" {
  void _start(void);
  /* rexglue log folder, ending in '/' (switch_crash_hooks.c), and its creation (only when something is written). */
-@@ -123,6 +139,8 @@ std::string ReportPath() {
+@@ -75,6 +91,9 @@ size_t RexGmCommittedBytes(void);
+ size_t RexGmMappedBytes(void);
+ /* 0 = untested, 1 = permissions (watched pages readable), 2 = unmapping. */
+ int RexGmProtectionMode(void);
++/* The window's first address, and a read on a page not in the TLB through the window and through the shadow. */
++uint8_t* RexGmBase(void);
++bool RexGmPageReadNs(double* window_ns, double* shadow_ns);
+ Result __real_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_mem,
+                            size_t stack_sz, int prio, int cpuid);
+ Result __real_threadClose(Thread* t);
+@@ -123,6 +142,8 @@ std::string ReportPath() {
  struct Slot {
    std::atomic<u32> handle{0};
    char name[32]{};
@@ -3252,7 +3757,7 @@ index 3f96915..d107851 100644
    // Only the profiler thread touches these:
    u32 seen = 0;
    u64 last_ticks = 0;
-@@ -280,7 +298,9 @@ void LimitOfMapping(u64* used_mb, u64* cap_mb, u64* process_mb, u64* total_mb) {
+@@ -280,7 +301,9 @@ void LimitOfMapping(u64* used_mb, u64* cap_mb, u64* process_mb, u64* total_mb) {
  u64 g_base = 0, g_text_lo = 0, g_text_hi = 0;
  Thread g_thread;
  
@@ -3263,7 +3768,7 @@ index 3f96915..d107851 100644
    if (!h) {
      return;
    }
-@@ -288,6 +308,8 @@ void Register(Handle h) {
+@@ -288,6 +311,8 @@ void Register(Handle h) {
      u32 expected = 0;
      if (s.handle.compare_exchange_strong(expected, h)) {
        s.name[0] = 0;
@@ -3272,7 +3777,7 @@ index 3f96915..d107851 100644
        return;
      }
    }
-@@ -297,7 +319,9 @@ void Unregister(Handle h) {
+@@ -297,7 +322,9 @@ void Unregister(Handle h) {
    if (!h) {
      return;
    }
@@ -3282,7 +3787,7 @@ index 3f96915..d107851 100644
      u32 expected = h;
      if (s.handle.compare_exchange_strong(expected, 0)) {
        return;
-@@ -307,6 +331,71 @@ void Unregister(Handle h) {
+@@ -307,6 +334,71 @@ void Unregister(Handle h) {
  
  bool InText(u64 addr) { return addr >= g_text_lo && addr < g_text_hi; }
  
@@ -3354,7 +3859,25 @@ index 3f96915..d107851 100644
  void PrintAddr(FILE* f, u64 addr) {
    if (InText(addr)) {
      std::fprintf(f, "image+0x%" PRIx64, addr - g_base);
-@@ -526,30 +615,15 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+@@ -486,6 +578,17 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+                                               : "untested"),
+                 double(counters_now[20] - counters_last[20]) / seconds,
+                 double(counters_now[19] - counters_last[19]) / seconds);
++  {
++    double window_ns = 0.0, shadow_ns = 0.0;
++    if (RexGmPageReadNs(&window_ns, &shadow_ns)) {
++      std::fprintf(f, "     guest memory: window at %p (%s) | a read on a new page: %.0f ns through the window, "
++                      "%.0f ns through the 4 KB pages of its shadow\n",
++                   static_cast<void*>(RexGmBase()),
++                   (reinterpret_cast<uintptr_t>(RexGmBase()) & 0x1FFFFF) ? "NOT on a 2 MB boundary: 4 KB pages"
++                                                                       : "on a 2 MB boundary",
++                   window_ns, shadow_ns);
++    }
++  }
+   // Work the game sends to the GPU, per presented frame. One screen is
+   // 1280x720 = 921,600 pixels.
+   const auto delta = [&](unsigned id) { return double(counters_now[id] - counters_last[id]); };
+@@ -526,30 +629,15 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
    // overclock.
    {
      static bool started = false;
@@ -3386,7 +3909,7 @@ index 3f96915..d107851 100644
      unsigned cores = 0;
      for (unsigned i = 0; i < 64; ++i) {
        cores += unsigned((cores_mask >> i) & 1);
-@@ -1029,9 +1103,14 @@ void ProfilerMain(void*) {
+@@ -1029,9 +1117,14 @@ void ProfilerMain(void*) {
    size_t rr = 0;
    size_t mode_index = 0;
    while (true) {
@@ -3404,7 +3927,7 @@ index 3f96915..d107851 100644
        const size_t idx = rr;
        rr = (rr + 1) % kMaxThreads;
        Slot& s = g_slots[idx];
-@@ -1120,7 +1199,7 @@ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_m
+@@ -1120,7 +1213,7 @@ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_m
                             size_t stack_sz, int prio, int cpuid) {
    const Result rc = __real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid);
    if (R_SUCCEEDED(rc) && t) {
@@ -3413,7 +3936,25 @@ index 3f96915..d107851 100644
    }
    return rc;
  }
-@@ -1294,6 +1373,38 @@ bool RexSwitchPerfSkip(unsigned bit) {
+@@ -1230,6 +1323,17 @@ void RexSwitchPerfHitch(u64 start, u64 end) {
+   }
+ }
+ 
++// the-crew-nx: every live thread of the process (threading_switch.cpp, closing). The names stay where they are.
++int RexSwitchPerfThreads(u32* handles, const char** names, int max) {
++  int n = 0;
++  if (n < max && g_thread.handle != 0) names[n] = "medidor", handles[n++] = g_thread.handle;
++  for (auto& s : g_slots) {
++    const u32 h = s.handle.load();
++    if (h && n < max) names[n] = s.name, handles[n++] = h;
++  }
++  return n;
++}
++
+ void RexSwitchPerfExclusiveCore(int core) {
+   // 10 + K: core K, light guest threads allowed on it too.
+   // 10 + K: light guest threads allowed on K; 20 + K: the render thread raised above the ring thread.
+@@ -1294,6 +1398,38 @@ bool RexSwitchPerfSkip(unsigned bit) {
    return (g_skip_mask.load(std::memory_order_relaxed) & bit) != 0;
  }
  

@@ -227,8 +227,8 @@ void CrewRegalos(const PPCContext& antes, uint8_t* base, uint32_t marcha) {
 // Las misiones de los DLC (faccion, 16) tambien estan en los discos, apagadas: la mision con +0x350 a 0 y su marca del mapa escondida (+4). Los
 // servidores las encendian. Con ellas encendidas, el juego decide cuales estan abiertas como con las demas (8263B4A0: habilidades 33 a 37)
 REXCVAR_DEFINE_BOOL(thecrew_misiones_dlc, false, "The Crew", "Las misiones de los DLC que vienen en los discos salen en el mapa");
-// +0x2F8 es la preparacion que pide (1 calle, 2 todoterreno, 3 rendimiento, 4 rally, 5 circuito) y +0x310 el nivel desde el que se abre
-REXCVAR_DEFINE_BOOL(thecrew_misiones_libres, false, "The Crew", "Las misiones de faccion y de los DLC se corren con cualquier coche preparado para la calle y desde el nivel 1");
+// +0x2F8 es la preparacion que pide (0 de serie, 1 calle, 2 todoterreno, 3 circuito, 4 rally, 5 rendimiento, 6 la que lleve; en PC, 7 Monster, 8 Drift y 9 Drag) y +0x310 el nivel desde el que se abre
+REXCVAR_DEFINE_BOOL(thecrew_misiones_libres, false, "The Crew", "Las misiones de faccion y de los DLC se corren con cualquier coche y desde el nivel 1");
 extern "C" REX_FUNC(sub_82667118);  // marcas, id -> la suya
 extern "C" REX_FUNC(sub_8263B4A0);  // sesion, jugador, id de la recien hecha (-1): que misiones estan abiertas
 static constexpr uint32_t kClaseMision = 0x3A8;  // 0, 2 y 3 historia y habilidades, 1 PvP, 4 a 6 faccion
@@ -253,8 +253,8 @@ void CrewMisiones(const PPCContext& ctx, uint8_t* base) {
   for (uint32_t i = 0; i < hay; ++i) {
     const uint32_t m = REX_LOAD_U32(lista + 4 * i);
     if (!m || REX_LOAD_U32(m + kClaseMision) != 4) continue;
-    if (REX_LOAD_U32(m + 0x2F8) > 5) REX_STORE_U32(m + 0x2F8, 1);  // Drift, Drag y Monster: preparaciones que la 360 no tiene; valen las de calle
-    if (REXCVAR_GET(thecrew_misiones_libres)) REX_STORE_U32(m + 0x2F8, 1), REX_STORE_U32(m + 0x310, 1), ++libres;
+    if (REX_LOAD_U32(m + 0x2F8) > 6) REX_STORE_U32(m + 0x2F8, 6);  // Monster, Drift y Drag: aqui son coches de serie con otro nombre (pc_todo.py). Con el 1, ni ellos valian
+    if (REXCVAR_GET(thecrew_misiones_libres)) REX_STORE_U32(m + 0x2F8, 6), REX_STORE_U32(m + 0x310, 1), ++libres;
     if (REX_LOAD_U8(m + 0x350)) continue;
     PPCContext x = ctx;
     x.r3.u64 = marcas, x.r4.u64 = m + 8;

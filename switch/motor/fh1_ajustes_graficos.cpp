@@ -153,10 +153,12 @@ REXCVAR_DEFINE_UINT32(fh1_intervalo_swap, 0, "Graficos",
 
 // Optional antialiasing on the output, applied live. The Xbox 360 draws the scene with 4x MSAA; the Switch
 // has none (it costs GPU time and hung NVK in another port), and FXAA smooths the edges with little work.
-REXCVAR_DEFINE_STRING(fh1_antialiasing, "smaa", "Graficos",
-                      "Anti-aliasing of the output. smaa (default): SMAA 1x, three passes over the finished frame "
+// the-crew-nx: off by default. The Crew already ends its own frame with FXAA and the SMAA on top changed nothing that
+// could be seen (pruebas/108-graficos/fotos/suavizado.jpg); its 1.4-1.6 ms pay for the PC's textures, filter and rain.
+REXCVAR_DEFINE_STRING(fh1_antialiasing, "off", "Graficos",
+                      "Anti-aliasing of the output. smaa: SMAA 1x, three passes over the finished frame "
                       "(from renut_nx_ultimate_base). fxaa: console FXAA 3.11 (green-as-luma, 2 gathers, cheaper than "
-                      "SMAA). off: none (fh1_msaa is the game's own MSAA, a separate setting). apagado: alias of off")
+                      "SMAA). off (default): none (fh1_msaa is the game's own MSAA, a separate setting). apagado: alias of off")
     .allowed({"off", "fxaa", "smaa", "apagado"});
 
 // Port 728 (renut-ultimate): output upscaler for dynamic resolution (<1.0x).

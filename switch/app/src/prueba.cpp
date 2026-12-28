@@ -522,6 +522,7 @@ static void MandoVivo(uint8_t* e, PPCContext& ctx) {
     const bool vacia = cola.empty();
     while (std::fgets(l, sizeof l, f)) {
       Orden o;
+      if (l[0] == '!') { cola.clear(); desde = Reloj::now(); continue; }  // tira lo que quede por hacer
       if (std::sscanf(l, "%x %lf %d %d %d %d %d %d", &o.b, &o.s, &o.lt, &o.rt, &o.lx, &o.ly, &o.rx, &o.ry) >= 2) cola.push_back(o);
     }
     std::fclose(f);
@@ -543,6 +544,7 @@ static void MandoVivo(uint8_t* e, PPCContext& ctx) {
 #endif
 
 void LibreMando(uint8_t* estado);  // camara libre (libre.cpp)
+void MotoMando(const uint8_t* estado);  // manejo.cpp
 
 // XInputGetState(usuario, estado): con la prueba activa, el mando virtual
 extern "C" REX_FUNC(sub_838B6730) {
@@ -569,7 +571,7 @@ extern "C" REX_FUNC(sub_838B6730) {
 #if defined(_WIN32)
   if (usuario == 0 && estado) MandoVivo(base + estado, ctx);
 #endif
-  if (usuario == 0 && estado && ctx.r3.u32 == 0) thecrew::RelojesMando(base + estado), LibreMando(base + estado);
+  if (usuario == 0 && estado && ctx.r3.u32 == 0) thecrew::RelojesMando(base + estado), LibreMando(base + estado), MotoMando(base + estado);
   if (!activa.load(std::memory_order_relaxed) || usuario != 0 || !estado) return;
   const uint32_t p = lecturas.fetch_add(1, std::memory_order_relaxed) + 1;
   const double s = std::chrono::duration<double>(Reloj::now() - inicio).count();

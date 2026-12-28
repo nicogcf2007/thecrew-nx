@@ -10,9 +10,10 @@ def indice(fat):
         o = 16 + 24 * k; e = struct.unpack_from('<6I', b, o)
         r[f'{e[3]:08X}{e[2]:08X}'] = (o, e[0] & 3, e[0] >> 2, e[4] & 0x3FFFFFFF, e[5] << 2 | e[4] >> 30)  # sitio, esquema, tam, comprimido, posicion
     return b, r
-def cambia(origen, destino, nuevos, anade=False, comprime=None):
+def cambia(origen, destino, nuevos, anade=False, comprime=None, comprime_mas=False):
     """nuevos: {'HASH16': bytes}. Rutas al .fat; el .dat va al lado. Con anade=True, los que no esten se ponen al final (el indice va ordenado por hash).
-    Con comprime=lzo1x.comprime, los que iban comprimidos (esquema 1) lo siguen estando: el juego lee los otros a trocitos."""
+    Con comprime=lzo1x.comprime, los que iban comprimidos (esquema 1) lo siguen estando: el juego lee los otros a trocitos.
+    Con comprime_mas=True tambien se comprimen los que se anaden."""
     a, d = origen[:-4] + '.dat', destino[:-4] + '.dat'
     assert not (os.path.exists(d) and os.path.samefile(a, d)), 'el destino es el original'
     b, idx = indice(origen); b = bytearray(b); t = d + '.tmp'; p = fin = 0; nuevos = {h.upper(): x for h, x in nuevos.items()}
@@ -27,7 +28,7 @@ def cambia(origen, destino, nuevos, anade=False, comprime=None):
             else: w0 = 0
             f.write(x); struct.pack_into('<6I', b, o, w0, e[1], e[2], e[3], (p & 3) << 30 | len(x), p >> 2); p += len(x)
         assert fin == os.path.getsize(a), 'sobra algo al final del .dat'
-        for h in mas: x = nuevos[h]; f.write(x); b += struct.pack('<6I', 0, 0, int(h[8:], 16), int(h[:8], 16), (p & 3) << 30 | len(x), p >> 2); p += len(x)
+        for h in mas: x = nuevos[h]; w0 = len(x) << 2 | 1 if comprime and comprime_mas else 0; x = comprime(x) if w0 else x; f.write(x); b += struct.pack('<6I', w0, 0, int(h[8:], 16), int(h[:8], 16), (p & 3) << 30 | len(x), p >> 2); p += len(x)
     if mas:
         q = 16 + 24 * len(idx); t2 = sorted((b[i:i + 24] for i in range(16, len(b), 24)), key=lambda e: struct.unpack_from('<2I', e, 8)[::-1]); b[16:] = b''.join(t2); struct.pack_into('<I', b, 12, len(t2))
     os.replace(t, d); open(destino + '.tmp', 'wb').write(b); os.replace(destino + '.tmp', destino)

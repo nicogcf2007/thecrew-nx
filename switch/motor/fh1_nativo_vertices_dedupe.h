@@ -98,7 +98,7 @@ class DedupeVertices {
   void NuevoFotograma(uint64_t fotograma) {
     // fotograma_ can never equal kVacia, which marks an unused entry.
     fotograma_ = fotograma == kVacia ? 0 : fotograma;
-    rangos_cursor_ = 0;
+    rangos_cursor_ = grandes_cursor_ = 0;
   }
 
   // The guest may have synchronized with the GPU and rewritten memory: what was recorded
@@ -106,7 +106,7 @@ class DedupeVertices {
   void Olvidar() {
     ++generacion_;
     ++olvidos_;
-    rangos_cursor_ = 0;
+    rangos_cursor_ = grandes_cursor_ = 0;
   }
 
   // true if that range is already copied in this frame's upload buffer. 'offset' then holds
@@ -138,6 +138,8 @@ class DedupeVertices {
       const uint64_t fin = direccion + uint64_t(bytes);
       for (const RangoReciente& r : rangos_) {
         if (r.fotograma != fotograma_ || r.generacion != generacion_ || r.orden != orden) {
+          // The big ranges fill up from their first one: the first unused one of this generation ends the scan.
+          if (&r >= &rangos_[kRangosRecientes] && r.generacion != generacion_) break;
           continue;
         }
         if (direccion >= r.direccion && fin <= r.direccion + uint64_t(r.bytes)) {
@@ -171,14 +173,18 @@ class DedupeVertices {
     e.fotograma = fotograma_;
     e.generacion = generacion_;
     if (bytes >= 512) {
-      RangoReciente& r = rangos_[rangos_cursor_ & (kRangosRecientes - 1)];
+      // The Crew: big ranges apart. Its dynamic buffer (256 KB) is bound "from here to the end" by each draw that reads
+      // it; with the eight recent ones shared with the small ranges it was forgotten and copied whole 8 times a frame.
+      const bool grande = bytes >= kGrande;
+      RangoReciente& r = grande ? rangos_[kRangosRecientes + (grandes_cursor_ & (kRangosGrandes - 1))]
+                                : rangos_[rangos_cursor_ & (kRangosRecientes - 1)];
       r.direccion = direccion;
       r.offset = offset;
       r.fotograma = fotograma_;
       r.bytes = bytes;
       r.generacion = generacion_;
       r.orden = orden;
-      ++rangos_cursor_;
+      ++(grande ? grandes_cursor_ : rangos_cursor_);
     }
   }
 
@@ -227,8 +233,10 @@ class DedupeVertices {
     uint32_t generacion = 0;
     uint32_t orden = 0;
   };
-  std::array<RangoReciente, kRangosRecientes> rangos_{};
-  uint32_t rangos_cursor_ = 0;
+  static constexpr size_t kRangosGrandes = 8;
+  static constexpr uint32_t kGrande = 32768;
+  std::array<RangoReciente, kRangosRecientes + kRangosGrandes> rangos_{};  // the recent ones, then the big ones
+  uint32_t rangos_cursor_ = 0, grandes_cursor_ = 0;
 
   std::array<Entrada, kRanuras> tabla_{};
   uint64_t fotograma_ = 0;

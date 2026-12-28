@@ -59,16 +59,45 @@ def convierte(archivos,mundo=False):
     for m in mt:
         if not falta(m): continue
         if N.clave(m) not in pc: av.append('material que no esta en ningun lado: '+m); continue
-        pon(m,lambda:M.material(depc(m),t)); q=s.get('%016X'%N.clave(m))
+        pon(m,lambda:M.material(depc(m),t,lambda n:T.medio(saca(n)) if saca(n) else None)); q=s.get('%016X'%N.clave(m))
         if q:
             for z in re.findall(rb'(?i)graphics[^\x00-\x1f]+?[.]xbt',q[1]): tx.setdefault(z.decode().lower(),z.decode().lower())
     for z,o in tx.items():
         if not falta(z): continue
         a=saca(o)
         if not a: av.append('textura que no esta en ningun lado: '+z); continue
-        pon(z,lambda:T.xbt(a))
+        pon(z,lambda:textura(z,a))
     return s,av
-if __name__=='__main__':
+def textura(z,a):
+    """la textura z de PC (a) como la lleva la 360"""
+    b=T.xbt(a,cambia=funde(z)); return T.goma(b) if T.GOMA.search(z) else b
+def funde(z):
+    """lo que hay que sumarle a una textura de PC de su textura de reflejo, que la 360 no tiene"""
+    for t,f in((M.F0,T.metal),(M.MASCARA,T.brilla)):
+        r=t.get(z.lower()); r=saca(r) if r else None
+        if r: return f(r)
+def repasa(fat,destino):
+    """rehace los materiales de coche ya convertidos que hay en un vehicles.fat y las texturas que piden, sin tocar lo demas"""
+    from fat_cambia import indice
+    t=tabla(); f0=lambda n:T.medio(saca(n)) if saca(n) else None; os.makedirs(destino,exist_ok=True); hay=indice(fat)[1]; n=[0,0]; tx=set(); rel=lambda z:re.findall(rb'(?i)graphics[^\x00-\x1f]+?[.]xbt',z)
+    def pon(h,b): open(os.path.join(destino,h+'.bin'),'wb').write(b)
+    for h,v in hay.items():
+        i=int(h,16)
+        if i in en360 or i not in pc or v[2]>4000 or v[1] and v[1]>4000: continue
+        b=lee(fat,i)
+        if not b or b[:4]!=b'\0MAT' or M.plantilla(b) not in(M.INTERIOR,M.LUJO,M.PARCHE,M.LLANTA): continue
+        try: q=M.material(saca(i),t,f0)
+        except (ValueError,TypeError) as e: print('  aviso %s: %s'%(h,e)); continue
+        if q!=b: pon(h,q); n[0]+=1; tx|={z.decode().lower() for z in rel(q)}
+    for z in sorted(tx|set(M.F0)|set(M.MASCARA)):
+        h='%016X'%N.clave(z)
+        if N.clave(z) in en360 or h in hay and z not in M.F0 and z not in M.MASCARA: continue
+        a=saca(z)
+        if a: pon(h,textura(z,a)); n[1]+=1
+        else: print('  aviso: no esta',z)
+    print('materiales: %d, texturas: %d'%tuple(n))
+if __name__=='__main__' and sys.argv[1]=='--repasa': repasa(*sys.argv[2:4])
+elif __name__=='__main__':
     d=sys.argv[-1]; os.makedirs(d,exist_ok=True)
     for r in sys.argv[1:-1]:
         s,av=coche(r.lower()); c=collections.defaultdict(lambda:[0,0])

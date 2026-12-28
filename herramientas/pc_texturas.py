@@ -1,6 +1,6 @@
 """Convierte texturas .xbt de The Crew de PC (DDS) al formato de Xbox 360 (mosaico de Xenos, 1/4 de resolucion).
   python -X utf8 herramientas/pc_texturas.py --prueba RUTA...   convierte texturas que hay en las dos versiones y las compara con la buena"""
-import sys,struct
+import re,sys,struct
 import numpy as np
 def l2(n): return max(n-1,0).bit_length()
 def desp(x,y,pitch,b):
@@ -96,18 +96,54 @@ def sueltos(a):
             v=np.frombuffer(a,'<u4',x*y,p).reshape(y,x); p+=4*x*y; v=np.pad(v,((0,bh*4-y),(0,bw*4-x)),'edge'); d=lambda q:(v&q).astype(np.float64)/(q&-q) if q else np.full(v.shape,255.)
             v=np.stack([d(q) for q in mas],-1).reshape(bh,4,bw,4,4).transpose(0,2,1,3,4).reshape(bh,bw,16,4); s.append(np.concatenate([alfa(v[...,3]),tinta(v[...,:3])],-1))
     return s
-def xbt(a,quita=2):
+def pixeles(b,dxt1):
+    """bloques -> (color, transparencia) de 0 a 255, en bloques de 16"""
+    return color(b[...,-8:],dxt1),(np.full(b.shape[:2]+(16,),255.) if dxt1 else bc4(b[...,:8]))
+def medio(a):
+    """color medio de una textura de PC, de 0 a 1; None si es casi todo hueco"""
+    w,h,cc,s=leepc(a)
+    if s is None or cc=='ATI2': return None
+    c=pixeles(s[min(len(s)-1,4)],cc=='DXT1')[0]/255; k=c.mean(-1); return tuple(c[k>.05].mean(0)) if (k>.05).mean()>.2 else None
+def metal(r,fuerza=.35):
+    """para xbt(cambia=): suma al color el del reflejo r (textura de PC) alli donde es metal; en PC los metales tienen el color a negro"""
+    wr,hr,cr,sr=leepc(r)
+    if sr is None or cr=='ATI2': return None
+    def f(s,cc,w,h):
+        o=[]
+        for k,b in enumerate(s):
+            j=next((i for i in range(len(sr)) if max(wr>>i,1)<=max(w>>k,1)),None)
+            if cc not in('DXT1','DXT5') or j is None or sr[j].shape[:2]!=b.shape[:2]: o.append(b); continue
+            c,a=pixeles(b,cc=='DXT1'); m,_=pixeles(sr[j],cr=='DXT1'); l=m.mean(-1,keepdims=True)/255; t=np.clip((l-.3)/.2,0,1)*np.clip(1.4-c.mean(-1,keepdims=True)/90,0,1); n=tinta(np.clip(c+fuerza*t*m,0,255))
+            q=t.max((-1,-2))>0; n=np.where(q[...,None],n,b[...,-8:]) if cc=='DXT5' else np.where((q&((b[...,0].astype(int)|b[...,1].astype(int)<<8)>(b[...,2].astype(int)|b[...,3].astype(int)<<8)))[...,None],n,b); o.append(np.concatenate([b[...,:8],n],-1) if cc=='DXT5' else n)
+        return o
+    return f
+def brilla(r):
+    """para xbt(cambia=): en la mascara de un material de PC, el rojo es sombra; en la 360, cuanto refleja: se quita donde el reflejo r (textura de PC) no es de metal"""
+    wr,hr,cr,sr=leepc(r)
+    if sr is None or cr=='ATI2': return None
+    def f(s,cc,w,h):
+        o=[]
+        for b in s:
+            j=next((x for x in sr if x.shape[:2]==b.shape[:2]),None)
+            if cc!='DXT1' or j is None: o.append(b); continue
+            c=color(b); l=pixeles(j,cr=='DXT1')[0].mean(-1)/255; c[...,0]*=np.clip((l-.3)/.4,0,1); o.append(tinta(c))
+        return o
+    return f
+def xbt(a,quita=2,cambia=None):
     w,h,cc,s=leepc(a); n,=struct.unpack_from('<I',a,8)
     if s is None: s=sueltos(a)
     if s is None: raise ValueError('formato sin convertir '+repr(cc))
     q=min(quita,len(s)-1); s=s[q:]; w,h=max(w>>q,1),max(h>>q,1)
+    if cambia: s=cambia(s,cc,w,h)
     if cc=='ATI2': s=[nm(b) for b in s]
     bb=8 if cc=='DXT1' else 16; f=18 if cc=='DXT1' else 20
     c=a[:4][::-1] if a[:4]==b'TBX\0' else a[:4]
     return b'\0XBT'+struct.pack('>3I',0x0f,0x28,4)+b''.join(a[i:i+4][::-1] for i in range(16,32,4))+a[32:n]+cabecera(w,h,len(s),f,bb)+mosaico(s,w,h,bb)
+GOMA=re.compile(r'(?i)\\i_tire\\maps\\\w+_(ao|o|s)(_b)?[.]xbt$')      # las que van en el sitio de la textura de brillo
 def goma(b,brillo=40/255):
     """la sombra de una goma de PC (_ao, gris) -> la textura _s de las de 360: rojo y azul la sombra, verde el brillo. Sin esto la goma refleja como un espejo"""
-    w,h,f,s=lee360(b); assert f==18; r=[]
+    w,h,f,s=lee360(b); assert f==18; r=[]; m=color(s[0]).reshape(-1,3).mean(0)
+    if m[1]<.6*m[0]: return b                       # ya lleva el brillo aparte
     for m in s:
         m=m.astype(np.int64); c=[m[...,0]|m[...,1]<<8,m[...,2]|m[...,3]<<8]; i=sum(m[...,4+k]<<(8*k) for k in range(4)); g=c[0]>c[1]
         d=[x&0xF81F|np.round((x>>5&63)*brillo).astype(np.int64)<<5 for x in c]; i=np.where(g&(d[0]<=d[1]),0,i)

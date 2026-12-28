@@ -165,6 +165,7 @@ struct TexturaDk {
   uint32_t muestras_seguidas = 0;
   uint32_t aplazamientos = 0;
   uint64_t bytes = 0;
+  uint32_t bytes_pc = 0;  // the-crew-nx: of them, the extra levels from texturas_pc.bin (fh1_texturas_pc.h); 0: none
   // A cubemap of resolved faces: the version of each face it holds, by level (FH1-nx: its mips, level * 6 + face).
   std::array<uint64_t, 6 * 16> caras_version{};
 };
@@ -686,6 +687,15 @@ class RenderDk final : public DestinosNativos {
                    DkImage* destino_directo = nullptr, uint32_t ancho_salida = 0, uint32_t alto_salida = 0,
                    bool con_rampa = false, float nitidez = 0.0f);
   void RecalcularRampa();
+  // the-crew-nx: the PC version's rain (fh1_dk_lluvia.cpp).
+  void LluviaTrasCopia(uint32_t control, uint32_t destino, uint32_t info, uint32_t superficie);
+  bool CrearShadersLluvia();
+  bool CrearRuidoLluvia();
+  void MojarSuelo(const uint32_t* r);
+  void PintarLluvia(const RegistrosCopia& reg);
+  void PasadaLluvia(const std::array<const ImagenDk*, 3>& destinos, uint32_t n, const DkBlendState* mezclas,
+                    uint32_t mascaras, const DkShader* vs, const DkShader* fs,
+                    const std::array<const ImagenDk*, 3>& texturas, DkGpuAddr datos, uint32_t vertices);
   void GuardarCacheSiHaceFalta(bool ya);
   void InformePeriodico();
 
@@ -956,6 +966,13 @@ class RenderDk final : public DestinosNativos {
   std::unordered_map<uint64_t, TexturaDk> texturas_;
   CacheDirecta<uint64_t, TexturaDk, 12> cache_texturas_;  // 4096 entries (2-way); forgets a key on erase
   uint64_t bytes_texturas_ = 0;
+  // the-crew-nx: the PC's levels over the game's textures (thecrew_texturas_pc_mb, fh1_texturas_pc.h)
+  void AbrirTexturasPc();
+  void PedirTexturaPc(uint64_t clave, const TexturaDk& textura, uint32_t formato, size_t bytes_nivel0);
+  void AtenderTexturasPc();  // once per frame, at the swap: puts in place the ones the thread has read
+  std::shared_ptr<class TexturasPc> texturas_pc_;
+  bool texturas_pc_mirado_ = false;
+  uint64_t bytes_pc_ = 0, puestas_pc_ = 0, siguiente_pc_ = 0;
   // Texture checks (the Vulkan path's C3): the sampled recheck of stable textures (fh1_nativo_huellas_muestreo,
   // its guard: the first kMuestrasAComprobar stable rechecks compute both hashes) and the per-frame budget
   // (fh1_nativo_huellas_kb_fotograma). Counters are totals.
@@ -1589,6 +1606,18 @@ class RenderDk final : public DestinosNativos {
   alignas(16) std::array<uint32_t, 384> sombra_compartidas_{};
   // FH1-nx: shader constants written and not yet compared (PeticionDibujo::constantes_sucias, EmpujarSucias).
   std::array<uint64_t, 8> constantes_pendientes_{};
+  void PonerColorPc(uint32_t* constantes);  // the-crew-nx: thecrew_color_pc
+  std::array<float, 4> color_pc_juego_{}, color_pc_puesto_{};
+  // the-crew-nx: the rain. lluvia_paso_: 1 the frame's G-buffer is resolved, 2 its linear depth too, 0 nothing to wet.
+  uint32_t lluvia_paso_ = 0;
+  int32_t lluvia_shaders_ = 0;  // 1 compiled, 2 failed
+  bool lluvia_camara_valida_ = false, lluvia_tono_ = false;
+  std::array<uint32_t, 3> lluvia_vista_{};
+  std::array<uint32_t, 4> lluvia_base_{};  // colour, normals, material, linear depth
+  std::array<float, 16> lluvia_camara_{};
+  DkShader fs_lluvia_suelo_{}, vs_lluvia_{}, fs_lluvia_{};
+  ImagenDk lluvia_ruido_;  // the puddles' noise, 256x256
+  uint32_t color_pc_anotado_ = ~0u;
   // Shader literal overlay state in sombra_vs_/sombra_ps_ (avoids register_file mutate+restore double-dirtying).
   const EntradaShader* lit_vs_actual_ = nullptr;
   const EntradaShader* lit_ps_actual_ = nullptr;

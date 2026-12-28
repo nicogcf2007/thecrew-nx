@@ -336,6 +336,8 @@ namespace fh1::guardia30 {
 void Latir(double ms);
 }  // namespace fh1::guardia30
 
+bool crew_lluvia_sin_smaa();  // the-crew-nx: fh1_dk_lluvia.cpp
+
 namespace fh1::nativo {
 
 // Guest waits handled by the ring thread (fh1_nativo_peticion.h). The Vulkan build defines it in
@@ -3923,6 +3925,10 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
     e.b = reg.rb_copy_dest_base;
   }
   EmitirCieloPendiente();  // a resolve reads the pass's target: the deferred sky goes in first
+  if (lluvia_tono_) {
+    PintarLluvia(reg);  // the-crew-nx: the rain's drops, over the frame the tone mapping has just drawn
+  }
+  LluviaTrasCopia(reg.rb_copy_control, reg.rb_copy_dest_base, reg.rb_copy_dest_info, reg.rb_surface_info);
   const uint32_t control = reg.rb_copy_control;
   seleccion_muestras_ = (control >> 4) & 0x7;  // fh1_msaa: the sample select (Copiar3D's multisampled copies)
   const uint32_t origen = control & 0x7;
@@ -6697,8 +6703,9 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
                        : float(std::clamp(REXCVAR_GET(fh1_dk_dr_nitidez), 0.0, 2.0)))
           : 0.0f;
   // SMAA: without grading/FXAA/FSR, pass 3 writes directly into `salida` with inline gamma ramp.
+  // the-crew-nx: not while it rains (thecrew_lluvia_paga): what it costs pays for the wet ground and the drops.
   const ImagenDk* fuente = &origen;
-  if (smaa) {
+  if (smaa && !crew_lluvia_sin_smaa()) {
     const uint32_t ancho_in = origen.H(ancho), alto_in = origen.H(alto);
     const bool tamano_exacto_origen = ancho_in == origen.ancho_h && alto_in == origen.alto_h;
     const bool fusionar = !graduacion && !fxaa && !usa_fsr && (exacta || tamano_exacto_origen);

@@ -1,5 +1,6 @@
 // Vista desde dentro del coche. El juego la trae (CameraInterior, la numero 6 del gestor de camaras) pero en la 360 el boton
 // de cambiar de camara se la salta a proposito. Aqui entra en la vuelta como una mas.
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 
+#include "moto.h"
 #include "thecrew_init.h"
 
 REXCVAR_DEFINE_BOOL(thecrew_camara_interior, true, "The Crew", "El boton de cambiar de camara pasa tambien por la vista interior");
@@ -73,6 +75,8 @@ REXCVAR_DEFINE_DOUBLE(thecrew_interior_atras, -0.05, "The Crew", "Vista interior
 REXCVAR_DEFINE_DOUBLE(thecrew_interior_abajo, 0.055, "The Crew", "Vista interior: metros que baja la cabeza en el Mustang GT 2011 y el Shelby GT500 2013 (los demas coches, como el juego)");
 REXCVAR_DEFINE_DOUBLE(thecrew_interior_velocidad, 0.0, "The Crew", "Vista interior: cuanto se acerca al volante con la velocidad (0: nada; 1: como el juego)");
 REXCVAR_DEFINE_DOUBLE(thecrew_interior_tirones, 0.25, "The Crew", "Vista interior: cuanto se levanta al acelerar, al frenar y con el nitro (0: nada; 1: como el juego)");
+REXCVAR_DEFINE_DOUBLE(thecrew_moto_alabeo, 0.72, "The Crew", "Vista desde la moto: cuanto se inclina la cabeza con ella (0: nada; 1: lo mismo)");
+REXCVAR_DEFINE_DOUBLE(thecrew_moto_cabeceo, 0.8, "The Crew", "Vista desde la moto: cuanto se levanta la cabeza en un caballito (0: nada; 1: lo mismo)");
 namespace {
 // Los 5,5 cm se midieron en el Mustang GT de 2011. En los demas coches tapan la carretera: van como en el juego, salvo los que tienen aqui su medida.
 // Se conocen por lo que su ficha levanta los ojos (adelante y arriba, en metros)
@@ -226,6 +230,18 @@ extern "C" REX_FUNC(__imp__sub_82718F70) {
   __cuerpo__sub_82718F70(ctx, base);
   for (uint32_t i = 0; i < 12; i += 4) Pon(base, sitio + i, Real(base, sitio + i) * k);
   for (int i = 0; i < 2; ++i) Pon(base, giros[i], antes[i] + (Real(base, giros[i]) - antes[i]) * k);
+  // En la moto los ojos van con ella: se inclinan y se levantan lo mismo que el manillar, pero la cabeza deja el horizonte algo mas derecho
+  const moto::Marcha m = moto::LeeMarcha();
+  if (!m.cuando || moto::Ahora() - m.cuando > 200 || REX_LOAD_U32(c + 0x10C) == 1) return;
+  using moto::V3;
+  constexpr double kSuelo = -.215, kEje = .75;
+  const V3 ojos{Real(base, c + 0x344), Real(base, c + 0x348), Real(base, c + 0x34C)}, pie{0, m.levanta >= 0 ? -kEje : kEje, kSuelo}, linea{0, 0, kSuelo};
+  V3 q = pie + moto::Gira(ojos - pie, {1, 0, 0}, m.levanta);
+  q = linea + moto::Gira(q - linea, {0, 1, 0}, -m.inclina) - ojos;
+  q = m.derecha * q.x + m.delante * q.y + m.arriba * q.z;  // el sitio va en los ejes del mundo
+  const double mueve[3] = {q.x, q.y, q.z}, gira[2] = {m.levanta * REXCVAR_GET(thecrew_moto_cabeceo), -m.inclina * REXCVAR_GET(thecrew_moto_alabeo)};
+  for (uint32_t i = 0; i < 3; ++i) Pon(base, sitio + 4 * i, float(Real(base, sitio + 4 * i) + mueve[i]));
+  for (int i = 0; i < 2; ++i) Pon(base, giros[i], float(Real(base, giros[i]) + gira[i]));
 }
 extern "C" REX_FUNC(sub_82718F70) { __imp__sub_82718F70(ctx, base); }
 
@@ -267,8 +283,8 @@ void crew_camara_vuelca(const uint8_t* datos, uint32_t cuadro) {
 
 // Camaras de detras segun el tamano del coche (r3 camara, r4 coche): suma al alto k1 * (alto del coche - el de referencia) y a la distancia k2 * lo mismo
 // mas k3 * (largo - el de referencia). En la lejana de casi todos k1 = 1 y k2 = 0: con un Escalade la camara sube medio metro sin echarse atras y el techo
-// tapa el parachoques. Desde 30 cm por encima de la referencia (un turismo no llega), lo que
-// sobra sube la mitad y ademas aleja la camara
+// tapa el parachoques. En los que pasan de la referencia, lo que sobra sube la mitad y ademas aleja la camara: hasta 30 cm, todo; a partir de ahi, la mitad.
+// Y a esos no se les acerca por cortos (un Mini Countryman salia sin ruedas)
 REXCVAR_DEFINE_DOUBLE(thecrew_camara_altos, 2.6, "The Crew", "Camaras de detras en coches altos: metros que se alejan por cada metro de mas (0: como el juego)");
 extern "C" REX_FUNC(__imp__sub_82712128);
 extern "C" REX_FUNC(sub_82360FF0);
@@ -289,11 +305,12 @@ extern "C" REX_FUNC(sub_82712128) {
   }
 #endif
   __imp__sub_82712128(ctx, base);
-  const float aleja = float(REXCVAR_GET(thecrew_camara_altos)), mas = Real(base, c + 0x44C) - Real(base, c + 0x364) - .3f;
+  const float aleja = float(REXCVAR_GET(thecrew_camara_altos)), mas = Real(base, c + 0x44C) - Real(base, c + 0x364);
   if (REXCVAR_GET(thecrew_camara_notas) && ctx.r3.u32)
     REXLOG_INFO("[camara] {:08X} alto {:.2f} (ref {:.2f}) largo {:.2f} (ref {:.2f}) k {:.2f} {:.2f} {:.2f} -> alto {:.2f} atras {:.2f}", c, Real(base, c + 0x44C), Real(base, c + 0x364),
                 Real(base, c + 0x450), Real(base, c + 0x360), Real(base, c + 0x368), Real(base, c + 0x36C), Real(base, c + 0x370), Real(base, c + 0x458), Real(base, c + 0x454));
-  if (!ctx.r3.u32 || aleja <= 0.f || mas <= 0.f || mas > 1.f) return;
+  if (!ctx.r3.u32 || aleja <= 0.f || mas <= 0.f || mas > 1.3f) return;
   if (Real(base, c + 0x368) > .5f) Pon(base, c + 0x458, Real(base, c + 0x458) - .5f * mas);
-  Pon(base, c + 0x454, Real(base, c + 0x454) + aleja * mas);
+  const float corto = Real(base, c + 0x370) * (Real(base, c + 0x450) - Real(base, c + 0x360));
+  Pon(base, c + 0x454, Real(base, c + 0x454) - std::min(corto, 0.f) * std::min(mas * 10.f, 1.f) + aleja * (std::min(mas, .3f) + .5f * std::max(mas - .3f, 0.f)));
 }

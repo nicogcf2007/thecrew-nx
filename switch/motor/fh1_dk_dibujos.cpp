@@ -33,6 +33,8 @@
 #include "fh1_dk_compilador.h"
 #include "fh1_dk_glsl.h"
 #include "fh1_dk_render.h"
+#include "fh1_color_pc.h"
+#include "fh1_lluvia.h"
 #include "fh1_dk_ritmo.h"
 #include "fh1_dk_salidas.h"
 #include "fh1_nativo_shaders.h"
@@ -44,6 +46,16 @@
 #include "fh1_dk_resplandor_spirv.h"
 #define FH1_DK_RESPLANDOR 1
 #endif
+
+// the-crew-nx: the second of the game's day, written at each swap (fh1_dk_graphics.cpp); -1: not known.
+std::atomic<float> crew_hora_juego{-1.0f};
+REXCVAR_DEFINE_INT32(thecrew_color_pc, 100, "The Crew",
+                     "Color de la version de PC (Wild Run): sus tablas de contraste y saturacion por hora del dia, en "
+                     "las constantes que ya usa el juego (no cuesta GPU). En %: 0 = el de la Xbox 360")
+    .range(0, 150);
+REXCVAR_DEFINE_INT32(thecrew_color_pc_hora, -1, "The Crew",
+                     "Pruebas: hora fija (0-24) para thecrew_color_pc; -1 = la del juego")
+    .range(-1, 24);
 
 REXCVAR_DEFINE_INT32(fh1_dk_voltear_y, 0, "FH1",
                      "deko3d: el viewport de los dibujos con transformacion (no los de pantalla) volteado en y: 0 nunca, "
@@ -109,6 +121,10 @@ REXCVAR_DEFINE_BOOL(fh1_dk_vs_salidas, true, "FH1",
 REXCVAR_DEFINE_BOOL(crew_hud_exacto, true, "FH1",
                     "The Crew: check whole, every frame, the geometry of the draws without depth or stencil test (the "
                     "Scaleform HUD). Off, the store may hand the HUD the vertices of an earlier frame");
+REXCVAR_DEFINE_BOOL(crew_anticipar_texturas, true, "The Crew",
+                    "Ask for the texture memo's entries of a draw before looking them up one by one, so their memory "
+                    "waits overlap (false: as before)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(crew_mira_transitorias, false, "FH1",
                     "The Crew: compara con la memoria del juego los primeros 2 KB de cada copia de datos cambiantes que se "
                     "vuelve a usar en el mismo trabajo (solo para comprobar en el PC; en la consola es lento)");
@@ -2148,6 +2164,20 @@ void RenderDk::RefrescarCalientes() {
   bool alguna_resuelta = false;
   bool todas_frescas = true;
   const auto* texs = info.texturas_pre.data();
+  // The Crew: the fetch memo's set of each slot written since it was last resolved, asked for before the loop needs
+  // them one by one (the first way's miss was 72 % of ResolverRanuraFetchLento on the console, 2026-12-28).
+  const bool anticipar_memo = REXCVAR_GET(crew_anticipar_texturas);
+  if (anticipar_memo) {
+    for (uint32_t k = 0; k < n; ++k) {
+      const uint32_t registro = texs[k].registro;
+      if (texs[k].tipo && cache_ranura_fetch_[registro].slot_gen != fetch_slot_gen_[registro]) {
+        const char* const conjunto = reinterpret_cast<const char*>(
+            &cache_fetch_sets_[(ClaveFetch(r + kRegFetch + registro * 6) ^ texs[k].tipo) & (kCacheFetchSets - 1)]);
+        __builtin_prefetch(conjunto);
+        __builtin_prefetch(conjunto + 64);
+      }
+    }
+  }
   for (uint32_t k = 0; k < n; ++k) {
     const InfoShader::TexturaPre t = texs[k];
     if (!t.tipo) [[unlikely]] {
@@ -2221,6 +2251,43 @@ void RenderDk::RefrescarCalientes() {
   if (mascara_out) *mascara_out = info.mascara_ranuras_tex;
   if (tiene_resuelta_out) *tiene_resuelta_out = alguna_resuelta;
   if (frescas_out) *frescas_out = todas_frescas;
+}
+
+// The PC's colour grading in the tone mapping's constants, over what the game wrote there. The registers keep what is
+// left in them until the game writes them again, so its values are kept to start from them every time.
+void RenderDk::PonerColorPc(uint32_t* constantes) {
+  constexpr uint32_t kPalabras[4] = {68 * 4, 68 * 4 + 1, 68 * 4 + 2, 69 * 4};
+  std::array<float, 4> ahora;
+  for (uint32_t i = 0; i < 4; ++i) {
+    ahora[i] = std::bit_cast<float>(constantes[kPalabras[i]]);
+  }
+  if (ahora != color_pc_puesto_) {
+    color_pc_juego_ = ahora;
+  }
+  const int32_t fija = REXCVAR_GET(thecrew_color_pc_hora);
+  const float hora = fija >= 0 ? float(fija) * 3600.0f : crew_hora_juego.load(std::memory_order_relaxed);
+  const float parte = hora < 0.0f ? 0.0f : float(REXCVAR_GET(thecrew_color_pc)) / 100.0f;
+  const fh1::deko::ColorPc pc = fh1::deko::ColorPcA(hora, crew_lluvia_nube.load(std::memory_order_relaxed));
+  const float meta[4] = {pc.cubo, pc.cuadrado, pc.lineal, pc.saturacion};
+  std::array<float, 4> nuevo;
+  for (uint32_t i = 0; i < 4; ++i) {
+    nuevo[i] = color_pc_juego_[i] + (meta[i] - color_pc_juego_[i]) * parte;
+  }
+  color_pc_puesto_ = nuevo;
+  if (const uint32_t h = uint32_t(std::max(hora, 0.0f)) / 3600u; h != color_pc_anotado_) {
+    color_pc_anotado_ = h;
+    REXLOG_INFO("[deko3d] PC colour at {:.0f} s: the game's {:.3f} {:.3f} {:.3f}, saturation {:.3f} -> {:.3f} {:.3f} "
+                "{:.3f}, saturation {:.3f}",
+                hora, color_pc_juego_[0], color_pc_juego_[1], color_pc_juego_[2], color_pc_juego_[3], nuevo[0],
+                nuevo[1], nuevo[2], nuevo[3]);
+  }
+  if (nuevo == ahora) {
+    return;
+  }
+  for (uint32_t i = 0; i < 4; ++i) {
+    constantes[kPalabras[i]] = std::bit_cast<uint32_t>(nuevo[i]);
+  }
+  constantes_pendientes_[4 + (68 >> 6)] |= uint64_t(3) << (68 & 63);  // c68 and c69, for the upload by differences
 }
 
 // ---- The draw
@@ -2311,6 +2378,9 @@ void RenderDk::RefrescarCalientes() {
   }
   if (ps && !ps->shader) {
     return false;
+  }
+  if (lluvia_paso_ == 2 && ps) [[unlikely]] {
+    MojarSuelo(r);  // the-crew-nx: before the first light
   }
   const uint32_t iniciador = r[gr::XE_GPU_REG_VGT_DRAW_INITIATOR];
   const uint32_t tipo = iniciador & 0x3F;
@@ -4182,14 +4252,17 @@ void RenderDk::RefrescarCalientes() {
           res_ventana[i] = {nullptr, DkGpuAddr(ya)};
           continue;
         }
-        const deko::AlmacenGeometria::Trozo t = geometria_.Transitoria(c.bytes);
+        // Its dynamic buffers are bound "from here to the end", each draw a few bytes BEFORE the last one, so no copy held
+        // the next and the same 50-260 KB went up again per draw: copied from the start of the page, one serves them all.
+        const uint32_t antes = c.bytes >= 32768 && !(direccion & 3) ? uint32_t(direccion & 0xFFF) : 0;
+        const deko::AlmacenGeometria::Trozo t = geometria_.Transitoria(c.bytes + antes);
         if (!t.cpu) {
           en_almacen = false;
           break;
         }
-        std::memcpy(t.cpu, c.datos, c.bytes);
-        dedupe_.Anotar(direccion, c.bytes, kOrdenTransitoria, uint64_t(t.gpu));
-        res_ventana[i] = {nullptr, t.gpu};
+        std::memcpy(t.cpu, reinterpret_cast<const uint8_t*>(c.datos) - antes, c.bytes + antes);
+        dedupe_.Anotar(direccion - antes, c.bytes + antes, kOrdenTransitoria, uint64_t(t.gpu));
+        res_ventana[i] = {nullptr, t.gpu + antes};
       }
     }
     if (en_almacen) {
@@ -4284,6 +4357,10 @@ void RenderDk::RefrescarCalientes() {
       constantes_pendientes_[i] |= p.constantes_sucias[i];
       p.constantes_sucias[i] = 0;
     }
+  }
+  if (ps && fh1::deko::EsTonoDelJuego(huella_ps)) {
+    PonerColorPc(const_cast<uint32_t*>(r) + kRegConstantesPs);
+    lluvia_tono_ = true;
   }
   auto sobreponer_literales_cpu = [](uint8_t* cpu, uint32_t* sombra, uint32_t base_reg,
                                      const EntradaShader* shader, std::array<uint64_t, 4>* lit_mask,
@@ -4596,6 +4673,13 @@ void RenderDk::RefrescarCalientes() {
         float c[4];
         std::memcpy(c, r + 0x4000 + k * 4, 16);
         t += fmt::format(" m{} {:.4g} {:.4g} {:.4g} {:.4g}", k, c[0], c[1], c[2], c[3]);
+      }
+    }
+    if (p.vs->shader->huella == 0x903F435A4C80CFE1ull) {  // peliculas en 3D (tableros): camara, matriz y sitio
+      for (uint32_t k : {4u, 5u, 6u, 8u, 68u, 69u, 70u, 72u, 73u, 74u, 84u}) {
+        float c[4];
+        std::memcpy(c, r + 0x4000 + k * 4, 16);
+        t += fmt::format("\n    v{} {:.6g} {:.6g} {:.6g} {:.8g}", k, c[0], c[1], c[2], c[3]);
       }
     }
     dkgl::Nota(std::move(t));

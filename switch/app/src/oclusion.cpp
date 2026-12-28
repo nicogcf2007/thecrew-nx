@@ -11,6 +11,9 @@
 // Y lo que se mueve: en la profundidad de hace unos cuadros esta el propio coche donde estaba entonces. Si se aleja de la camara, ese
 // coche de antes queda delante y lo tapa: se quedan solo las luces, o falta un trozo. En la 360 son dos cuadros y el juego perdona 2,5 m;
 // aqui son mas. Lo que sale tapado y se mueve se mira otra vez donde estaba cuando se hizo la profundidad: si alli se veia, se dibuja.
+//
+// Desde dentro, lo que esta pegado a la camara (tableros digitales, mandos) no lo tapa nada que quepa entre los dos: no se mira. El tablero
+// de las motos, a 4 mm de su carcasa, desaparecia unos cuadros a menudo.
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -92,8 +95,11 @@ thread_local uint8_t t_esquinas[128];  // las ocho esquinas del objeto que se es
 thread_local const Movil* t_movil = nullptr;
 thread_local Movil* t_ficha = nullptr;
 thread_local uint32_t t_vista = 0;
+thread_local bool t_pegado = false;  // desde dentro, a menos de kPegado de los ojos
+std::atomic<bool> g_dentro{false};
+constexpr float kPegado = 1.f;
 // Probados, tapados, se mueven, se mueven y tapados, de esos los que se dibujan; y los que se dibujan por haberse visto hace nada
-std::atomic<uint32_t> g_cuenta[6], g_media{0}, g_espera{0};  // g_media: la profundidad cambio mientras el juego la copiaba
+std::atomic<uint32_t> g_cuenta[7], g_media{0}, g_espera{0};  // g_media: la profundidad cambio mientras el juego la copiaba
 
 float Real(const uint8_t* p) {
   uint32_t u;
@@ -140,6 +146,9 @@ extern "C" REX_FUNC(sub_83623730) {
   t_movil = nullptr, t_ficha = nullptr;
   const uint32_t ficha = ctx.r8.u32;
   t_vista = ctx.r9.u32;
+  t_pegado = false;
+  if (g_dentro.load(std::memory_order_relaxed))
+    for (uint32_t i = 0; i < 8; ++i) t_pegado |= Real(base + ctx.r4.u32 + 16 * i + 12) < kPegado;
   if (g_mira.load(std::memory_order_relaxed)) {
     const uint32_t id = (ficha - REX_LOAD_U32(REX_LOAD_U32(0x83BD4F60) + 20)) >> 5, cuadro = g_ultima;
     if (id < kFichas) {
@@ -203,6 +212,11 @@ extern "C" REX_FUNC(sub_836393A8) {
 #if defined(_WIN32)
   ++g_cuenta[0], g_cuenta[1] += tapado, g_cuenta[2] += t_movil != nullptr, g_cuenta[3] += t_movil && tapado;
 #endif
+  if (t_pegado) {
+    if (tapado) ctx.r3.u64 = 0, ++g_cuenta[6];
+    if (t_ficha) t_ficha->visto = t_ficha->cuadro;
+    return;
+  }
   if (!t_ficha) return;
   const bool espera = tapado && t_ficha->cuadro - t_ficha->visto < g_espera.load(std::memory_order_relaxed) && Area(base + puntos) > kEspera;
   if (tapado && t_movil) ctx.r3.u64 = caja, ctx.r4.u64 = puntos, MiraDonde(ctx, base), tapado = ctx.r3.u8 != 0;
@@ -225,6 +239,7 @@ extern "C" REX_FUNC(sub_835D0838) {
   std::memcpy(g.datos, base + c + 0xF0 + ranura * kBytes, kBytes);
   const uint32_t dentro = crew_interior_cuadro.load();
   g.interior = dentro && cuadro - dentro <= 2;
+  g_dentro.store(g.interior, std::memory_order_relaxed);
   g_ultima = cuadro;
   g_ranura[ranura] = cuadro;
 #if defined(_WIN32)
@@ -317,8 +332,8 @@ extern "C" REX_FUNC(sub_835D1A98) {
   static uint32_t n = 0, edades = 0, peor = 0;
   edades += g_edad.load(), peor = std::max(peor, g_edad.load());
   if (++n == 600 && !REXCVAR_GET(thecrew_oclusion_notas)) {
-    REXLOG_INFO("[oclusion] la profundidad llega {:.1f} cuadros tarde, la peor {}; a media copia {}; objetos en marcha salvados {}, en espera {}; con otra camara {} de {}",
-                float(edades) / float(n), peor, g_media.exchange(0), g_cuenta[4].exchange(0), g_cuenta[5].exchange(0), g_otras, g_usos);
+    REXLOG_INFO("[oclusion] la profundidad llega {:.1f} cuadros tarde, la peor {}; a media copia {}; objetos en marcha salvados {}, en espera {}, pegados {}; con otra camara {} de {}",
+                float(edades) / float(n), peor, g_media.exchange(0), g_cuenta[4].exchange(0), g_cuenta[5].exchange(0), g_cuenta[6].exchange(0), g_otras, g_usos);
     n = edades = peor = 0;
   }
   if (cuadro) {

@@ -27,10 +27,16 @@ PIEZA=dict(zip((0x79038b9,0x79038bb,0x79038b8,0x79038ba,0x79037bc,0x79037be,0x79
 ICONOS={0x9e4cbd242badd914:'ui\\textures\\cars_icons\\astonmartin_vanquish.xbt',0xe97d6b25259655c0:'ui\\textures\\cars_icons\\lotus_exiges.xbt',
   0x561756247a0f932b:'ui\\textures\\brand_logos\\logo_lotus.xbt',0xce34a419130f55c9:'ui\\textures\\cars_icons\\lotus_evora_gte.xbt'}
 # de lo que solo se sabe el numero del archivo: se le inventa una ruta (el juego busca por el resumen de la ruta, vale cualquiera)
-INVENTA={'Resource':'xbg','MovieFile':'bac','StickerFileName':'xbt','StickerHRFileName':'xbt','IconPath':'xbt','ParamValue':'xbt','PhysResourcePath':'hkx','FilePathID':'hkx','ShapePathID':'xbt','BrandLogoRsc':'xbt'}
+INVENTA={'Resource':'xbg','MovieFile':'bac','StickerFileName':'xbt','StickerHRFileName':'xbt','IconPath':'xbt','ParamValue':'xbt','PhysResourcePath':'hkx','FilePathID':'hkx','ShapePathID':'xbt','BrandLogoRsc':'xbt','FlashMovieName':'bwf','ProjectorTexturePath':'xbt'}
 # cambian con levas en el volante y su ficha les deja la animacion de la palanca
 SONIDO_UID=zlib.crc32(b'SoundConfigUID')
-CON_LEVAS={'aston-martin\\vanquish','bmw\\x6m'}; CON_LEVAS_360=(0x786feff,)      # y de la 360, el Touareg (su AvatarDrivingConfig)
+CON_LEVAS={0x7926653,0x7926061,0x794ba55}; CON_LEVAS_360=(0x786feff,)      # Vanquish, X6 M y GLC 250, con todos sus kits; y de la 360, el Touareg (su AvatarDrivingConfig)
+PADRE={0x794c536:0x6a50a65}      # fichas de PC mal colgadas: la de conducir del Mini de policia no hereda del Cooper S el ajuste de las manos y el volante gira solo
+GEOMETRIA={0x794cc4a:0x794cc47}  # el Hot Rod de policia lleva eje rigido en la ficha minima y trapecios en la maxima: el juego mezcla las dos y las ruedas se van al centro. La maxima toma la geometria de la minima
+def geometria(e,o):
+    g=lambda x:next(h for h in x[2] if h[0]=='GlobalPhysPart'); s=next(h for h in g(o)[2] if h[0]=='SuspGeom')
+    return e[0],e[1],[(h[0],h[1],[s if q[0]=='SuspGeom' else q for q in h[2]]) if h[0]=='GlobalPhysPart' else h for h in e[2]]
+def cuelga(e,p): return e[0],[('FatherArchetypeID',t,p.to_bytes(4,'big')) if n=='FatherArchetypeID' else (n,t,v) for n,t,v in e[1]],e[2]
 def levas(e):
     k=('AnimChangeGearUpPathId','AnimChangeGearDownPathId'); r='graphics\\characters\\player\\alex\\anim\\alex_drive02_shift_%sgear_r.mab'
     return e[0],[x for x in e[1] if x[0] not in k]+[(k[0],0x12,r%'r'),(k[1],0x12,r%'l')],e[2]
@@ -50,12 +56,13 @@ def forja(q,n=9):
         if x>>i&1: b[i//4]|=1<<i%4
     return b.decode()
 class Traduce(Trad):
-    def __init__(s,*a): super().__init__(*a); s.inventadas={}; s.iconos={}
+    def __init__(s,*a): super().__init__(*a); s.inventadas={}; s.iconos={}; s.peliculas={}
     def cadena(s,n,d):
         if len(d)==8 and n in INVENTA:
             v=int.from_bytes(d,'little')
             if v not in s.d64 and v in K.pc: r='graphics\\vehicles\\wildrun\\%016x.%s'%(v,INVENTA[n]); s.inventadas[r]=v; return 0x12,r
             if v not in s.d64 and v and v+1<2**64 and n in('ShapePathID','BrandLogoRsc'): r='ui\\textures\\wildrun\\%016x.xbt'%v; s.iconos[r]=v; return 0x12,r
+            if v not in s.d64 and n=='FlashMovieName' and v+1<2**64: r='ui\\it\\_3d\\dashboard\\%016x.bwf'%v; s.peliculas[r]=v; return 0x12,r      # los tableros de las motos: las trae pc_hud.py
         r=super().cadena(n,d)
         if len(d)==4 and r and r[0] not in(0,0x12) and int.from_bytes(d,'little')>=0x100000: x=forja(int.from_bytes(d,'little')); assert zlib.crc32(x.encode())==int.from_bytes(d,'little'); return 0x12,x
         return r
@@ -233,12 +240,17 @@ def monta(origen,destino,coches,diga=print,antes=None):
     if tr.sin: diga('sin nombre:',{k:len(v) for k,v in tr.sin.items()})
     # SOLO_BASE: los modelos ya estan en DESTINO de otra vez
     v=os.path.join(destino,'vehiculos'); os.makedirs(v,exist_ok=True); x,av=({},[]) if 'SOLO_BASE' in os.environ else K.convierte(tr.inventadas); x.update(iconos(tr,R)); [x.update(S.archivos(n)) for n in {n for e in R.values() for n in fev(e)} if N.clave(n) not in K.en360]; [open(os.path.join(v,h+'.bin'),'wb').write(b) for h,(_,b) in x.items()]
+    diga('peliculas:',sorted(tr.peliculas))
     diga('archivos sin nombre: %d, %.1f MB'%(len(x),sum(len(b) for _,b in x.values())/1e6)); [diga('  aviso',a) for a in av]
     db='juego/ext/global_db'; nuevo={}
     if R:
         con=lambda i:next((int.from_bytes(v,'big') for n,t,v in R[i][1] if n=='AvatarDrivingConfigUID' and v),0) if i in R else 0
-        for i in {con(k) for c,_,kits in coches if c in CON_LEVAS for k in kits}: 
+        for i in {con(k) for k in R if any(n=='CarModelUID' and v and int.from_bytes(v,'big') in CON_LEVAS for n,t,v in R[k][1])}:
             if i in R: R[i]=levas(R[i]); diga('  con levas: %x'%i)
+        for i,p in PADRE.items():
+            if i in R: R[i]=cuelga(R[i],p)
+        for i,o in GEOMETRIA.items():
+            if i in R: R[i]=geometria(R[i],R[o])
         # sin estar en estas dos listas el juego no conoce ni el modelo ni la marca: el garaje dejaba la fila con el texto de otro coche
         dato=lambda e,c: next((int.from_bytes(v,'big') for n,t,v in e[1] if n==c and v),0); mod=[m for _,m,_ in coches if m in R]; otras={i:levas(B.elem(F[i])[0]) for i in CON_LEVAS_360}; otras.update(choques.todas(B,F,diga)); [diga('  choques: %x'%i,k) for i in R for k in [choques.ablanda(R[i])] if k!=[1,1]]
         for l,ids in((MODELOS,mod),(MARCAS,sorted({dato(R[m],'Brand') for m in mod}))):

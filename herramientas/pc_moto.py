@@ -15,17 +15,17 @@ PALANCA={0x793aa4f:(.28,.10),0x793e2fe:(-.29,.22),0x794be8c:(-.29,.22),0x79411e2
 CABEZA={0x7937fef:(.08,1.26,.372,.836),0x7937ff0:(.17,1.10,.395,.670),0x7938586:(0,1.44,.281,1.016),0x793aa4f:(-.14,1.18,.205,.808),0x793e2fe:(.17,1.16,.413,.715),0x793ec06:(-.05,1.22,.284,.911),0x79411e2:(.02,1.32,.330,.872),
   0x79422ac:(-.08,1.22,.255,.962),0x7942447:(.21,1.06,.461,.692),0x7942c5e:(-.12,1.45,.213,1.041),0x79437a7:(.05,1.16,.312,.821),0x7943a46:(.17,1.04,.453,.737),0x7943d39:(-.21,1.25,.201,.921),0x794a4f3:(-.02,1.38,.295,.929),
   0x794b0c1:(-.01,1.18,.305,.761),0x794be8c:(.17,1.16,.413,.715)}
-Z_CAMARA=0x7903606
+Z_CAMARA=0x7903606; INTERIOR=0x79035b3; TABLERO=0x9fca3735      # el nodo del que cuelga el tablero en las mallas de PC
 Z_MODELO,Z_KIT=0x79036a1,0x7911238; NUEVO=0x7e10000      # cada moto, 256 numeros: huecos, ruedas (+0x50), fisica (+0x60), brazos (+0x80) y piezas (+0xE0)
 # las piezas, por el hueco de PC en el que van
 PAPEL=[(h32('BodySlot'),h32('ArchetypeID')),(0x6930C57F,h32('ArchetypeID')),(h32('FrontFenderSlot'),h32('ArchetypeID')),(0xC92B6168,h32('ArchetypeID')),(0x6C18E473,0x2652B53C),(0xC030D41D,h32('ArchetypeID')),
   (h32('SideMirrorSlot'),h32('ArchetypeID')),(0x725E92DC,0xFAC634C2),(0x725E92DC,0x2DBF7522),(0x5F503018,h32('ArchetypeID')),(0x858782BB,h32('ArchetypeID')),(0x725E92DC,0x8C077AF9),(0x6C18E473,0x2FA13A3A)]
 BASTIDOR,FARO,GUARDABARROS,PILOTO,BASCULANTE,DEPOSITO,RETROVISORES,MANILLAR,HORQUILLA,MOTOR,ASIENTO,DISCO_D,DISCO_T=range(13)
 FISICA=(0x79035ed,0x79035ee,0x79035ef,0x79035f0)      # la del 240Z, de lo general a lo particular
-# lo que se le pasa de la fisica de la moto en PC. Se quedan como estan los brazos, los muelles, el modelo de goma y el centro de masas: con cuatro ruedas tan juntas volcaria
+# lo que se le pasa de la fisica de la moto en PC. Se quedan como estan los brazos, los muelles y el modelo de goma (el centro de masas, --cg, es el de PC: que no vuelque es cosa de manejo.cpp)
 COPIA={'Aero':None,'Engine':None,'Gearbox':None,'DrivingHelps':None,'SteeringHelps':None,'Differentials':None,'Brakes':('BrakePower','BrakeBalance'),'Tires':('UseTireGrip',),
   'Mass':('InertiaFactorFrontRear','InertiaFactorLeftRight','InertiaFactorVertical'),
-  'CarDatas':('BumpCoef','AntiDiveValue','HelpRearDeccelForce','LowSpeedGroundTorqueRatio','LowSpeedSpeedMax','NitroTorqueOffsetSpeedMax','SteerGeomAckerman','SteerGeomMaxLock',
+  'CarDatas':('BumpCoef','AntiDiveValue','HelpRearDeccelForce','LowSpeedGroundTorqueRatio','LowSpeedwheelTorqueRatio','LowSpeedSpeedMax','NitroTorqueOffsetSpeedMax','SteerGeomAckerman','SteerGeomMaxLock',
     'TireTorqueFactorAccel','TireTorqueFactorBrake','VehExtraBoxRadius')}
 CHASIS,GOMAS=0xc6d478,0xc6c76e; CUBO=.18; ANCHO_GOMA=190.     # a cuanto del centro pone el juego los cubos con una via de 0,4 m (medido en su memoria), y ancho con el que no estira la goma
 # pieza del 240Z -> {malla suya: malla de la moto}
@@ -109,6 +109,9 @@ class Moto:
         o.sitio=[sitio(P,j) if j!=VACIO else None for j in o.piezas]; d,t=o.sitio[DISCO_D][0],o.sitio[DISCO_T][0]; o.batalla=float(d[1]-t[1]); o.malla={}; o.palanca=palanca(P,o)
         # la moto se centra entre sus ruedas y se baja o sube para que los ejes queden a la altura de las del juego
         o.corre=np.array([0,-(d[1]+t[1])/2,sum(o.radio)/2-(d[2]+t[2])/2-.1935]); o.buje=(d+o.corre).round(3); q=o.sitio[HORQUILLA][1]; o.giro=2*np.arctan2(q[0],q[3])
+def con_tablero(P,j):
+    """si una pieza lleva tablero digital"""
+    return j!=VACIO and any(entero(dict(x[1]).get(h32('DashboardArcheID'),bytes(8))) in P for x in busca(fundida(P,j),h32('CITEntityComponentDummyExtractor')))
 def ancho_real(P,z,g):
     """las gomas propias (cross, Scout...) vienen hechas a su ancho y PC no las estira; la 360 estira todas segun su medida: se le dice la que no estira, con el mismo radio"""
     import pc_coche as K; from pc_trozos import tr
@@ -130,9 +133,9 @@ def prepara(op,hechas,motos):
     """motos: lista que se llena con las Moto que se montan"""
     ancho=op['--ancho']; solo=op.get('--motos')
     def antes(P,T):
-        rutas={}
+        rutas={}; prestado=next(next(busca(fundida(P,j),h32('CITEntityComponentDummyExtractor'))) for j in Moto(P,0,*MOTOS[0]).piezas if con_tablero(P,j))
         for i,(m,k,fija) in enumerate(MOTOS):
-            if solo is None or m in solo: x=Moto(P,i,m,k,fija); motos.append(x); print('moto %x:'%m,una(P,T,x,op,hechas,rutas),'valores de fisica; ruedas a',x.buje.tolist(),'radios',[round(r,3) for r in x.radio])
+            if solo is None or m in solo: x=Moto(P,i,m,k,fija); x.prestado=prestado; motos.append(x); print('moto %x:'%m,una(P,T,x,op,hechas,rutas),'valores de fisica; ruedas a',x.buje.tolist(),'radios',[round(r,3) for r in x.radio])
         return rutas
     return antes
 def una(P,T,o,op,hechas,rutas):
@@ -143,7 +146,7 @@ def una(P,T,o,op,hechas,rutas):
             if struct.pack('<Q',z) in T[h]: T[h]+=struct.pack('<Q',n)
         return P[n]
     suyo=[NUEVO+0xe0+i if j!=VACIO else VACIO for i,j in enumerate(o.piezas)]
-    nuevos={o.huecos[h32('BodySlot')]:NUEVO+0x20-1}; m={Z_MODELO:MODELO,Z_KIT:KIT,0x792ba31:o.huecos[h32('CarColorSlot')],0x79035b0:NUEVO+0x20-1,0x79035b3:VACIO,0x79035b5:VACIO,0x79035b7:VACIO}; clona(o.huecos[h32('BodySlot')],NUEVO+0x20-1,{o.piezas[BASTIDOR]:suyo[BASTIDOR]})
+    nuevos={o.huecos[h32('BodySlot')]:NUEVO+0x20-1}; m={Z_MODELO:MODELO,Z_KIT:KIT,0x792ba31:o.huecos[h32('CarColorSlot')],0x79035b0:NUEVO+0x20-1,INTERIOR:VACIO,0x79035b5:VACIO,0x79035b7:VACIO}; clona(o.huecos[h32('BodySlot')],NUEVO+0x20-1,{o.piezas[BASTIDOR]:suyo[BASTIDOR]})
     for i,(z,cam) in enumerate(HUECOS.items()):
         if z not in P: continue
         n=NUEVO+i; clona(z,n,{**{a:suyo[b] for a,b in cam.items()},Z_MODELO:MODELO}); m[z]=n; nuevos[z]=n
@@ -180,22 +183,42 @@ def una(P,T,o,op,hechas,rutas):
     for i,x in enumerate(busca(f,h32('TireDimValue'))): cambia(x,TireDimRim=o.goma[i//2][0],TireDimWidth=o.goma[i//2][1],TireDimDepth=o.goma[i//2][2])
     for x in busca(f,h32('SuspGeomValue')): cambia(x,SuspGeomDeportSide=.02,SuspGeomSpringDeportSide=.01,SuspGeomSpringDeportLength=.01,SuspGeomArmLen=ancho/4,SuspGeomSpringTrackWidth=ancho/2,SuspGeomCamber=0,SuspGeomToeIn=0,SteerGeomCamber=0)      # los brazos del coche no caben en una via tan estrecha
     cambia(un('FakeSuspension'),RideHeight=op['--suelo'],RideHeightRearOffset=op['--atras'])
+    # el tablero digital: el juego lo pone donde diga la pieza del interior, que en una moto es una malla invisible con el nodo de su sitio
+    # y en esa misma pieza va el piloto (pc_piloto.malla), asi que las motos sin tablero digital tambien la llevan
+    o.tablero=None; tiene=lambda j:con_tablero(P,j)
+    con=[(r,j) for r,j in enumerate(o.piezas) if tiene(j)][:1]
+    for r,j in con or [(BASTIDOR,o.piezas[BASTIDOR])]:
+        f=fundida(P,j); x=next(busca(f,h32('CITEntityComponentDummyExtractor'))) if con else cambia_ids(o.prestado,{})      # sin tablero el juego no pone la pieza (ni al piloto): se le presta el de otra y moto.cpp lo esconde
+        n,t=NUEVO+8,NUEVO+0xED; m[INTERIOR]=nuevos[INTERIOR]=n; clona(INTERIOR,n,{0x790357f:t,0x7903580:t})
+        e=clona(0x790357f,t); g=next(busca(f,h32('CGraphicComponent'))); v=entero(dato(g,'Resource')); q=(0x7e1<<52)+t; pone(g,Resource=struct.pack('<Q',q)); rutas[q]=ruta(q)
+        c=next(busca(e,h32('Components'))); c[2][:]=[{h32('CGraphicComponent'):g,h32('CITEntityComponentDummyExtractor'):x}.get(h[0],h) for h in c[2] if h[0]!=h32('CITEntityComponentMeshDeform')]
+        x[2][:]=[(h[0],h[1],[]) if h[0] in(h32('LightFrontCodeVec'),h32('LightRearCodeVec'),h32('CarFlareDescVec')) else h for h in x[2]]
+        for h in busca(e,h32('CarRefTransform')): pone(h,Pos=bytes(16),Rot=struct.pack('<4f',0,0,0,1))
+        b=next(busca(e,h32('Objects'))); del b[2][1:]; pone(next(busca(b,h32('ObjectsValue'))),BBox=struct.pack('<8f',-1,-1.4,-.4,0,1,1.4,2.1,0))      # con mas objetos que mallas no se dibujaba (el piloto de la KX)
+        hechas.append((v,q,dict(escala=0.,rueda=True))); o.interior=q; o.tablero=(r,q,o.sitio[r][0]+o.corre+[0,0,op['--alto']],o.sitio[r][1]) if con else None
     # piezas rigidas: sin deformacion, un solo objeto y cada una en su sitio (el de reposo que trae su ficha)
     largo=o.batalla/2+.6; mallas=o.malla
     for r,(j,i) in enumerate(zip(o.piezas,suyo)):
         if j==VACIO: continue
         e=clona(j,i); g=next(busca(e,h32('CGraphicComponent'))); v=entero(dato(g,'Resource'))
         if v==VACIO: suyo[r]=VACIO; del P[i]; [P.__setitem__(n,cambia_ids(P[n],{i:VACIO})) for n in list(nuevos.values())]; continue
-        q=(0x7e1<<52)+i; rutas[q]=ruta(q); mallas[r]=(v,q); hechas.append((v,q,dict(pos=o.sitio[r][0]+o.corre+[0,0,op['--alto']],giro=o.sitio[r][1]))); pone(g,Resource=struct.pack('<Q',q))
+        q=(0x7e1<<52)+i; rutas[q]=ruta(q); mallas[r]=(v,q); ag=relojes(e) or relojes(fundida(P,j)); hechas.append((v,q,dict(pos=o.sitio[r][0]+o.corre+[0,0,op['--alto']],giro=o.sitio[r][1],agujas={x[::-1] for x in ag}))); pone(g,Resource=struct.pack('<Q',q))
         for t in busca(e,h32('CarRefTransform')): pone(t,Pos=bytes(16),Rot=struct.pack('<4f',0,0,0,1))
-        c=next(busca(e,h32('Components'))); c[2][:]=[h for h in c[2] if h[0]!=h32('CITEntityComponentMeshDeform')]; b=next(busca(g,h32('Objects'))); del b[2][1:]
+        c=next(busca(e,h32('Components'))); c[2][:]=[h for h in c[2] if h[0]!=h32('CITEntityComponentMeshDeform')]; b=next(busca(g,h32('Objects'))); b[2][1:]=[x for x in b[2][1:] if any(dict(y[1]).get(h32('meshnameID')) in ag for y in busca(x,h32('ObjectsValue')))]
         for h in busca(e,h32('MechaDummies')): h[2].clear()
         x=next(busca(e,h32('CITEntityComponentDummyExtractor'))); x[1][:]=[(k,bytes(16) if k in GANCHOS else d) for k,d in x[1]]
         pone(next(busca(b,h32('ObjectsValue'))),BBox=struct.pack('<8f',-.65,-largo,-.25,0,.65,largo,1.7 if r==ASIENTO else 1.35,0))
     # camaras: los ojos, en los del piloto y mirando algo hacia abajo; la del capo, por encima del manillar
     y,z,py,pz=CABEZA[MODELO]; n=NUEVO+0x70; e=clona(Z_CAMARA,n); m[Z_CAMARA]=n; v=lambda *x:struct.pack('<4f',*x,0)
-    e[1].extend([(h32('HoodViewPos'),v(0,py+.12,pz+.3)),(h32('BumperViewPos'),v(0,1,.75)),(h32('InteriorViewPos'),v(0,py-.55,pz+.34)),(h32('HoodPitch'),fl(-4)),(h32('InteriorPitch'),fl(-13)),(h32('CameraInteriorOffset'),bytes(16))])      # en este orden: el juego los busca seguidos y se salta los que van antes de su sitio
-    d=lambda k:entero(dato(P[k],'SoundConfigUID')); m[d(Z_KIT)]=d(KIT)      # el sonido, el suyo
+    e[1].extend([(h32('HoodViewPos'),v(0,py+.12,pz+.3)),(h32('BumperViewPos'),v(0,1,.75)),(h32('InteriorViewPos'),v(0,py-.30,pz+.21)),(h32('HoodPitch'),fl(-4)),(h32('InteriorPitch'),fl(-15)),(h32('CameraInteriorOffset'),bytes(16))])      # en este orden: el juego los busca seguidos y se salta los que van antes de su sitio
+    d=lambda k,c:entero(dato(fundida(P,k),c)); m.update((d(Z_KIT,c),d(KIT,c)) for c in('SoundConfigUID','LightConfigUID')); m[d(Z_KIT,'AOProjectorConfigUID')]=0x7941981      # el sonido y el faro (de una luz), los suyos; la sombra de debajo, la de las motos
+    # la luz roja de detras: sin sitio propio hereda el de un coche (3,1 m por detras) y tenia de rojo la espalda del piloto
+    j=d(KIT,'LightConfigUID')
+    while j in P:
+        l=next(busca(P[j],h32('RearLight')),None)
+        if l and l[1]:
+            l[1][:]=[(k,x) for k,x in l[1] if k not in(h32('RearLightHDRValue'),h32('RearLightPos'))]; l[1][2:2]=[(h32('RearLightHDRValue'),fl(1)),(h32('RearLightPos'),struct.pack('<4f',0,-o.batalla/2-.35,.75,0))]; break
+        j=next((entero(x) for k,x in P[j][1] if k==h32('FatherArchetypeID')),0)
     P[KIT]=cambia_ids(P[Z_KIT],m)
     # el modelo, sin listas negras y con esas llantas nada mas
     q={h32(x) for x in('RimsBlackList','StickersBlackList')}; x=P[MODELO]; pack=entero(dato(x,'OfficialRimPack')); P[MODELO]=(x[0],[y for y in x[1] if y[0] not in q],[h for h in x[2] if h[0]!=h32('RimsBlackLists')])
@@ -216,6 +239,9 @@ def una(P,T,o,op,hechas,rutas):
     h=Tb.TABLAS['CarInteriorPattern'][0]; T[h]=filas(T[h],lambda c:c[2]==MODELO,nada)
     h=Tb.TABLAS['DressList'][0]; T[h]=filas(T[h],lambda c:c[0]==MODELO and c[1]!=0x37568e,nada)
     return valores
+def relojes(e):
+    """los nodos de las agujas de una pieza: los mueve el propio juego, como en los coches (8298BDC0)"""
+    return {dict(x[1]).get(0x392988EF,b'') for x in busca(e,0x032E3B95)}-{b''}
 def vertices(d):
     """los del nivel mas fino de un modelo rigido de la 360"""
     from pc_malla import lods
@@ -242,31 +268,66 @@ def palanca(P,o):
                 d=dict(z[1])
                 if d.get(h32('NodeName'),b'').rstrip(b'\0')==b'BFrameDeform' and h32('InvPos') in d: q=struct.unpack('<4f',d[h32('InvRot')]) if h32('InvRot') in d else (0,0,0,1); r.append(-(matriz(q).T @ np.array(struct.unpack('<3f',d[h32('InvPos')][:12]))))
     return np.mean(r,0)*[0,1,1]
+def coloca(b,nodo,pos,giro):
+    """mueve un nodo de un modelo de la 360: pos y giro, los de la pieza en la moto"""
+    from pc_trozos import tr
+    b=bytearray(b); p=next(t for t in tr(bytes(b),'>')[0] if t[0]=='NODE')[5]+20; n,=struct.unpack_from('>I',b,p)
+    for i in range(p+4,p+4+84*n,84):
+        if struct.unpack_from('>I',b,i+80)[0]!=nodo: continue
+        x,y,z,w=giro; a,c,d,e=struct.unpack_from('>4f',b,i+16); q=np.array(struct.unpack_from('>3f',b,i+32)); q=matriz(giro)@q+pos
+        struct.pack_into('>7f',b,i+16,w*a+x*e+y*d-z*c,w*c-x*d+y*e+z*a,w*d+x*c-y*a+z*e,w*e-x*a-y*c-z*d,*q); return bytes(b),q.round(3).tolist()
+    raise ValueError('sin tablero')
+def nodos(b):
+    """el nombre de la raiz de una malla de la 360 y, si lo tiene, el nodo del tablero: (nombre, sitio, giro)"""
+    from pc_trozos import tr
+    p=next(t for t in tr(b,'>')[0] if t[0]=='NODE')[5]+20; n,=struct.unpack_from('>I',b,p); t=None
+    for i in range(p+4,p+4+84*n,84):
+        if struct.unpack_from('>I',b,i+80)[0]==TABLERO: v=struct.unpack_from('>7f',b,i+16); t=(TABLERO,v[4:],v[:4])
+    return struct.unpack_from('>I',b,p+84)[0],t
+def dos_caras(v):
+    """el parabrisas de PC solo tiene la cara de fuera y desde el asiento no se veia: se le anade la de dentro (cambia de pc_a_360.xbg)"""
+    import pc_coche as K; from pc_a_360 import orden
+    vidrio={i for i,x in enumerate(K.rmtl(K.saca(v))) if CRISTAL.decode() in x}
+    def cambia(nivel,piel,mt,V,t,f):
+        if mt not in vidrio: return [(V,t,f,mt)]
+        o=[8+4*j for j,n in enumerate(orden(f)) if n in('normal','tang','binor')]; W=[]
+        for x in V:
+            x=bytearray(x)
+            for j in o: x[j:j+3]=bytes(255-y for y in x[j:j+3])
+            W.append(bytes(x))
+        n=len(V); return [(list(V)+W,list(t)+[[c+n,b+n,a+n] for a,b,c in t],f,mt)]
+    return cambia
+CRISTAL=b'HUGUESPONCET-M-011220083933670'
 def acaba(destino,hechas,motos,diga=print):
     """las mallas, cuando monta() ya ha terminado"""
     import pc_coche as K, pc_piloto as Pi, pc_materiales as Ma, pc_texturas as Tx; from pc_rigido import une
     f=lambda n:'%s/vehiculos/%016X.bin'%(destino,N.clave(ruta(n))); abre=lambda x:open(x,'rb').read()
+    K.G.CAMBIOS.update((ruta(o.malla[r][0]),dos_caras(o.malla[r][0])) for o in motos for r in(FARO,BASTIDOR) if o.malla.get(r))
+    K.G.ENTERAS.update(ruta(o.malla[r][0]) for o in motos for r in(FARO,RETROVISORES,MANILLAR) if o.malla.get(r))
     x,av=K.convierte({ruta(v):v for v,_,_ in hechas}); diga('  mallas de motos: %d archivos'%len(x),av); d={v:x['%016X'%N.clave(ruta(v))][1] for v,_,_ in hechas}
     base={'%016X'%N.clave(ruta(v)) for v in d}
     for h,(_,b) in x.items():
         if h not in base: open('%s/vehiculos/%s.bin'%(destino,h),'wb').write(b)
     for v,q,k in hechas: open(f(q),'wb').write(rigido(d[v],**k)[0])
+    for o in motos:
+        if o.tablero: r,q,p,g=o.tablero; b,n=coloca(abre(f(q)),TABLERO,p,g); o.tablero+=(n,); open(f(q),'wb').write(b); diga('  tablero %x: en la pieza %d, a'%(o.modelo,r),n)
     for v in d:
         if os.path.exists(f(v)): os.remove(f(v))
-    # el juego solo pone una malla en esos huecos: el disco de atras va con el basculante y el piloto (pc_piloto.py) con el asiento
+    # el juego solo pone una malla en esos huecos: el disco de atras va con el basculante. El piloto (pc_piloto.py), en la pieza del tablero; lo mueve piloto.cpp, que lleva la postura que sale aqui
     for o in motos:
         g=lambda r:f(o.malla[r][1]); p=postura(o,lambda r:abre(g(r))); p['inclina']=Pi.inclina(**p); p['cabeza']=.9*p['inclina']; diga('  piloto %x'%o.modelo,p)
-        for x,y in((g(BASCULANTE),abre(g(DISCO_T))),(g(ASIENTO),Pi.pieza(**p))): z=une(abre(x),y); open(x,'wb').write(z)
-        diga('    {%.3f, {0, %.3f, %.3f}, %.3f, %d},'%(o.giro,o.buje[1],o.buje[2],sum(o.radio)/2,o.fija))
-    for x,y in Pi.materiales().items(): open('%s/vehiculos/%016X.bin'%(destino,N.clave(x)),'wb').write(y)
-    # el cuero de los asientos es de interior: a pleno sol reflejaba el cielo entero
-    BRILLO=struct.pack('<I',0xacc49935)
-    for x in sorted({x for o in motos for x in K.rmtl(d[o.malla[ASIENTO][0]],'>')}):
+        z=une(abre(g(BASCULANTE)),abre(g(DISCO_T))); open(g(BASCULANTE),'wb').write(z)
+        b=abre(f(o.interior)); n,t=nodos(b); open(f(o.interior),'wb').write(Pi.malla(n,t or (TABLERO,(0,.3,.3),(0,0,0,1))))
+        diga('    {%.3f, {0, %.3f, %.3f}, %.3f, %d, %s},'%(o.giro,o.buje[1],o.buje[2],sum(o.radio)/2,o.fija,'%d, {%.3f, %.3f, %.3f}'%(o.tablero[0],*o.tablero[4]) if o.tablero else '-'))
+    for x,y in Pi.casco_360().items(): open('%s/vehiculos/%016X.bin'%(destino,N.clave(x)),'wb').write(y)
+    # los materiales de interior (el cuero de los asientos, las esferas de los relojes) a pleno sol reflejaban el cielo entero
+    BRILLO=struct.pack('<I',0xacc49935); poco=struct.pack('<4f',.03,30,.04,0)
+    for x in sorted({x for o in motos for v,_ in o.malla.values() for x in K.rmtl(d[v],'>')}):
         q='%s/vehiculos/%016X.bin'%(destino,N.clave(x)); b=open(q,'rb').read() if os.path.exists(q) else b''
         if b and Ma.plantilla(b) in(0x2fd9f000,0x870a9c99):
-            t,_=Ma.lee(b[20:])
-            for h in t[2]:
-                if (Ma.CAMPO,BRILLO) in h[1]: h[1][:]=[(c,struct.pack('<4f',.03,30,.04,0) if len(y)==16 else y) for c,y in h[1]]
+            t,_=Ma.lee(b[20:]); h=next((h for h in t[2] if (Ma.CAMPO,BRILLO) in h[1]),None)
+            if h: h[1][:]=[(c,poco if len(y)==16 else y) for c,y in h[1]]
+            else: t[2].append([t[2][0][0],[(Ma.CAMPO,BRILLO),(494360628,poco)],[]])
             open(q,'wb').write(b[:20]+Ma.escribe(t))
     # los espejos ensenan una imagen que el juego solo prepara con un interior de coche: sin el salen blancos, asi que van de negro brillante (con el cromo de las llantas no se dibujan)
     ESPEJO,CROMO=b'HUGUESPONCET-M-101120095583288','graphics\\_materials\\MAXIMEREA-M-2504201641951601.material.bin'
@@ -275,7 +336,6 @@ def acaba(destino,hechas,motos,diga=print):
         if ESPEJO+b'9' in b: open(f(q),'wb').write(b.replace(ESPEJO+b'9',ESPEJO+b'0'))
     b=Ma.material(K.depc(CROMO),K.tabla()); open('%s/vehiculos/%016X.bin'%(destino,N.clave('graphics\\_materials\\'+ESPEJO.decode()+'0.material.bin')),'wb').write(b)
     # el cristal del cuadro queda tumbado ante los ojos y reflejaba el cielo entero (blanco): en esas piezas, uno que casi no refleja
-    CRISTAL=b'HUGUESPONCET-M-011220083933670'
     for o in motos:
         for r in(BASTIDOR,RETROVISORES,MANILLAR):
             if r in o.malla:
@@ -286,11 +346,38 @@ def acaba(destino,hechas,motos,diga=print):
         for k,v in((BRILLO,(0,1,.03,.12)),(struct.pack('<I',h32('GlassColor')),(.03,.03,.03,.4))):
             if (Ma.CAMPO,k) in h[1]: h[1][:]=[(c,struct.pack('<4f',*v) if len(y)==16 else y) for c,y in h[1]]
     open('%s/vehiculos/%016X.bin'%(destino,N.clave(n+'0.material.bin')),'wb').write(b[:20]+Ma.escribe(t))
+    F=lambda n:'%s/vehiculos/%016X.bin'%(destino,N.clave(n)); lee=lambda n:abre(F(n)) if os.path.exists(F(n)) else b''
+    diga('  metales:',metales(lee,lambda n,b:open(F(n),'wb').write(b),[ruta(q) for _,q,_ in hechas],K.depc),'mallas')
     # la goma: su textura de sombra de PC va en el sitio de la de brillo
-    for x in('tire_bike_ao','tire_bike_ao_b'):
+    for x in(y+z for y in('tire_bike_ao','tire_bike_slick_ao','tire_bike_chopper_ao','tex_tire_bike_ninja_o','tire_bike_offroad_f_s') for z in('','_b')):
         q='%s/vehiculos/%016X.bin'%(destino,N.clave('graphics\\vehicles\\common_meca\\wheel\\i_tire\\maps\\'+x+'.xbt'))
         if os.path.exists(q): b=Tx.goma(open(q,'rb').read()); open(q,'wb').write(b); diga('  goma mate:',x)
-OPCIONES={'--ancho':.4,'--alto':0.,'--cg':5.,'--suelo':14.,'--atras':-4.}
+METAL=b'MAXIMEREA-M-220420153176003'; ATLAS='graphics\\vehicles\\common_maps\\all\\common_%s.xbt'; REFLEJO=(.1,64,1.,.4)
+def metales(abre,guarda,mallas,depc,reflejo=REFLEJO,mezcla=.62):
+    """casi toda la moto va pintada con un atlas en el que los metales son negros: en PC el color se lo da la textura de reflejos (_r), que la 360 no tiene. Aqui se suman
+    las dos en una textura de color propia, y el brillo sale de los reflejos. abre/guarda(ruta[,bytes]): los archivos ya convertidos; mallas: rutas de las de motos"""
+    import pc_materiales as Ma, pc_texturas as Tx
+    def capas(n):
+        b=depc(ATLAS%('vehicles_exterior_'+n)); w,h,cc,s=Tx.leepc(b); r=[]
+        for q in s[2:]: r.append(np.concatenate([Tx.color(q[...,8:],False),Tx.bc4(q[...,:8])[...,None]],-1) if cc=='DXT5' else np.concatenate([Tx.color(q),np.full(q.shape[:2]+(16,1),255.)],-1))
+        return b,w>>2,h>>2,r
+    b,w,h,c=capas('c'); _,_,_,r=capas('r'); _,_,_,m=capas('m'); n,=struct.unpack_from('<I',b,8); T1=[]; T2=[]
+    for x,y,z in zip(c,r,m):
+        k=((x[...,:3]/255)**2.2+mezcla*(y[...,:3]/255)**2.2+.004)**(1/2.2); T1.append(np.concatenate([Tx.alfa(x[...,3]),Tx.tinta((k*255).clip(0,255))],-1))
+        g=(y[...,:3].max(-1)/255)*(.35+.65*y[...,3]/255)*255; o=z[...,0]; T2.append(np.concatenate([Tx.alfa(np.full(g.shape,255.)),Tx.tinta(np.stack([o,g,o],-1).clip(0,255))],-1))
+    for q,t in(('vehicles_motorcyc_c',T1),('vehicles_motorcyc_m',T2)):
+        guarda(ATLAS%q,b'\0XBT'+struct.pack('>3I',0x0f,0x28,4)+b''.join(b[i:i+4][::-1] for i in range(16,32,4))+b[32:n]+Tx.cabecera(w,h,len(t),20,16)+Tx.mosaico(t,w,h,16))
+    a='graphics\\_materials\\%s.material.bin'; v=abre(a%(METAL+b'5').decode()); t,_=Ma.lee(v[20:])
+    for e in t[2]:
+        d=dict(e[1]).get(Ma.CAMPO)
+        if d==struct.pack('<I',0xacc49935): e[1][:]=[(k,struct.pack('<4f',*reflejo) if len(y)==16 else y) for k,y in e[1]]
+        e[1][:]=[(k,y.replace(b'common_vehicles_exterior_c.xbt',b'common_vehicles_motorcyc_c.xbt').replace(b'common_vehicles_exterior_m.xbt',b'common_vehicles_motorcyc_m.xbt') if b'.xbt' in y else y) for k,y in e[1]]
+    guarda(a%(METAL+b'6').decode(),v[:20]+Ma.escribe(t)); n=0
+    for q in mallas:
+        x=abre(q)
+        if x and METAL+b'5' in x: guarda(q,x.replace(METAL+b'5',METAL+b'6')); n+=1
+    return n
+OPCIONES={'--ancho':.4,'--alto':0.,'--cg':20.,'--suelo':14.,'--atras':-4.}
 if __name__=='__main__':
     a=sys.argv[1:]; o=dict(OPCIONES); hechas=[]; motos=[]
     for k in list(o)+['--motos']:

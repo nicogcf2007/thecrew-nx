@@ -341,6 +341,42 @@ extern "C" REX_FUNC(sub_82E35778) {
 }
 #endif
 
+// Comprar piezas sueltas en el tuneador (NPCService_R_BuyItem). La respuesta generica del parche deja puesto su codigo de error: al volver al
+// menu el juego decia «Los servicios de The Crew no estan disponibles», echaba al jugador a la portada y la compra se perdia, con cualquier
+// coche. Las piezas las guarda el juego de su propia peticion (82A59AB8); de la respuesta solo mira el error (+8) y los saldos que quedan (+0xC
+// dolares, +0x10 creditos, +0x14 fichas). Lo gastado lo lleva el jugador junto a cada saldo y 82630BB8 lo pone a cero justo antes de enviar.
+REXCVAR_DEFINE_BOOL(thecrew_compra_piezas, true, "The Crew", "Comprar piezas en el tuneador (antes contestaba el servidor)");
+extern "C" REX_FUNC(__imp__sub_82630BB8);
+namespace {
+constexpr uint32_t kCompraPieza = 0x82015B94;  // la clase de la peticion
+constexpr uint32_t kSaldos[3][2] = {{0x68, 0x70}, {0x7C, 0x80}, {0x84, 0x88}};  // en el jugador: lo que tiene y lo gastado sin enviar
+uint32_t g_queda[3];
+bool g_enviado = false;
+uint32_t Jugador(uint8_t* base) {
+  const uint32_t app = REX_LOAD_U32(kApp), sesion = app ? REX_LOAD_U32(app + 0x1514) : 0;
+  return sesion ? REX_LOAD_U32(sesion + 0x474) : 0;
+}
+void CompraPiezas(uint8_t* base, uint32_t respuesta) {
+  const uint32_t jugador = Jugador(base);
+  if (!jugador) return;
+  for (int i = 0; i < 3; ++i) REX_STORE_U32(respuesta + 0xC + 4 * i, g_enviado ? g_queda[i] : REX_LOAD_U32(jugador + kSaldos[i][0]));
+  REX_STORE_U32(respuesta + 8, 0);
+  REXLOG_INFO("[piezas] compra en el tuneador: quedan {} dolares, {} creditos y {} fichas", REX_LOAD_U32(respuesta + 0xC), REX_LOAD_U32(respuesta + 0x10),
+              REX_LOAD_U32(respuesta + 0x14));
+}
+}  // namespace
+// Enviar lo comprado (r3 el servicio, +0x7A84 cuantas peticiones hay)
+extern "C" REX_FUNC(sub_82630BB8) {
+  if (const uint32_t jugador = REX_LOAD_U32(ctx.r3.u32 + 0x7A84) ? Jugador(base) : 0) {
+    for (int i = 0; i < 3; ++i) {
+      const uint32_t tiene = REX_LOAD_U32(jugador + kSaldos[i][0]), gasta = REX_LOAD_U32(jugador + kSaldos[i][1]);
+      g_queda[i] = tiene > gasta ? tiene - gasta : 0;
+    }
+    g_enviado = true;
+  }
+  __imp__sub_82630BB8(ctx, base);
+}
+
 // Lo que contesta cada servicio local (parches.py): r4 -> la peticion en marcha
 extern "C" REX_FUNC(sub_834756C0) {
   const uint32_t marcha = ctx.r4.u32;
@@ -354,6 +390,8 @@ extern "C" REX_FUNC(sub_834756C0) {
   __imp__sub_834756C0(ctx, base);
   const uint32_t servicio = REX_LOAD_U32(REX_LOAD_U32(kApp) + 0x1510);
   if (servicio && marcha == servicio + kPeticionRegalos) return CrewRegalos(ctx, base, marcha);
+  if (const uint32_t p = REX_LOAD_U32(marcha + 0x88), r = REX_LOAD_U32(marcha + 0x8C); p && r && REX_LOAD_U32(p) == kCompraPieza && REXCVAR_GET(thecrew_compra_piezas))
+    return CompraPiezas(base, r);
   if (!REXCVAR_GET(thecrew_piezas)) return;
   const uint32_t peticion = REX_LOAD_U32(marcha + 0x88), respuesta = REX_LOAD_U32(marcha + 0x8C);
   const bool habilidad = servicio && marcha == servicio + kPeticionHabilidad;

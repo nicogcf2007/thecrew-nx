@@ -5,6 +5,7 @@ import sys,os,struct,pickle,collections
 sys.path.insert(0,'herramientas')
 from fcb import Fcb,fichas,h32,ENT,ID
 from r2up import Biblio
+import re; PILOTO=re.compile(r'graphics.vehicles.wildrun.7e10000007e1[0-9a-f]{2}ed\.xbg$')      # el piloto de las motos (pc_moto)
 X='juego/ext/global_db/'; L='734E9B272C67528F.bin'; R2='E26D62BE1730A8AA.bin'; T='herramientas/.tipos-360.pkl'
 PC='pc-origen/ext/global_db_patch/'
 def ent(v,k=8):
@@ -86,7 +87,7 @@ class Trad:
                     for x in h[2]:
                         for y in x[2]:
                             for z in y[2]:
-                                if z[0]=='ObjectsValue' and all(w[0]!='IsVehicle' for w in z[1]): z[1].append(('IsVehicle',6,None))
+                                if z[0]=='ObjectsValue' and all(w[0]!='IsVehicle' for w in z[1]): z[1].append(('IsVehicle',5 if PILOTO.match(r) else 6,None))      # con 6 no dibuja las mallas con huesos
                     H.insert(0,('CITEntityComponentFileDescriptor',[('XmlFileName',0x12,r[:-4]+'.xml')],[])); break
         return n,A,H
 def cita(e):

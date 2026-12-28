@@ -1,11 +1,13 @@
 // The Crew (Xbox 360) para Nintendo Switch: aplicacion sobre el SDK de fh1-nx (switch/fh1sdk).
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
@@ -30,7 +32,12 @@
 
 #include <rex/ui/switch_apm.h>
 
-extern "C" int RexSwitchQuietOtherThreads(void);  // threading_switch.h
+// threading_switch.h y switch_audio_system.cpp
+extern "C" int RexSwitchQuietOtherThreads(void);
+extern "C" void RexSwitchExitTraceOpen(const char* path);
+extern "C" void RexSwitchExitTrace(const char* format, ...) __attribute__((format(printf, 1, 2)));
+extern "C" bool RexSwitchAudioStop(unsigned milliseconds);
+extern "C" unsigned RexSwitchProcessCoreMask(void);
 #endif
 
 REXCVAR_DECLARE(std::string, user_data_root);
@@ -50,6 +57,10 @@ REXCVAR_DEFINE_BOOL(thecrew_prueba_cede, false, "The Crew",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 std::filesystem::path crew_partida;  // la partida, para saber si existe (online.cpp)
+
+namespace thecrew {
+bool AcabaPartida(int ms);  // guardado.cpp
+}
 
 namespace {
 
@@ -86,6 +97,17 @@ void DatosDeLaConsola() {
 }
 #endif
 
+// La partida es un solo nudo de texto: <RootNode ...> ... </RootNode>. Si no acaba con el nombre con el que empieza, esta a medias
+bool PartidaEntera(const uint8_t* datos, size_t n) {
+  std::string_view t(reinterpret_cast<const char*>(datos), n);
+  while (!t.empty() && (uint8_t(t.back()) <= ' ')) t.remove_suffix(1);
+  const size_t fin = t.find_first_of(" \t\r\n/>");
+  if (t.size() < 4 || t[0] != '<' || fin == t.npos || fin < 2) return false;
+  if (t.ends_with("/>")) return t.find('>') == t.size() - 1;
+  const std::string cierre = "</" + std::string(t.substr(1, fin - 1)) + ">";
+  return t.ends_with(cierre) && t.size() > cierre.size() + fin;
+}
+
 class TheCrewApp : public rex::ReXApp {
  public:
   using rex::ReXApp::ReXApp;
@@ -120,8 +142,11 @@ class TheCrewApp : public rex::ReXApp {
   }
 
   void OnPostSetup() override {
+#if defined(__SWITCH__)
+    CuentaCierreAnterior();
+#endif
     // La partida va en cache:\The Crew\1.gameSave y el juego enlaza cache: con \Device\cache1 (o cache0)
-    if (REXCVAR_GET(thecrew_guardado_fondo)) rex::filesystem::deferred_save::Enable(".gameSave");
+    if (REXCVAR_GET(thecrew_guardado_fondo)) rex::filesystem::deferred_save::Enable(".gameSave", PartidaEntera);
     for (const char* n : {"\\Device\\cache0", "\\Device\\cache1"}) {
       auto d = std::make_unique<rex::filesystem::HostPathDevice>(n, std::filesystem::absolute(cache_root()), false);
       if (!d->Initialize() || !runtime()->file_system()->RegisterDevice(std::move(d))) {
@@ -149,25 +174,50 @@ class TheCrewApp : public rex::ReXApp {
   }
 
   static void AcabaDeGuardar() {
+    if (!thecrew::AcabaPartida(2500)) REXLOG_ERROR("Cierre: habia un guardado pedido y no dio tiempo a prepararlo");
     if (!rex::filesystem::deferred_save::Finish(8000)) REXLOG_ERROR("Cierre: la partida NO llego entera a la tarjeta; queda la anterior");
   }
 
 #if defined(__SWITCH__)
   // El proceso acaba con hilos aun vivos: antes, la GPU se queda sin trabajo pendiente y el sonido parado, para no
   // dejarle nada a medias al sistema. Con limite de tiempo: el cierre no puede colgarse.
+  // Cada paso queda en logs/cierre.txt antes de dar el siguiente: si el menu de la consola se vuelve a trabar, la ultima
+  // linea dice hasta donde se llego (y las de despues de pedir el cierre, cuanto tardo el sistema en acabar con el juego).
   void OnHardExit() override {
+    RexSwitchExitTraceOpen(RutaCierre().c_str());
+    u64 programa = 0;
+    svcGetInfo(&programa, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+    RexSwitchExitTrace("--- cierre: programa %016llX, nucleos 0x%X, tipo %d", (unsigned long long)programa, RexSwitchProcessCoreMask(), int(appletGetAppletType()));
     AcabaDeGuardar();
+    RexSwitchExitTrace("partida guardada");
     thecrew::OlvidaTirones();
     thecrew::RelojesSuelta();
     thecrew::TerminaPerfil();
-    if (!fh1nx::Deko3dActivo()) return;
-    const bool gpu = fh1::deko::CerrarGpuParaSalir(1500);
-    const Result sonido = audoutStopAudioOut();
+    RexSwitchExitTrace("relojes sueltos");
+    // El hilo que da el sonido vive en el nucleo del sistema, por delante de los menus de la consola: se acaba, no se aparta
+    const bool sonido = RexSwitchAudioStop(500);
+    RexSwitchExitTrace("sonido %s", sonido ? "cerrado" : "NO cerrado a tiempo");
+    const bool gpu = !fh1nx::Deko3dActivo() || fh1::deko::CerrarGpuParaSalir(1500);
+    RexSwitchExitTrace("GPU y pantalla %s", gpu ? "cerradas" : "NO cerradas a tiempo");
     RexSwitchApmRestore();
-    // Los que siguen vivos no pueden quitarle tiempo a los menus de la consola: solo con el icono (cuatro nucleos) comparten
-    // el nucleo del sistema, y ahi el menu de apagado se trababa al salir
     const int hilos = RexSwitchQuietOtherThreads();
-    REXLOG_INFO("Cierre: GPU y pantalla {}, sonido 0x{:X}, {} hilos apartados", gpu ? "cerradas" : "NO cerradas a tiempo", sonido, hilos);
+    REXLOG_INFO("Cierre: GPU y pantalla {}, sonido {}, {} hilos apartados", gpu ? "cerradas" : "NO cerradas a tiempo", sonido ? "cerrado" : "NO cerrado a tiempo", hilos);
+  }
+
+  static std::string RutaCierre() { return (rex::filesystem::GetExecutableFolder() / "logs" / "cierre.txt").string(); }
+
+  // Lo que quedo escrito del cierre anterior, tambien en el registro. El primer numero de cada linea son los segundos que
+  // llevaba encendida la consola: si ahora lleva menos, se reinicio entre medias.
+  static void CuentaCierreAnterior() {
+    std::ifstream f(RutaCierre());
+    std::vector<std::string> ultimo;
+    for (std::string l; std::getline(f, l);) {
+      if (l.find("--- cierre") != std::string::npos) ultimo.clear();
+      ultimo.push_back(l);
+    }
+    if (ultimo.empty()) return;
+    REXLOG_INFO("[cierre] la consola lleva encendida {:.0f} s; el cierre anterior:", double(armTicksToNs(armGetSystemTick())) / 1e9);
+    for (const std::string& l : ultimo) REXLOG_INFO("[cierre] {}", l);
   }
 #else
   void OnHardExit() override { AcabaDeGuardar(); }

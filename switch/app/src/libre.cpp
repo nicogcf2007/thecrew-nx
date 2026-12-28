@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #include <rex/cvar.h>
@@ -77,6 +78,26 @@ extern "C" REX_FUNC(__imp__sub_8271BAB0);  // cuadro(esta, camara, dt)
 extern "C" REX_FUNC(__imp__sub_82710628);  // termina(esta, camara)
 
 // Cuadro de la camara normal: (gestor, camara, dt). Lo llama por su tabla quien dibuja la vista
+#if defined(_WIN32)
+// Pruebas en el PC: un archivo "hora" con la hora del dia en segundos la deja fija
+extern "C" REX_FUNC(__imp__sub_827EFB80);
+static void PruebaHora(const PPCContext& ctx, uint8_t* base) {
+  static float hora = -1;
+  static uint32_t n = 0;
+  if (++n % 32 == 1) {
+    hora = -1;
+    if (FILE* f = std::fopen("hora", "r")) {
+      if (std::fscanf(f, "%f", &hora) != 1) hora = -1;
+      std::fclose(f);
+    }
+  }
+  const uint32_t app = REX_LOAD_U32(0x83AFE088), mundo = app ? uint32_t(REX_LOAD_U32(app + 5404)) : 0;
+  if (hora < 0 || !mundo) return;
+  PPCContext x = ctx;
+  x.r3.u64 = mundo + 736, x.f1.f64 = hora, x.f2.f64 = 1;
+  __imp__sub_827EFB80(x, base);
+}
+#endif
 extern "C" REX_FUNC(__imp__sub_827234E0);
 extern "C" REX_FUNC(sub_827234E0) {
   const uint32_t gestor = ctx.r3.u32, camara = ctx.r4.u32;
@@ -89,6 +110,7 @@ extern "C" REX_FUNC(sub_827234E0) {
   };
   g_conduce.store(Ahora());
 #if defined(_WIN32)
+  PruebaHora(ctx, base);
   if (static uint32_t vez = 0; ++vez % 8 == 0) crew_prueba_llega(ctx, base);
 #endif
   const bool cambia = g_pulsa.exchange(0) != 0;

@@ -1,5 +1,5 @@
 """Materiales .material.bin de The Crew: lee y escribe el arbol FCB, y los pasa de PC a Xbox 360 quitando los campos que la 360 no conoce."""
-import struct
+import struct,re
 def _n(b,p):
     """cuenta: un byte; 0xFF = 32 bits detras; 0xFE = 32 bits detras con la distancia hacia atras a algo ya escrito -> (valor, es referencia, siguiente)"""
     v=b[p]
@@ -59,7 +59,51 @@ def decorado(a,o,cl,vk):
         else: pon(0x5DC0E615,_gris(v.get(0x5DC0E615,tinte),.62)); pon(0xC4C9B7AF,_gris(tinte,.62))
     o[1]=[(c,{'ITLeafPBR':b'ITLeaf','ITTrunkPBR':b'ITTrunk'}.get(cl,b'ITGeneric')+b'\0' if c==CLASE else d) for c,d in o[1]]; o[2]=r
     c=a[:12]+_k(t)+a[16:20]; return b'\0MAT'+b''.join(c[i:i+4][::-1] for i in range(4,20,4))+escribe(o)
-def material(a,tabla):
+INTERIOR,LUJO,PARCHE,LLANTA=0x870a9c99,0x2fd9f000,0x7271f8fd,0x89ecaaea
+MASCARA={}     # mascara -> esa misma textura de reflejo, cuando PC no dejo brillo de otra clase (pc_texturas.brilla)
+F0={}          # textura de color -> la que lleva el reflejo del metal: la 360 no la conoce y pc_texturas.metal las funde
+_M=lambda x:b'graphics\\vehicles\\common_maps\\'+x+b'.xbt\0'
+# PC cambio el mapa de brillo de estos por su relieve: sin el, el cuero refleja como un espejo (salpicadero del X6 M). El de la 360, y su color si lleva
+BRILLO=((re.compile(rb'leather',re.I),_M(b'leather\\leather_01_g'),_M(b'leather\\leather_01_c')),(re.compile(rb'plastic_01_g_n',re.I),_M(b'all\\plastic_01_g'),_M(b'all\\plastic_01_c')),(re.compile(rb'alcantara_n',re.I),_M(b'velvet\\alcantara_s'),None),
+  (re.compile(rb'belt_(seat_)?nm',re.I),_M(b'all\\belt_seat_g'),None),(re.compile(rb'grid_circle_nm',re.I),_M(b'grid\\grid_circle_s'),None),(re.compile(rb'pbr_carbon_n',re.I),_M(b'all\\carbon_occ'),None))
+NORMAL=re.compile(rb'_n(m|mp|rm)?[.]xbt$',re.I)
+def de_pc(o,t,f0=None):
+    """lo que PC llama de otra manera o guarda aparte, a como lo lleva la 360 (sacado de los 900 materiales de interior que tienen las dos).
+    f0(ruta) -> color medio de una textura de PC"""
+    cp=lambda h:struct.unpack('<I',next((d for c,d in h[1] if c==CAMPO),b'\0'*4)[:4])[0]; vk=next((c for h in o[2] for c,_ in h[1] if c!=CAMPO),494360628)
+    v={cp(h):next((d for c,d in h[1] if c==vk),b'') for h in o[2]}; tex=lambda k:v[k] if len(v.get(k,b''))>4 else None
+    def pon(k,d):
+        o[2]=[h for h in o[2] if cp(h)!=k]+[[VALOR,[(CAMPO,_k(k)),(vk,d)],[]]]; v[k]=d
+    if t in(INTERIOR,LUJO):
+        nm,br=tex(0xb5f0e982),tex(0xb70c80a5)
+        if br and NORMAL.search(br[:-1]):
+            for r,g,col in BRILLO:
+                if r.search(br):
+                    nm=nm or br; br=g
+                    if col and not tex(0x3f0aa5db): pon(0x3f0aa5db,col); 0xa79767ed in v and pon(0xa79767ed,struct.pack('<4f',*[min(1,x*1.33) for x in struct.unpack('<3f',v[0xa79767ed][:12])],0))
+                    break
+            else: nm,br=nm or br,None
+        c4=struct.unpack('<4f',v[0xc415efb7]) if len(v.get(0xc415efb7,b''))==16 else None; ac=struct.unpack('<4f',v[0xacc49935]) if len(v.get(0xacc49935,b''))==16 else None
+        if not br and 0xe566285b not in v and c4 and ac and sum(c4[:3])/3<.35: pon(0xacc49935,struct.pack('<4f',min(ac[0],max(.03,sum(c4[:3])/3)),ac[1],ac[2]*.6,0 if c4[3]<.7 else ac[3]*.5))      # sin mapa que lo tape, el brillo que dice PC
+        if t==LUJO and 0x5a09fbac not in v: pon(0x5a09fbac,nm or b'\0')      # sin relieve, lo que lo lleva no se dibuja (el aro del volante del 300 SLR)
+        if br and 0xe566285b not in v: pon(0xe566285b,br)
+        if 0xaa246c9f not in v:
+            if 0x93857c2a in v: pon(0xaa246c9f,v[0x93857c2a][:8]+bytes(8))
+            elif 0x25832f31 in v: pon(0xaa246c9f,v[0x25832f31])
+        for a,b in((0x557b902e,0x894264f3),(0x20ce050d,0x95529a39)):
+            if t==LUJO and a in v and b not in v: pon(b,v[a])
+    if t in(INTERIOR,LUJO,PARCHE,LLANTA) and 0x73319310 in v:      # PC pinta los metales de negro y les da el color en el reflejo; la 360, de gris con brillo
+        dif=struct.unpack('<4f',v[0xa79767ed]) if len(v.get(0xa79767ed,b''))==16 else None; re_=tex(0x27bb7987); col=tex(0x3f0aa5db); hay=False
+        if re_ and col:
+            F0.setdefault(col[:-1].decode().lower(),re_[:-1].decode().lower()); hay=True; ac=struct.unpack('<4f',v[0xacc49935]) if len(v.get(0xacc49935,b''))==16 else None
+            if t==PARCHE and ac and not any(ac[2:]) and tex(0x07c60c22): MASCARA.setdefault(tex(0x07c60c22)[:-1].decode().lower(),re_[:-1].decode().lower()); pon(0xacc49935,struct.pack('<4f',1,64,.5,.6))
+        else:
+            m=f0(re_[:-1].decode()) if re_ and f0 else struct.unpack('<4f',v[0xc415efb7])[:3] if len(v.get(0xc415efb7,b''))==16 else None
+            if m and sum(m)/3>.35 and (dif is None and not col or dif and max(dif[:3])<.12):
+                q=.2 if t in(INTERIOR,LUJO) else .3; pon(0xa79767ed,struct.pack('<4f',*[min(1,(dif[i] if dif else 0)+q*m[i]) for i in range(3)],0)); hay=True; pul=struct.unpack('<4f',v[0xc415efb7])[3] if len(v.get(0xc415efb7,b''))==16 else 0
+                if t==PARCHE and sum(m)/3>.55 and pul>.85: r,pot,s,w=struct.unpack('<4f',v[0xacc49935]) if len(v.get(0xacc49935,b''))==16 else (0,64,0,0); pon(0xacc49935,struct.pack('<4f',max(r,1),pot or 64,max(s,.3),max(w,.6)))      # cromado: como las rejillas y tubos cromados de la 360
+        if hay and len(v.get(0xacc49935,b''))==16 and not any(struct.unpack('<4f',v[0xacc49935])[2:]): pon(0xacc49935,struct.pack('<4f',.03,64,.5,.2))
+def material(a,tabla,f0=None):
     """material de PC -> 360: fuera los parametros que la 360 no conoce y dentro los fijos que siempre lleva"""
     o,_=lee(a[20:]); t=plantilla(a,'<')
     if t==FRENO and any((CAMPO,_k(0x7abb06a6)) in h[1] and b'\1' in [d for _,d in h[1]] for h in o[2]):
@@ -72,7 +116,7 @@ def material(a,tabla):
         o[1]=[(c,b'ITGeneric\0' if c==CLASE else d) for c,d in o[1]]; o[2]=[[VALOR,[(CAMPO,_k(k)),(vk,d)],[]] for k,d in((0x5BB69CCB,LISA),(0xC4C9B7AF,_gris(tinte,1)),(0x5AFFC429,struct.pack('<2f',.2,25)),(0xE566285B,luz),(0x33BFB39C,b'\1'),(0x1A08223E,brilla),(0x83017384,brilla),(0x07627947,W+b'_textures\\emissive\\noise\\emissive_noise_blank.xbt\0'),(0xDE5E65DF,struct.pack('<4f',1,1,50,50)),(0x2F87F92E,W+b'_textures\\emissive\\default_back.xbt\0'),(0x00E73BF6,_k(1)))]
         c=a[:12]+_k(GENERICO)+a[16:20]; return b'\0MAT'+b''.join(c[i:i+4][::-1] for i in range(4,20,4))+escribe(o)
     if t not in tabla: raise ValueError('plantilla desconocida en 360: %08x'%t)
-    n,s=tabla[t]; de=lambda h:next((d for c,d in h[1] if c==CAMPO),None)
+    de_pc(o,t,f0); n,s=tabla[t]; de=lambda h:next((d for c,d in h[1] if c==CAMPO),None)
     o[2]=[h for h in o[2] if de(h) in s or de(h) in SIEMPRE]; hay={de(h) for h in o[2]}
     for k,(c,i,h,fijo) in sorted(s.items(),key=lambda x:x[1][1]):
         if c==n and n>4 and fijo and k not in hay: o[2].insert(i,h)

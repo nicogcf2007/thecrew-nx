@@ -101,6 +101,60 @@ def posa(a,esq,**k):
                 if n in o: s=col(n); e=V[:,s][:,2::-1]/127.5-1; e=np.einsum('nij,nj->ni',M,e); e/=np.linalg.norm(e,axis=1)[:,None]+1e-9; V[:,s.start:s.start+3]=np.clip(np.round((e+1)*127.5),0,255).astype('u1')[:,::-1]      # en PC van z, y, x
             r[z:z+nv*paso]=V.tobytes()
     return bytes(r)
+# El piloto con sus huesos: la misma malla para todas las motos, con los materiales de personaje de la 360 (los de Alex). Lo mueve moto.cpp, que pone cada nodo en su sitio
+CASCO,BIGOTE=0xdca7460262df6fc6,'2203201354441826'
+_a=lambda n:_m%('ROM-M-'+n); ALEX={'ROM-M-2203201344259047':_a('2203201344259047'),'ARNAUDLHOMME-M-1903201556160609':_a('2203201344320452'),'ARNAUDLHOMME-M-1903201557736058':_a(BIGOTE),'ARNAUDLHOMME-M-2403201532235470':_a('2203201353244570'),
+  'ARNAUDLHOMME-M-1903201557024690':_a('2203201344370243'),'ARNAUDLHOMME-M-1903201557913995':_a('2203201351340829'),'ARNAUDLHOMME-M-1903201557821512':_a(BIGOTE),'ARNAUDLHOMME-M-2403201543679030':_a('2203201353244570')}
+MATERIAL_CASCO=_m%'PILOTO-CASCO'
+def casco_360():
+    """{ruta: datos} del material del casco (el de la chaqueta con otras texturas) y sus tres texturas"""
+    import pc_materiales as M, pc_coche as K, pc_texturas as Tx
+    T='graphics\\characters\\player\\bikers\\street\\helmet\\maps\\final\\helmet_player_street_%s.xbt'; b=K.dex(ALEX['ROM-M-2203201344259047']); o,_=M.lee(b[20:])
+    m={b'alex_jacket_diff':'c',b'alex_jacket_spec':'r',b'alex_jacket_nrm':'n'}; r={T%x:Tx.xbt(K.depc(T%x)) for x in m.values()}
+    o[1]=[(c,b'Piloto_casco\0' if c==M.CAMPO else d) for c,d in o[1]]
+    for h in o[2]: h[1][:]=[(c,next(((T%x).encode()+b'\0' for k,x in m.items() if k in d),d)) for c,d in h[1]]
+    r[MATERIAL_CASCO]=b[:8]+struct.pack('>I',h32('Piloto_casco'))+b[12:20]+M.escribe(o); return r
+def con_binormal(V,o):
+    """vertices de PC (posicion, uv, pesos, huesos, normal, color, tangente) -> con la binormal que pide el sombreador de los personajes de la 360"""
+    V=np.frombuffer(b''.join(V),'u1').reshape(len(V),-1); c=lambda n:V[:,8+4*o.index(n):12+4*o.index(n)]; e=lambda n:c(n)[:,2::-1]/127.5-1
+    b=np.cross(e('normal'),e('tang'))*np.where(c('tang')[:,3:]>127,1,-1); b/=np.linalg.norm(b,axis=1)[:,None]+1e-9; z=np.hstack([np.clip(np.round((b+1)*127.5),0,255).astype('u1')[:,::-1],np.full((len(V),1),255,'u1')])
+    return [x.tobytes() for x in np.hstack([V,z])]
+def malla(raiz,tablero=None):
+    """(raiz: el nombre del nodo raiz, el que busca la ficha; tablero: (nombre, sitio, giro) de un nodo mas) -> .xbg de la 360"""
+    import pc_a_360 as C, pc_coche as K; from pc_rigido import seccion
+    a=K.saca(MALLA); h=K.saca(CASCO); mats=K.rmtl(a,'<'); G,_,_=clus(h,'<'); LH=lods(h,'<')[0]; PH,PA=(struct.unpack_from('<2f',d,{t[0]:t for t in tr(d,'<')[0]}['PCMP'][5]+20) for d in(h,a))
+    l,m=huesos(a,nombres(K.saca(ESQUELETO))); cab=next(i for i,x in enumerate(l) if x[0]=='head'); mcab=next(k for k,i in m.items() if i==cab); puesto=set()
+    def cambia(k,s,mt,V,t,f):
+        o=orden(f); r=[(con_binormal(V,o),t,f|0x200,mt)]
+        if 'M-1903201557024690' in mats[mt] and k not in puesto:     # con la cabeza va el casco, sujeto a su hueso
+            puesto.add(k); q=LH[min(k,len(LH)-1)]; vb,p,c,i0,vm,of=q['dib'][0]; g=G[p][c]; n=g[4]; W=[h[q['v'][0]+of+n*i:][:n] for i in range(g[5])]; I=[i-(vm-g[5]+1) for i in struct.unpack_from('<%dH'%g[3],h,q['i'][0]+2*i0)]; R=[]
+            for w in W: R.append(struct.pack('<3h',*np.round((np.array(struct.unpack_from('<3h',w))*PH[1]+PH[0]+l[cab][3]-PA[0])/PA[1]).astype(int))+w[6:12]+b'\xff\0\0\0'+bytes([mcab,0,0,0])+w[12:])      # (uv,normal,color,tang) -> con peso y hueso
+            r.append((con_binormal(R,o),[I[i:i+3] for i in range(0,len(I),3)],f|0x200,len(mats)))
+        return r
+    b=C.xbg(a,material=lambda x:next((v for k,v in ALEX.items() if k in x),x),cambia=cambia); sal=[]; assert puesto
+    for t in tr(b,'>')[0]:
+        k=t[0]; x=b[t[5]+20:t[5]+t[2]]
+        if k=='RMTL': n,=struct.unpack_from('>I',x); x=struct.pack('>I',n+1)+x[4:]+struct.pack('>I',len(MATERIAL_CASCO))+MATERIAL_CASCO.encode()+b'\0'
+        elif k=='NODE':
+            n,=struct.unpack_from('>I',x); x=bytearray(x[:4+84*n]); struct.pack_into('>I',x,84,raiz)
+            if tablero:                                              # hijo de la raiz, detras del que haya
+                N_,p,g=tablero; j,=struct.unpack_from('>i',x,8)
+                while struct.unpack_from('>i',x,12+84*j)[0]>=0: j,=struct.unpack_from('>i',x,12+84*j)
+                struct.pack_into('>i',x,12+84*j,n); struct.pack_into('>I',x,0,n+1); x+=struct.pack('>I3i4f3ff3ffif2II',N_,-1,-1,0,*g,*p,0,1,1,1,0,-1,1,0xff000000,0,N_)
+            x=bytes(x)
+        elif k=='SKND':
+            c=x[:struct.unpack_from('>I',x,8)[0]]; y=bytearray(x[len(c):]); n,=struct.unpack_from('>I',y)
+            for i in range(n):                                       # la caja, para cualquier postura
+                w=4+100*i; struct.pack_into('>5f',y,w+16,0,0,.8,0,1.8); struct.pack_into('>8f',y,w+48,-1,-1.4,-.4,0,1,1.4,2.1,0)
+                if y[w+96:w+100]==struct.pack('>I',0x14efe47a): struct.pack_into('>I',y,w+96,raiz)
+            x=None; sal.append(seccion(k,bytes(y),c,1))
+        elif k=='LODS':
+            from pc_rigido import escribe_niveles
+            L=lods(b,'>')[0]; x=escribe_niveles([(e['dist'],[tuple(v) for v in e['vb']],[tuple(d) for d in e['dib']],b[e['v'][0]:e['v'][0]+e['v'][1]],struct.unpack_from('>%dH'%e['i'][1],b,e['i'][0])) for e in L],32+sum(map(len,sal))+20)
+        elif k=='BBOX': x=struct.pack('>6f',-1,-1.4,-.4,1,1.4,2.1)
+        elif k=='BSPH': x=struct.pack('>4f',0,0,.8,1.8)
+        if x is not None: sal.append(seccion(k,x,n=t[4]))
+    r=b''.join(sal); return b[:20]+struct.pack('>3I',32+len(r)-12,0,len(sal))+r
 def pieza(a=None,e=None,**k):
     """el piloto sentado, listo para la 360"""
     import pc_a_360 as C, pc_coche as K; from pc_rigido import rigido

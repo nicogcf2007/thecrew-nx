@@ -13,7 +13,7 @@ for i in range(256):
     for _ in range(8): c=(c>>1)^(0xEDB88320 if c&1 else 0)
     CRC[i]=c
 def renombra(h,de,a): return h^CRC[ord(str(de))^ord(str(a))]   # el nombre acaba en el numero del nivel
-CAMPOS=((3,'uv'),(11,'uv1'),(4,'peso'),(4,'hueso'),(6,'normal'),(7,'color'),(8,'tang'),(9,'binor'))
+CAMPOS=((3,'uv'),(11,'uv1'),(4,'peso'),(4,'hueso'),(6,'normal'),(7,'color'),(8,'tang'),(9,'binor'),(15,'esquina'))      # esquina: lo que se aparta cada vertice de un halo (ITLightFake), dos enteros en milimetros
 def orden(f): return [n for b,n in CAMPOS if f>>b&1]
 def tira(t):
     """triangulos -> una tira con enlaces degenerados; conserva el sentido de giro"""
@@ -45,8 +45,12 @@ def tira(t):
 def destira(s): return [((s[i],s[i+1],s[i+2]) if i%2==0 else (s[i+1],s[i],s[i+2])) for i in range(len(s)-2) if len({s[i],s[i+1],s[i+2]})==3]
 def cuerpo(t): return t[5]+20
 def seccion(tag,dat,hijos=b'',n=0): return struct.pack('>4s4I',tag.encode('latin1'),1,20+len(dat)+len(hijos),len(dat),n)+hijos+dat
-def xbg(a,ruta='',material=lambda m:m):
-    T={t[0]:t for t in tr(a,'<')[0]}; S=skid(a,'<'); G,ns,q=clus(a,'<'); L=lods(a,'<')[0]
+CAMBIOS={}         # ruta: lo que se le hace a cada parte (cambia), para quien no llama a xbg directamente
+HALOS=False        # los halos de las luces de policia (ITLightFake): la 360 solo los pone en coches de la calle; en uno del jugador el juego se cierra (8392A320), aunque la malla no los use y solo los nombre
+ENTERAS=set()      # las que conservan tambien el nivel mas fino, el que quita la 360 (lo que se ve de cerca en primera persona)
+def xbg(a,ruta='',material=lambda m:m,cambia=None):
+    """cambia(nivel,piel,material,vertices,triangulos,formato) -> las partes que quedan: [(vertices,triangulos,formato,material)]"""
+    cambia=cambia or CAMBIOS.get(ruta); T={t[0]:t for t in tr(a,'<')[0]}; S=skid(a,'<'); G,ns,q=clus(a,'<'); L=lods(a,'<')[0]
     piel=[a[q+100*k:q+100*(k+1)] for k in range(ns)]
     nd=cuerpo(T['NODE'])+4; nodo={}                      # en PC el hueso es el numero de matriz; en 360, el del nodo (el nodo guarda su matriz en el byte 64)
     for i in range(struct.unpack_from('<I',a,nd-4)[0]):
@@ -55,7 +59,7 @@ def xbg(a,ruta='',material=lambda m:m):
     # niveles: fuera el 0 si hay mas; las pieles que solo estan en el 0 se quedan
     plan=[]                                              # por nivel de 360: lista de (nivel PC, dib, piel PC, hash nuevo)
     nom={s[0]:i for i,s in enumerate(S)}
-    todos=len(L)==1 or any(x in ruta for x in('i_rim','i_tire','11-rims'))   # de llantas y neumaticos la 360 conserva todos los niveles
+    todos=len(L)==1 or ruta in ENTERAS or any(x in ruta for x in('i_rim','i_tire','11-rims'))   # de llantas y neumaticos la 360 conserva todos los niveles
     if todos: plan=[[(k,d,d[1],S[d[1]][0]) for d in l['dib']] for k,l in enumerate(L)]
     else:
         for k in range(1,len(L)):
@@ -67,6 +71,10 @@ def xbg(a,ruta='',material=lambda m:m):
     for p in plan:
         for x in sorted(p,key=lambda x:(nom.get(x[3],x[2]),x[1][2])):
             if (x[3],x[2]) not in ind: ind[x[3],x[2]]=len(pieles); pieles.append((x[2],x[3]))
+    halo=lambda s,d: not HALOS and G[s][d[2]][6]>>15&1; con=set(); usa=[set(),set()]
+    for p in plan:
+        for k,d,s,h in p: z=halo(s,d); usa[z].add(G[s][d[2]][0]); z or con.add(ind[h,s])
+    solo=usa[1]-usa[0]                                   # materiales que solo usan los halos
     grupos=[[] for _ in pieles]; salL=[]
     for p in plan:
         vb={}; pend=[]
@@ -74,27 +82,33 @@ def xbg(a,ruta='',material=lambda m:m):
             c=G[s][d[2]]; f=c[6]; paso=c[4]; q=L[k]; base=q['v'][0]+q['vb'][d[0]][3]*0+d[5]
             V=[a[base+paso*i:base+paso*(i+1)] for i in range(c[5])]
             m0=d[4]-c[5]+1; I=[i-m0 for i in struct.unpack_from('<%dH'%c[3],a,q['i'][0]+2*d[3])]; assert 0<=min(I) and max(I)<len(V),(min(I),max(I),len(V))
-            t=[I[i:i+3] for i in range(0,len(I),3)]; o=orden(f&0xffff); hw=8+4*o.index('hueso') if 'hueso' in o else None
-            partes=[]
-            if hw is None: partes=[(t,None)]
-            else:
-                hu=[{nodo[v[hw+i]] for i in range(4) if v[hw-4+i] or i==0} for v in V]
-                for x in t:
-                    n=hu[x[0]]|hu[x[1]]|hu[x[2]]
-                    for r in partes:
-                        if len(r[1]|n)<=48: r[0].append(x); r[1].update(n); break
-                    else: partes.append(([x],set(n)))
-            for tt,pal in partes:
-                us=sorted({i for x in tt for i in x}); re={v:i for i,v in enumerate(us)}; pal=sorted(pal) if pal else []
-                W=bytearray()
-                for i in us:
-                    v=V[i]; W+=v16(v[:8])
-                    for j,n in enumerate(o):
-                        y=v[8+4*j:12+4*j]
-                        if n=='hueso': y=bytes(pal.index(nodo[y[m]]) if nodo.get(y[m]) in pal else 0 for m in range(4))
-                        W+=v16(y) if n in('uv','uv1') else y[::-1]
-                s2=tira([tuple(re[i] for i in x) for x in tt]) or [0]; s2=[s2[0]]*2+s2+[s2[-1]]; s2+=[s2[-1]]*(len(s2)%2)   # como las de 360: empieza y acaba repetida, y par, para poder unirlas
-                pend.append((f&0xffff,paso,bytes(W),len(us),s2,ind[h,s],c[0],len(tt),pal))
+            t=[I[i:i+3] for i in range(0,len(I),3)]; mt=c[0]
+            if halo(s,d):
+                if ind[h,s] in con: continue
+                con.add(ind[h,s]); V=[x[:-4] for x in V[:3]]; t=[[0,0,0]]; f&=0x7fff     # la piel no puede quedarse sin partes: un triangulo vacio
+            for V,t,f,mt in cambia(k,s,mt,V,t,f&0xffff) if cambia else [(V,t,f,mt)]:
+                paso=len(V[0])
+                o=orden(f&0xffff); hw=8+4*o.index('hueso') if 'hueso' in o else None
+                partes=[]
+                if hw is None: partes=[(t,None)]
+                else:
+                    hu=[{nodo[v[hw+i]] for i in range(4) if v[hw-4+i] or i==0} for v in V]
+                    for x in t:
+                        n=hu[x[0]]|hu[x[1]]|hu[x[2]]
+                        for r in partes:
+                            if len(r[1]|n)<=48: r[0].append(x); r[1].update(n); break
+                        else: partes.append(([x],set(n)))
+                for tt,pal in partes:
+                    us=sorted({i for x in tt for i in x}); re={v:i for i,v in enumerate(us)}; pal=sorted(pal) if pal else []
+                    W=bytearray()
+                    for i in us:
+                        v=V[i]; W+=v16(v[:8])
+                        for j,n in enumerate(o):
+                            y=v[8+4*j:12+4*j]
+                            if n=='hueso': y=bytes(pal.index(nodo[y[m]]) if nodo.get(y[m]) in pal else 0 for m in range(4))
+                            W+=v16(y) if n in('uv','uv1','esquina') else y[::-1]
+                    s2=tira([tuple(re[i] for i in x) for x in tt]) or [0]; s2=[s2[0]]*2+s2+[s2[-1]]; s2+=[s2[-1]]*(len(s2)%2)   # como las de 360: empieza y acaba repetida, y par, para poder unirlas
+                    pend.append((f&0xffff,paso,bytes(W),len(us),s2,ind[h,s],mt,len(tt),pal))
         fl=sorted({(x[0],x[1]) for x in pend}); bufs={k:bytearray() for k in fl}; cu={k:0 for k in fl}; idx=[]; dib=[]
         pend.sort(key=lambda x:(fl.index((x[0],x[1])),x[5]))
         for f,paso,W,nv,s2,pi,mat,nt,pal in pend:
@@ -109,9 +123,9 @@ def xbg(a,ruta='',material=lambda m:m):
     for t in tr(a,'<')[0]:
         n=t[0]; x=a[cuerpo(t):t[5]+t[2]]
         if n=='RMTL':
-            c,=struct.unpack_from('<I',x); y=struct.pack('>I',c); i=4
-            for _ in range(c):
-                l,=struct.unpack_from('<I',x,i); m=material(x[i+4:i+4+l].decode()).encode(); y+=struct.pack('>I',len(m))+m+b'\0'; i+=5+l
+            c,=struct.unpack_from('<I',x); y=struct.pack('>I',c); i=4; ms=[]
+            for _ in range(c): l,=struct.unpack_from('<I',x,i); ms.append(x[i+4:i+4+l].decode()); i+=5+l
+            for j in range(c): m=material(ms[min(usa[0]) if j in solo and usa[0] else j]).encode(); y+=struct.pack('>I',len(m))+m+b'\0'
             z=seccion(n,y)
         elif n=='SKID': z=seccion(n,struct.pack('>I',len(pieles))+b''.join(struct.pack('>I2H',h,i,S[s][2]) for i,(s,h) in enumerate(pieles)))
         elif n=='SKND':

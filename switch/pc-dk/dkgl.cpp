@@ -190,7 +190,7 @@ extern "C" {
 static void CrearDispositivo(Device* d) {
   d->ventana = CreateWindowA("STATIC", "dkgl", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
   d->dc = GetDC(d->ventana);
-  PIXELFORMATDESCRIPTOR p{sizeof(p), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA, 32};
+  PIXELFORMATDESCRIPTOR p{sizeof(p), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32};  // sin doble bufer la ventana sale negra
   SetPixelFormat(d->dc, ChoosePixelFormat(d->dc, &p), &p);
   HGLRC viejo = wglCreateContext(d->dc);
   wglMakeCurrent(d->dc, viejo);
@@ -661,7 +661,12 @@ static GLuint Programa(Shader* s) {
   if (!s) return 0;
   if (!s->intentado) {
     s->intentado = true;
-    const std::string t = Adaptar(*s);
+    std::string t = Adaptar(*s);
+    // Pruebas: CREW_TINTE=texto pinta de verde lo que dibuje el shader de pixeles que lleve ese texto
+    if (static const char* tinte = std::getenv("CREW_TINTE"); tinte && s->etapa == DkStage_Fragment && t.find(tinte) != std::string::npos) {
+      const std::string sale = "out_var_SV_Target0 = mix(";
+      if (const size_t q = t.find(sale); q != std::string::npos) t.replace(q, sale.size(), "out_var_SV_Target0 = vec4(0.0, 9.0, 0.0, 1.0) + 0.0 * mix("), REG("tinte: puesto%s", "");
+    }
     const char* c = t.c_str();
     const GLenum tipo = s->etapa == DkStage_Vertex     ? GL_VERTEX_SHADER
                         : s->etapa == DkStage_Geometry ? GL_GEOMETRY_SHADER
@@ -1539,7 +1544,7 @@ DkSwapchain dkSwapchainCreate(DkSwapchainMaker const* m) {
   for (uint32_t i = 0; i < m->numImages; ++i) s->imagenes.push_back(*m->pImages[i]);
   if (s->ventana) EnGl([=] {
     s->dc = GetDC(s->ventana);
-    PIXELFORMATDESCRIPTOR p{sizeof(p), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA, 32};
+    PIXELFORMATDESCRIPTOR p{sizeof(p), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32};  // sin doble bufer la ventana sale negra
     if (!GetPixelFormat(s->dc) && !SetPixelFormat(s->dc, GetPixelFormat(g_disp->dc), &p)) REG("SetPixelFormat de la ventana: %lu", GetLastError());
     if (!wglMakeCurrent(s->dc, g_disp->gl)) {
       REG("la ventana no admite el contexto: %lu", GetLastError());
@@ -1576,7 +1581,10 @@ void dkQueuePresentImage(DkQueue, DkSwapchain s, int n) {
     const GLuint f = Marco(&p, 1, nullptr);
     const Disposicion& d = Im(v.pImage).d;
     glDisable(GL_SCISSOR_TEST);
-    glBlitNamedFramebuffer(f, 0, 0, 0, d.w, d.h, 0, d.h, d.w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    RECT r{};
+    GetClientRect(s->ventana, &r);  // llena la ventana, mida lo que mida
+    const int an = std::max<int>(r.right, 1), al = std::max<int>(r.bottom, 1);
+    glBlitNamedFramebuffer(f, 0, 0, 0, d.w, d.h, 0, al, an, 0, GL_COLOR_BUFFER_BIT, an == int(d.w) && al == int(d.h) ? GL_NEAREST : GL_LINEAR);
     glEnable(GL_SCISSOR_TEST);
     // Pruebas: CREW_PRESENTA=n guarda uno de cada n cuadros presentados en logs/pantalla.ppm (la mitad de lineas y columnas)
     static const int cada = getenv("CREW_PRESENTA") ? atoi(getenv("CREW_PRESENTA")) : 0;
@@ -1607,7 +1615,7 @@ void dkQueuePresentImage(DkQueue, DkSwapchain s, int n) {
       std::snprintf(ruta, sizeof(ruta), "/fotos/notas%02d.txt", cual++);
       if (FILE* f = std::fopen((dkgl::g_carpeta + ruta).c_str(), "w")) {
         const uint32_t fin = dkgl::g_juego;
-        for (uint32_t i = fin > 6000 ? fin - 6000 : 1; i <= fin; ++i) std::fprintf(f, "%u %s\n", i, g_notas[i & 65535].c_str());
+        for (uint32_t i = fin > 60000 ? fin - 60000 : 1; i <= fin; ++i) std::fprintf(f, "%u %s\n", i, g_notas[i & 65535].c_str());
         std::fclose(f);
       }
     }
@@ -1618,5 +1626,11 @@ void dkQueuePresentImage(DkQueue, DkSwapchain s, int n) {
 namespace dkgl {
 void EmpezarFotograma() { g_dibujo = 0; }
 uint32_t Dibujos() { return g_dibujo; }
-void Nota(std::string texto) { g_notas[++g_juego & 65535] = std::move(texto); }
+void Nota(std::string texto) {
+  SYSTEMTIME t;
+  GetLocalTime(&t);
+  char hora[24];
+  std::snprintf(hora, sizeof(hora), "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+  g_notas[++g_juego & 65535] = hora + std::move(texto);
+}
 }  // namespace dkgl
