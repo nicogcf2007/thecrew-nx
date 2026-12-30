@@ -695,6 +695,8 @@ class RenderDk final : public DestinosNativos {
   bool CrearRuidoLluvia();
   void MojarSuelo(const uint32_t* r);
   void PintarLluvia(const RegistrosCopia& reg);
+  bool CrearShadersRayos();  // fh1_dk_rayos.cpp
+  void PintarRayos(const RegistrosCopia& reg);
   float Exposicion();  // fh1_dk_exposicion.cpp
   void MedirExposicion(const RegistrosCopia& reg);
   void PasadaLluvia(const std::array<const ImagenDk*, 4>& destinos, uint32_t n, const DkBlendState* mezclas,
@@ -862,6 +864,8 @@ class RenderDk final : public DestinosNativos {
   uint64_t siguiente_intento_descriptores_ = 0;
   uint64_t siguiente_recorte_destinos_ = 0;
   size_t cubeta_texturas_ = 0;  // incremental bucket cursor for smooth texture eviction
+  bool soltando_texturas_ = false;  // the-crew-nx: letting go little by little, until there is room to spare
+  uint32_t sin_sitio_ = 0;          // bytes of the largest image that found no place since the last Swap
 
   deko::BaseDeko3d& proveedor_;
   const fh1::deko::PaqueteGlsl& paquete_;
@@ -1643,6 +1647,9 @@ class RenderDk final : public DestinosNativos {
   ImagenDk lluvia_ruido_;  // the puddles' noise, 256x256
   ImagenDk lluvia_moja_;   // how wet each pixel of the ground is, for its reflections
   bool lluvia_moja_lista_ = false;
+  int32_t rayos_shaders_ = 0;  // 1 compiled, 2 failed
+  DkShader fs_rayos_camino_{}, fs_rayos_junta_{}, fs_rayos_aire_{};
+  ImagenDk rayos_, rayos_lisa_;  // a quarter of the resolution: how open the way to the sun is
   // Shader literal overlay state in sombra_vs_/sombra_ps_ (avoids register_file mutate+restore double-dirtying).
   const EntradaShader* lit_vs_actual_ = nullptr;
   const EntradaShader* lit_ps_actual_ = nullptr;

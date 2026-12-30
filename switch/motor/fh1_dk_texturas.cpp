@@ -1773,15 +1773,32 @@ void RenderDk::SoltarTexturasSiHaceFalta() {
   const bool duro_mem = bytes_texturas_ > limite;
   const bool duro_desc = desc_ahora > tabla / 8 * 7 && fotograma_ >= siguiente_intento_descriptores_;
   const bool suave_mem = bytes_texturas_ > limite / 8 * 7;
+  // the-crew-nx: what counts is the room really left in the image heap. bytes_texturas_ are the game's bytes, without the padding of
+  // the images nor the targets beside them: at 447 MB of 512 the heap's 736 were gone, nothing had ever been released, no target
+  // could be made and the picture went black (pruebas/124-consola-20d). Idle ones go a few a frame below kPoco and until kBastante.
+  constexpr uint64_t kPoco = uint64_t(144) << 20, kBastante = uint64_t(192) << 20, kApuro = uint64_t(72) << 20;
+  const uint64_t holgura = nucleo_.HolguraImagenes();
+  const bool duro_sitio = sin_sitio_ || (holgura < kApuro && fotograma_ >= siguiente_intento_descriptores_);
+  if (holgura < kPoco) {
+    soltando_texturas_ = true;
+  } else if (holgura >= kBastante) {
+    soltando_texturas_ = false;
+  }
   const bool suave_desc = desc_ahora > tabla / 5 * 4 && fotograma_ >= siguiente_intento_descriptores_;
-  if (!duro_mem && !duro_desc && !suave_mem && !suave_desc) {
+  if (!duro_mem && !duro_desc && !suave_mem && !suave_desc && !duro_sitio && !soltando_texturas_) {
     return;
   }
   const size_t n_cubetas = texturas_.bucket_count();
   if (!n_cubetas) {
     return;
   }
-  const bool duro = duro_mem || duro_desc;
+  const bool duro = duro_mem || duro_desc || duro_sitio;
+  if (sin_sitio_) {
+    REXLOG_WARN("[deko3d] an image of {} KB found no place: {} MB free, the largest piece {} KB; idle textures go", sin_sitio_ >> 10,
+                holgura >> 20, nucleo_.MayorHuecoImagenes() >> 10);
+  }
+  // Room but in pieces too small: 64 MB more of it, so that whole pieces appear.
+  const uint64_t objetivo_holgura = sin_sitio_ ? std::max(kBastante, holgura + (uint64_t(64) << 20)) : duro_sitio ? kPoco : kBastante;
   const uint64_t objetivo_mem = duro ? (limite / 16 * 15) : (limite / 16 * 13);
   const uint32_t objetivo_desc = duro ? (tabla / 16 * 13) : (tabla / 4 * 3);
   // Per-frame budget in soft mode: small enough to cost < 0.3 ms while staying ahead of city streaming (~0.5 MB/s).
@@ -1795,9 +1812,11 @@ void RenderDk::SoltarTexturasSiHaceFalta() {
   }
   // Cap eviction age at 180 frames (~6 s): eviction bumps generacion_texturas_, invalidating all cached valido_hasta.
   const uint64_t umbral_inactivo =
-      std::min<uint64_t>(std::max<uint64_t>(kFotogramasSinUsoParaSoltar, uint64_t(intervalo_max_huellas_) + 32u), 180u);
+      std::min<uint64_t>(std::max<uint64_t>(kFotogramasSinUsoParaSoltar, uint64_t(intervalo_max_huellas_) + 32u), 180u) *
+      (!duro && !suave_mem && !suave_desc && holgura >= (kPoco + kApuro) / 2 ? 10 : 1);  // while there is no hurry, only what has not been seen for a minute
   for (size_t paso = 0; paso < max_cubetas; ++paso) {
-    const bool falta_mem = bytes_texturas_ > objetivo_mem;
+    const bool falta_mem = bytes_texturas_ > ((duro_mem || suave_mem) ? objetivo_mem : UINT64_MAX) ||
+                           ((duro_sitio || soltando_texturas_) && nucleo_.HolguraImagenes() < objetivo_holgura);
     const bool falta_desc = (duro_desc || suave_desc) && descriptores_en_uso() - soltadas > objetivo_desc;
     if ((!falta_mem && !falta_desc) || soltadas >= max_soltadas || bytes >= max_bytes) {
       break;
@@ -1832,7 +1851,8 @@ void RenderDk::SoltarTexturasSiHaceFalta() {
       }
     }
   }
-  if (duro_desc && !soltadas) {
+  sin_sitio_ = 0;
+  if ((duro_desc || duro_sitio) && !soltadas) {
     siguiente_intento_descriptores_ = fotograma_ + 60;  // nothing idle now: no full map walk every frame
   }
   if (soltadas) {

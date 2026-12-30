@@ -23,8 +23,8 @@
 #include "thecrew_init.h"
 
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_inclina, 1.0, "The Crew", "Cuanto se inclina la moto en las curvas (0: nada; 1: lo que pide la velocidad)");
-REXCVAR_DEFINE_INT32(thecrew_tablero_espera_ms, 250, "The Crew", "En primera persona, lo que se espera como mucho a que se dibujen las peliculas del cuadro anterior (el juego: 30)");
-REXCVAR_DEFINE_DOUBLE(thecrew_moto_tablero, .004, "The Crew", "Lo que se adelanta el tablero digital de la moto hacia el piloto, en metros (pegado a la pantalla se mezcla con ella)");
+REXCVAR_DEFINE_INT32(thecrew_tablero_espera_ms, 500, "The Crew", "En primera persona, lo que se espera como mucho a que se dibujen las peliculas del cuadro anterior (el juego: 30)");
+REXCVAR_DEFINE_DOUBLE(thecrew_moto_tablero, .006, "The Crew", "Lo que se adelanta el tablero digital de la moto hacia el piloto, en metros (con menos de 5 mm, el de la S1000RR se hunde a medias en su reloj)");
 REXCVAR_DEFINE_BOOL(thecrew_moto_notas, false, "The Crew", "Pruebas: anotar lo que se inclina y gira la moto");
 
 extern std::atomic<uint32_t> crew_interior_cuadro;  // camara.cpp
@@ -339,12 +339,20 @@ extern "C" REX_FUNC(sub_827F1980) { __imp__sub_827F1980(ctx, base); }
 
 // Los tableros digitales son peliculas de Flash puestas en el mundo. Se dibujan en otro hilo, y antes de moverlas para el cuadro siguiente el juego espera a que
 // ya no hagan falta, pero 30 ms como mucho. Con cuadros mas largos el tablero salia con el sitio del cuadro siguiente: un metro por delante de la moto a 60 km/h.
-// espera(suceso, ms) -> 1 si llego. Si no llega dos veces seguidas (cargando no se dibuja), vuelve a los 30 ms del juego
+// espera(suceso, ms) -> 1 si llego. Si no llega dos veces seguidas (cargando no se dibuja), vuelve a los 30 ms del juego, pero lo reintenta cada poco: con cuadros
+// de mas de 30 ms no volvia a llegar a tiempo nunca, y el tablero se quedaba para toda la partida saltando por delante de la moto y encima de los relojes
 extern "C" REX_FUNC(__imp__sub_8397D708);
 extern "C" REX_FUNC(sub_8397D708) {
-  static int tarde = 0;
+  static uint32_t tarde = 0;
   const bool larga = ctx.r3.u32 == 0x83BD5CBC && Interior();
-  if (larga && tarde < 2) ctx.r4.u64 = std::max(REXCVAR_GET(thecrew_tablero_espera_ms), 30);
+  if (larga && tarde % 24 < 2) ctx.r4.u64 = std::max(REXCVAR_GET(thecrew_tablero_espera_ms), 30);
   __imp__sub_8397D708(ctx, base);
-  if (larga) tarde = (ctx.r3.u32 & 0xFF) ? 0 : tarde + 1;
+  if (!larga) return;
+  const bool llego = ctx.r3.u32 & 0xFF;
+  tarde = llego ? 0 : tarde + 1;
+  static uint32_t n = 0, malas = 0;
+  malas += !llego;
+  if (++n % 512) return;
+  if (malas) REXLOG_INFO("[tablero] {} de las ultimas 512 esperas no llegaron", malas);
+  malas = 0;
 }

@@ -2981,7 +2981,8 @@ bool RenderDk::CrearImagen(ImagenDk& imagen, DkImageType tipo, DkImageFormat for
   if (bytes >= (1ull << 31)) {
     return false;
   }
-  imagen.memoria = nucleo_.ReservarImagen(uint32_t(bytes), dkImageLayoutGetAlignment(&disposicion));
+  const bool destino = flags & DkImageFlags_UsageRender;
+  imagen.memoria = nucleo_.ReservarImagen(uint32_t(bytes), dkImageLayoutGetAlignment(&disposicion), destino);
   if (!imagen.memoria && !resueltas_aparcadas_.empty()) {
     // Reclaim parked resolved textures (e.g. previous DR scale when switching to MSAA) before failing softly.
     for (auto& [clave_ap, r_ap] : resueltas_aparcadas_) {
@@ -2989,9 +2990,10 @@ bool RenderDk::CrearImagen(ImagenDk& imagen, DkImageType tipo, DkImageFormat for
       DestruirImagen(r_ap.imagen);
     }
     resueltas_aparcadas_.clear();
-    imagen.memoria = nucleo_.ReservarImagen(uint32_t(bytes), dkImageLayoutGetAlignment(&disposicion));
+    imagen.memoria = nucleo_.ReservarImagen(uint32_t(bytes), dkImageLayoutGetAlignment(&disposicion), destino);
   }
   if (!imagen.memoria) {
+    sin_sitio_ = std::max(sin_sitio_, uint32_t(bytes));  // SoltarTexturasSiHaceFalta makes it at the end of the frame
     Avisar(65, "an image was not made: the image heap has no room (fh1_dk_imagenes_max_mb); logged once, counted in rejections");
     return false;
   }
@@ -3933,6 +3935,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
   EmitirCieloPendiente();  // a resolve reads the pass's target: the deferred sky goes in first
   if (lluvia_tono_) {
     MedirExposicion(reg);
+    PintarRayos(reg);   // the-crew-nx: a low sun's light in the air
     PintarLluvia(reg);  // the-crew-nx: the rain's drops, over the frame the tone mapping has just drawn
   }
   LluviaTrasCopia(reg.rb_copy_control, reg.rb_copy_dest_base, reg.rb_copy_dest_info, reg.rb_surface_info);

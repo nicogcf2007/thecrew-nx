@@ -25,8 +25,9 @@
 REXCVAR_DEFINE_BOOL(thecrew_moto_fisica, true, "The Crew", "Las motos se conducen como motos: gira la inclinacion, no las ruedas");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_agarre, 1.75, "The Crew", "Motos: cuanto gira cada grado de inclinacion (1: como una de verdad)");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_derrape, 1.0, "The Crew", "Motos: cuanto derrapan con el freno de mano, o con gas a fondo y el stick a tope (0: nada; 1: hasta unos 40 grados)");
+REXCVAR_DEFINE_DOUBLE(thecrew_moto_pies, 5.0, "The Crew", "Motos: a cuantos km/h va hacia atras el piloto, empujando con los pies (0: marcha atras de motor, como un coche)");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_invertido, .2, "The Crew", "Motos: cuanto se levanta la rueda de atras al frenar a fondo con el stick adelante del todo, en radianes (0: nunca)");
-REXCVAR_DEFINE_DOUBLE(thecrew_encarrila, 20.0, "The Crew", "Mantener el freno de mano solo recoloca el vehiculo (ENCARRILADO) si se pulsa a menos de estos km/h (0: a cualquier velocidad)");
+REXCVAR_DEFINE_DOUBLE(thecrew_encarrila, 0.0, "The Crew", "Mantener B (la A de la Switch) recoloca el vehiculo: solo si se pulsa a menos de estos km/h (0: como el juego)");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_endereza, .1, "The Crew", "Motos: cuanto se endereza en una curva al frenar a fondo (0: nada, gira igual que sin freno; .3: gira un tercio menos)");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_morro, 3.0, "The Crew", "Motos: lo que baja el morro como mucho al frenar, en grados respecto al suelo");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_embrague, 0.01, "The Crew", "Motos: inercia del embrague, que en la 360 es la de un coche (0,5) y no las deja acelerar");
@@ -88,12 +89,17 @@ int EnElSuelo(uint8_t* base, uint32_t veh) {
   return n;
 }
 
+// Lo que el juego le pide al vehiculo, con los botones ya traducidos (834B6128): +4 gas, +8 freno, +32 freno de mano (X; la Y de la Switch)
+uint32_t Ordenes(uint8_t* base, uint32_t ctl) {
+  const uint32_t x = REX_LOAD_U32(ctl + 624), o = x ? uint32_t(REX_LOAD_U32(x + 0xDD0)) : 0;
+  return o ? o + 0x48 : 0;
+}
 // Los gatillos y el stick izquierdo del mando 1. El stick, -1..1, sin la holgura del centro
-struct Mando { double x = 0, y = 0, gas = 0, freno = 0; bool mano = false; };  // mano: el freno de mano (B)
+struct Mando { double x = 0, y = 0, gas = 0, freno = 0; };
 Mando LeeMando() {
   const uint64_t a = moto::g_mando[0].load(), b = moto::g_mando[1].load();
   Mando m;
-  m.freno = double(a >> 8 & 0xFF) / 255, m.gas = double(a & 0xFF) / 255, m.mano = a >> 16 & 0x2000;
+  m.freno = double(a >> 8 & 0xFF) / 255, m.gas = double(a & 0xFF) / 255;
   const double x = int16_t(b >> 48) / 32767., y = int16_t(b >> 32) / 32767., r = std::hypot(x, y);
   if (r > .16) {
     const double k = std::min((r - .16) / .8, 1.) / r;
@@ -108,7 +114,11 @@ struct Estado {
   double direccion = 0, juego = 0;                        // la del manillar, y la que llevaba el juego en +0xA4
   double sin_stick = 0, fuera = 0;                        // segundos sin tocarlo y en el aire
   double deriva = 0, cruza = 0, llevaba = 0;              // derrapando: lo que mira hacia dentro de por donde va, lo que cambia por segundo y la rapidez del paso anterior
-  bool abierta = false;                                   // el derrape lo empezo el freno de mano: con gas sigue, y no se queda en lo poco que da el gas solo
+  int abierta = 0;                                        // hacia donde derrapa desde que se piso el freno de mano (1, izquierda): con gas y el stick sigue; 0, no derrapa
+  double desliza = 0;                                     // y desde hace cuantos segundos
+  double empuja = 0;                                      // segundos parada con el freno pisado: a las tres decimas, el piloto la lleva hacia atras con los pies
+  double camina = 0;                                      // los metros que lleva asi
+  uint32_t quieta = 0;                                    // ctl+624 de la moto que va hacia atras con los pies
   double cuesta = 0, peralte = 0;                         // lo que sube el suelo hacia delante y hacia la derecha
 } g;
 
@@ -127,6 +137,8 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
   const int suelo = EnElSuelo(base, c.veh);
   const double v = lineal.por(delante), rapidez = std::hypot(v, lineal.por(derecha)), agarre = std::max(REXCVAR_GET(thecrew_moto_agarre), .3);
   const Mando m = LeeMando();
+  const uint32_t ordenes = Ordenes(base, c.ctl);
+  const bool mano = ordenes && Real(base, ordenes + 32) > .5f;
   // sin tocar el stick un rato puede que conduzca el juego (al acabar una carrera): entonces manda su direccion
   g.sin_stick = std::abs(m.x) > .02 ? 0 : g.sin_stick + dt;
   double x = std::copysign(std::pow(std::abs(m.x), 1.35), m.x);
@@ -143,10 +155,11 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
   Muelle(g.inclina, g.ritmo, pide, (std::abs(pide) < std::abs(g.inclina) ? 6.2 : 5.2) - 1.7 * rapida, .92, dt);
   g.inclina = std::clamp(g.inclina, -1., 1.);
 
-  // Levantar la rueda: stick atras y gas (hasta unos 160 por hora); o la de atras, stick adelante y freno
+  // Levantar la rueda: stick atras y gas, a cualquier velocidad, y ya arriba se queda mientras no se suelte uno de los dos; o la de atras, stick adelante y freno
   double alza = 0;
   if (suelo && !volcada) {
-    if (m.y < -.4 && m.gas > .5 && v > 1.5 && v < 46) alza = .42 + .4 * (-m.y - .4);
+    const bool sigue = g.levanta > .2;
+    if (m.y < (sigue ? -.25 : -.4) && m.gas > (sigue ? .15 : .5) && v > 1.5) alza = .42 + .4 * std::max(-m.y - .4, -.1);
     else if (m.y > .75 && m.freno > .7 && v > 6) alza = -REXCVAR_GET(thecrew_moto_invertido) * std::min((v - 6) / 6, 1.);
     else if (m.gas > .85 && v > 2 && v < 14) alza = .045;
   } else {
@@ -154,21 +167,32 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
   }
   Muelle(g.levanta, g.sube, alza, std::abs(alza) > std::abs(g.levanta) ? 3.6 : 5.5, 1., dt);
 
-  // Derrapar: la moto mira hacia dentro de la curva mas de lo que gira. Con el freno de mano, segun el stick, hasta 40 grados; saliendo con gas a fondo y el stick a tope, unos 12;
-  // y cruzada con el freno de mano, el gas la mantiene en 20. En PC (SlipAngle) la goma aguanta 20 o 30 grados, y con el freno de mano, los que sean
-  const double lado = -x, hacia = lado < 0 ? -1 : 1, derrape = std::max(REXCVAR_GET(thecrew_moto_derrape), 0.);
+  // Derrapar: la moto mira hacia dentro de la curva mas de lo que gira. Un toque al freno de mano con el stick a un lado la cruza hacia ese lado, de 22 a 40 grados segun
+  // el stick; al soltarlo, con gas y el stick hacia dentro sigue cruzada (hasta 28), y sin gas o con el stick al centro o al otro lado se endereza. Con gas a fondo y el
+  // stick a tope, sin freno de mano, unos 12. En PC (SlipAngle) la goma aguanta 20 o 30 grados, y con el freno de mano, los que sean
+  const double lado = -x, derrape = std::max(REXCVAR_GET(thecrew_moto_derrape), 0.), tope = std::min((v - 4) / 5, 1.);
   double quiere = 0;
-  if (std::abs(g.deriva) < .06) g.abierta = false;
-  else if (m.mano) g.abierta = true;
-  if (suelo && !volcada && v > 4 && std::abs(g.levanta) < .15) {
-    const double tope = std::min((v - 4) / 5, 1.);
-    if (m.mano && std::abs(lado) > .1) quiere = hacia * (.2 + .5 * std::abs(lado)) * tope;
-    else if (g.abierta && std::abs(g.deriva) > .12 && m.gas > .5 && lado * g.deriva > 0) quiere = hacia * .36 * std::abs(lado) * m.gas * tope;
-    else if (m.gas > .9 && std::abs(m.x) > .85 && v > 7) quiere = hacia * .21 * std::clamp((50 - v) / 15, 0., 1.) * tope;
+  if (!suelo || volcada || v < 4 || std::abs(g.levanta) > .15 || (!mano && g.desliza > .4 && std::abs(g.deriva) < .05)) g.abierta = 0;
+  else if (mano && (!g.abierta || (std::abs(g.deriva) < .15 && lado * g.abierta < -.3))) g.abierta = std::abs(lado) > .1 ? (lado < 0 ? -1 : 1) : std::abs(g.inclina) > .1 ? (g.inclina < 0 ? -1 : 1) : 0, g.desliza = 0;
+  if (g.abierta) {
+    const double dentro = std::clamp(lado * g.abierta, -1., 1.);
+    g.desliza += dt;
+    if (mano) quiere = g.abierta * std::max(.38 + .32 * dentro, 0.) * tope;
+    else if (m.gas > .25 && dentro > .1) quiere = g.abierta * (.2 + .3 * dentro) * (.45 + .55 * m.gas) * tope;
+  } else if (suelo && !volcada && v > 7 && std::abs(g.levanta) < .15 && m.gas > .9 && std::abs(m.x) > .85) {
+    quiere = (lado < 0 ? -1 : 1) * .21 * std::clamp((50 - v) / 15, 0., 1.);
   }
-  Muelle(g.deriva, g.cruza, quiere * derrape, std::abs(quiere) > std::abs(g.deriva) ? 5.5 : 3.6, 1., dt);
+  Muelle(g.deriva, g.cruza, quiere * derrape, std::abs(quiere) > std::abs(g.deriva) ? (mano ? 7 : 5.5) : 3.6, 1., dt);
   g.deriva = std::clamp(g.deriva, -.85, .85);
   if (!suelo || volcada) g.deriva = g.cruza = 0;
+
+  // Hacia atras: una moto no tiene marcha atras. Parada y con el freno pisado, el piloto la empuja con los pies. El juego pondria la marcha atras y daria gas con el gatillo del
+  // freno: se le esconde (834B6128, abajo) y se queda en punto muerto, al ralenti
+  const double pies = std::max(REXCVAR_GET(thecrew_moto_pies), 0.) / 3.6;
+  double atras = 0;
+  g.quieta = pies > 0 && suelo && !volcada && m.gas < .1 && v < (g.quieta ? 2. : 1.) && v > -pies - 1 ? REX_LOAD_U32(c.ctl + 624) : 0;
+  g.empuja = g.quieta && m.freno > .2 ? g.empuja + dt : 0;
+  if (g.empuja > .3) atras = pies * std::min(.45 + .55 * m.freno, 1.) * (1 + .25 * std::sin(g.camina * 14)), g.camina += std::max(-v, 0.) * dt;  // a tirones, uno por paso
 
   // El giro que da esa inclinacion, y el manillar que le toca (derrapando, hacia fuera)
   const double giro = agarre * kG * std::tan(g.inclina) / std::max(rapidez, .8) * (v < -.3 ? -1 : 1);
@@ -181,7 +205,7 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
     lineal = lineal - derecha * sobra;
     if (std::abs(g.deriva) > .05 && m.freno < .1) {
       // la goma cruzada frena, pero no tanto como la rueda bloqueada de un coche: 5 m/s cada segundo con el freno de mano, y con gas, casi nada
-      const double frena = m.mano ? 5 : 1 + 3 * (1 - m.gas), va = std::hypot(lineal.por(delante), lineal.por(derecha)), minimo = std::min(g.llevaba - frena * dt, 70.);
+      const double frena = mano ? 5 : 1 + 3 * (1 - m.gas), va = std::hypot(lineal.por(delante), lineal.por(derecha)), minimo = std::min(g.llevaba - frena * dt, 70.);
       if (va < minimo && va > 3) lineal = lineal + (delante * lineal.por(delante) + derecha * lineal.por(derecha)) * (minimo / va - 1);
     }
     double cabecea = angular.por(derecha), rueda = angular.por(delante) * std::exp(-dt * 9);
@@ -197,7 +221,7 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
     // La fisica es la de un coche. Al frenar levantaba las ruedas de atras y el morro bajaba 8 grados: con una batalla de 1,5 m el peso se va delante, pero la moto no
     // se clava. Y en las curvas y los derrapes las gomas la tumbaban hacia fuera, hasta 10 grados menos de lo que se inclina
     const double limite = REXCVAR_GET(thecrew_moto_morro) * .01745;
-    if (largo || m.freno >= .1 || m.mano || cruza) {
+    if (largo || m.freno >= .1 || mano || cruza) {
       const double baja = g.cuesta - morro;  // lo que le queda por bajar, a lo sumo en una decima
       cabecea = std::max(cabecea, (baja - limite) * (baja > limite ? 8 : 10));
     }
@@ -206,6 +230,7 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
       rueda = std::clamp(rueda, (sube - tope) * (sube > tope ? 8 : 10), (sube + tope) * (sube < -tope ? 8 : 10));
     }
     angular = arriba * (lleva + g.cruza) + derecha * cabecea + delante * rueda;
+    if (g.empuja > 0) lineal = lineal + delante * ((-atras - lineal.por(delante)) * (1 - std::exp(-dt * 9)));
     Escribe(base, c.ctl + 1952, lineal);
     Escribe(base, c.ctl + 1968, angular);
   } else if (!volcada) {
@@ -229,7 +254,7 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
   }
   g.llevaba = std::hypot(lineal.por(delante), lineal.por(derecha));
   Marcha n;
-  n.deriva = g.deriva, n.inclina = g.inclina, n.levanta = g.levanta, n.direccion = g.direccion, n.velocidad = v, n.gas = m.gas, n.freno = m.freno, n.giro = lleva, n.derecha = derecha, n.delante = delante, n.arriba = arriba, n.cuando = moto::Ahora();
+  n.deriva = g.deriva, n.inclina = g.inclina, n.levanta = g.levanta, n.direccion = g.direccion, n.velocidad = v, n.gas = m.gas, n.freno = m.freno, n.giro = lleva, n.empuja = atras > 0 ? std::max(-v, 0.) : 0, n.camina = g.camina, n.derecha = derecha, n.delante = delante, n.arriba = arriba, n.cuando = moto::Ahora();
   {
     std::lock_guard<std::mutex> l(moto::g_cierra);
     moto::g_marcha = n;
@@ -304,6 +329,7 @@ extern "C" REX_FUNC(sub_83499608) {
 #if defined(_WIN32)
   ensayo::Paso(base, Mira(base, ctl), dt);
 #endif
+  if (const Vehiculo c = Mira(base, ctl); g.quieta && c.clase != kMoto && REX_LOAD_U32(ctl + 624) == g.quieta) g.quieta = 0;  // un coche en la memoria de la moto que habia: que frene
   if (const Vehiculo c = Mira(base, ctl); c.clase == kCoche && c.ancho > 1 && dt > 0 && dt < .5) {
     if (EsDrift(base, ctl)) Endereza(base, c, dt);
   } else if (c.clase != kCoche && dt > 0 && dt < .5) {
@@ -389,10 +415,21 @@ extern "C" REX_FUNC(__imp__sub_834B6128);
 extern "C" REX_FUNC(sub_834B6128) {
   const uint64_t m = drag::g_manual.load(std::memory_order_relaxed);
   const bool toca = m && uint32_t(m) == ctx.r3.u32 && REX_LOAD_U8(uint32_t(m >> 32) + 992);
+  const uint32_t de = ctx.r3.u32;
   __imp__sub_834B6128(ctx, base);
+  if (g.quieta && de == g.quieta && ctx.r3.u32) Pon(base, ctx.r3.u32 + 8, 0);  // la moto que va hacia atras con los pies: sin freno, que parada lo toma por marcha atras
   if (!toca) return;
   REX_STORE_U8(uint32_t(m >> 32) + 992, 0);
   if (ctx.r3.u32 && drag::g_sube.exchange(false)) REX_STORE_U32(ctx.r3.u32 + 48, 1);
+}
+
+// El juego la pide entre la caja de cambios (834D4B70) y las ruedas: en punto muerto la caja las frena, y a la moto que va hacia atras con los pies se le sueltan. Gas en
+// +0xA8, freno en +0xAC y freno de mano en +0xB0
+extern "C" REX_FUNC(__imp__sub_834B59E8);
+extern "C" REX_FUNC(sub_834B59E8) {
+  if (const uint32_t de = ctx.r3.u32; g.quieta && de == g.quieta && g.empuja > .3)
+    for (uint32_t i = 0xA8; i <= 0xB0; i += 4) Pon(base, REX_LOAD_U32(de + 0xDD8) + i, 0);
+  __imp__sub_834B59E8(ctx, base);
 }
 
 // Para los guiones (retos.cpp)
@@ -431,8 +468,8 @@ extern "C" REX_FUNC(sub_82461D38) {
   if (x < 0) REX_STORE_U8(rueda + 48, 0), REX_STORE_U8(rueda + 49, 0);
 }
 
-// Mantener B ocho decimas recoloca el vehiculo: pantalla en negro y parado. Tiene que ser a menos de 20 km/h, pero eso solo se mira con la policia en marcha ([app+1568]+4A),
-// y sin conexion casi nunca lo esta: derrapando con el freno de mano, a cualquier velocidad, el juego recolocaba la moto o el coche.
+// Mantener B (la A de la Switch) ocho decimas recoloca el vehiculo: pantalla en negro y parado. Con la policia en marcha ([app+1568]+4A) el juego solo lo permite a menos de
+// 20 km/h; sin conexion casi nunca lo esta y vale a cualquier velocidad. Asi se queda; thecrew_encarrila le pone un tope de velocidad. No es el boton del freno de mano (X).
 // si se puede recolocar(f1, los km/h al pulsar; mientras se mantiene, 0). La llaman directamente: va en ENVUELVE (herramientas/engancha.py)
 extern "C" REX_FUNC(__cuerpo__sub_82ABEDB0);
 extern "C" REX_FUNC(__imp__sub_82ABEDB0) {

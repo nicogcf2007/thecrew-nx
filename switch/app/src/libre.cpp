@@ -98,6 +98,7 @@ static void PruebaHora(const PPCContext& ctx, uint8_t* base) {
   __imp__sub_827EFB80(x, base);
 }
 #endif
+void crew_sirena_cuadro(const PPCContext& ctx, uint8_t* base);  // sirena.cpp
 extern "C" REX_FUNC(__imp__sub_827234E0);
 extern "C" REX_FUNC(sub_827234E0) {
   const uint32_t gestor = ctx.r3.u32, camara = ctx.r4.u32;
@@ -109,6 +110,7 @@ extern "C" REX_FUNC(sub_827234E0) {
     return x.r3.u32;
   };
   g_conduce.store(Ahora());
+  crew_sirena_cuadro(ctx, base);
 #if defined(_WIN32)
   PruebaHora(ctx, base);
   if (static uint32_t vez = 0; ++vez % 8 == 0) crew_prueba_llega(ctx, base);

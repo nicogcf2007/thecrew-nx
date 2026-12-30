@@ -40,6 +40,8 @@ REXCVAR_DEFINE_DOUBLE(thecrew_oclusion_margen, 0.04, "The Crew",
                       "Lo tapado a lo lejos: cuanto mas atras de lo que lo tapa ha de estar, por metro de distancia (el juego, 2,5 m fijos)");
 REXCVAR_DEFINE_BOOL(thecrew_oclusion_interior, true, "The Crew", "Lo tapado, dentro del coche: el interior se mueve con la camara");
 REXCVAR_DEFINE_INT32(thecrew_oclusion_espera, 5, "The Crew", "Lo tapado: cuadros seguidos que ha de salir tapado lo que se acaba de ver antes de dejar de dibujarlo");
+REXCVAR_DEFINE_INT32(thecrew_oclusion_espera_edad, 2, "The Crew", "Lo tapado: cuadros mas de espera por cada cuadro de retraso de la profundidad a partir del segundo");
+REXCVAR_DEFINE_INT32(thecrew_oclusion_encoge, 3, "The Crew", "Lo tapado: con este retraso o mas, lo que tapa encoge un punto por cada lado (0: nunca)");
 REXCVAR_DEFINE_BOOL(thecrew_oclusion_moviles, true, "The Crew", "Lo tapado: un coche en marcha no se tapa a si mismo con su sitio de hace unos cuadros");
 // Cuadro en que se movio por ultima vez la camara interior (camara.cpp); 0 al pasar a otra
 extern std::atomic<uint32_t> crew_interior_cuadro;
@@ -137,6 +139,24 @@ void Margen(uint8_t* p, float a, float margen) {
   const float k = 1.f / (1.f + margen), s = a - a * k;
   uint32_t* const v = reinterpret_cast<uint32_t*>(p);
   for (uint32_t i = 0; i < kPuntos; ++i) v[i] = std::byteswap(std::bit_cast<uint32_t>(std::bit_cast<float>(std::byteswap(v[i])) * k + s));
+}
+
+// Cada punto, el mas lejano de los nueve de alrededor: lo que tapa encoge un punto por lado. Con la profundidad de hace tres cuadros o mas, el borde de un edificio
+// cercano esta donde estaba entonces y tapa lo que ya asoma por detras: en Nueva York, puentes y edificios se iban y volvian. Numeros positivos: se comparan como enteros
+void Encoge(uint8_t* p) {
+  static uint32_t a[kPuntos], b[kPuntos];
+  uint32_t* const v = reinterpret_cast<uint32_t*>(p);
+  for (uint32_t i = 0; i < kPuntos; ++i) a[i] = std::byteswap(v[i]);
+  for (uint32_t y = 0; y < kAlto; ++y) {
+    const uint32_t* const o = a + y * kAncho;
+    uint32_t* const d = b + y * kAncho;
+    for (uint32_t x = 1; x + 1 < kAncho; ++x) d[x] = std::max(o[x], std::max(o[x - 1], o[x + 1]));
+    d[0] = std::max(o[0], o[1]), d[kAncho - 1] = std::max(o[kAncho - 1], o[kAncho - 2]);
+  }
+  for (uint32_t y = 0; y < kAlto; ++y) {
+    const uint32_t *const o = b + y * kAncho, *const s = y ? o - kAncho : o, *const t = y + 1 < kAlto ? o + kAncho : o;
+    for (uint32_t x = 0; x < kAncho; ++x) v[y * kAncho + x] = std::byteswap(std::max(o[x], std::max(s[x], t[x])));
+  }
 }
 }  // namespace
 
@@ -324,6 +344,7 @@ extern "C" REX_FUNC(sub_835D0300) {
     if (const float w = Real(p + 0x2C), lejos = Real(p + 0x28) / w; margen > 0.f && margen < 1.f && std::fabs(std::fabs(w) - 1.f) < .01f && std::fabs(lejos - 1.f) < .01f) {
       Margen(base + puntos, lejos, margen);
     }
+    if (const int desde = REXCVAR_GET(thecrew_oclusion_encoge); desde > 0 && g_edad.load(std::memory_order_relaxed) >= uint32_t(desde) && !Hay("sin_encoge")) Encoge(base + puntos);
   }
 }
 
@@ -336,6 +357,7 @@ extern "C" REX_FUNC(sub_835D1A98) {
   g_mira.store(cuadro && REXCVAR_GET(thecrew_oclusion_moviles) && !Hay("sin_moviles"));
   float espera = float(REXCVAR_GET(thecrew_oclusion_espera));
   Hay("espera", &espera);
+  if (const uint32_t edad = g_edad.load(); espera > 0 && edad > 2) espera += float(REXCVAR_GET(thecrew_oclusion_espera_edad)) * float(edad - 2);
   g_espera.store(uint32_t(std::clamp(espera, 0.f, 60.f)));
   static uint32_t n = 0, edades = 0, peor = 0;
   edades += g_edad.load(), peor = std::max(peor, g_edad.load());

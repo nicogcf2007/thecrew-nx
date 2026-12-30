@@ -94,6 +94,7 @@ extern "C" REX_FUNC(__imp__sub_833AC9C0);
 extern "C" REX_FUNC(__imp__sub_838B6730);
 extern "C" REX_FUNC(__imp__sub_83164230);
 
+void crew_sirena_mando(const uint8_t* e);  // sirena.cpp
 namespace {
 using Reloj = std::chrono::steady_clock;
 struct Estado {
@@ -595,7 +596,7 @@ extern "C" REX_FUNC(sub_838B6730) {
 #if defined(_WIN32)
   if (usuario == 0 && estado) MandoVivo(base + estado, ctx);
 #endif
-  if (usuario == 0 && estado && ctx.r3.u32 == 0) thecrew::RelojesMando(base + estado), LibreMando(base + estado), MotoMando(base + estado);
+  if (usuario == 0 && estado && ctx.r3.u32 == 0) thecrew::RelojesMando(base + estado), LibreMando(base + estado), MotoMando(base + estado), crew_sirena_mando(base + estado);
   if (!activa.load(std::memory_order_relaxed) || usuario != 0 || !estado) return;
   const uint32_t p = lecturas.fetch_add(1, std::memory_order_relaxed) + 1;
   const double s = std::chrono::duration<double>(Reloj::now() - inicio).count();

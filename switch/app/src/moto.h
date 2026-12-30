@@ -32,6 +32,7 @@ inline V3 Gira(const V3& v, const V3& eje, double a) {
 struct Marcha {
   double inclina = 0, levanta = 0, direccion = 0, velocidad = 0, gas = 0, freno = 0, giro = 0;
   double deriva = 0;                                       // lo que mira la moto hacia dentro de por donde va, derrapando
+  double empuja = 0, camina = 0;                           // hacia atras con los pies: m/s y los metros que lleva
   V3 derecha{1, 0, 0}, delante{0, 1, 0}, arriba{0, 0, 1};  // sin inclinar
   int64_t cuando = 0;  // ms; 0, nunca
 };

@@ -49,6 +49,8 @@ extern "C" char* fake_heap_end;  // libnx: the end of the heap newlib's sbrk gro
 namespace fh1::deko {
 namespace {
 
+constexpr size_t kTrozosDeDestinos = 4;  // 128 MB: the render targets and their resolved copies take 100-130 at the start
+
 // The room the heap has at its top for a new memory block: what sbrk can still give, O(1). deko3d makes its blocks with
 // memalign in newlib's heap and ends the process when one does not fit (renut-nx's console had 577 MB free in 170,000 small
 // pieces with no 32 MB one, and carved a region for its big blocks); this says how near that is.
@@ -814,11 +816,20 @@ void Nucleo::DevolverAlTrozo(Trozo& t, uint32_t offset, uint32_t bytes) {
   }
 }
 
-BloqueImagen Nucleo::ReservarImagen(uint32_t bytes, uint32_t alineacion) {
+uint32_t Nucleo::MayorHuecoImagenes() const {
+  uint32_t mayor = 0;
+  for (const Trozo& t : trozos_) {
+    if (t.bloque) mayor = std::max(mayor, trozo::MaxLibre(t.libres));
+  }
+  return mayor;
+}
+
+BloqueImagen Nucleo::ReservarImagen(uint32_t bytes, uint32_t alineacion, bool destino) {
+  const size_t primero = !destino && config_.mb_trozo_imagenes >= 32 ? kTrozosDeDestinos : 0;
   alineacion = std::max<uint32_t>(alineacion, 256);
   bytes = Alinear(bytes, 256);
   for (int pasada = 0; pasada < 2; ++pasada) {
-    for (size_t i = 0; i < trozos_.size(); ++i) {
+    for (size_t i = primero; i < trozos_.size(); ++i) {
       Trozo& t = trozos_[i];
       if (!t.bloque || t.max_libre < bytes) {
         continue;

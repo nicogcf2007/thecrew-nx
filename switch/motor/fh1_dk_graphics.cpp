@@ -93,6 +93,7 @@ namespace fh1::video_nativo {
 void AlSwap(uint64_t ultimo_gpu_ns);  // fh1_video_nativo.cpp
 }
 extern std::atomic<float> crew_hora_juego;  // the-crew-nx: fh1_dk_dibujos.cpp (thecrew_color_pc)
+void crew_rayos_swap(const uint8_t* ambiente);  // the-crew-nx: fh1_dk_rayos.cpp (thecrew_rayos)
 void crew_lluvia_swap(uint8_t* ambiente);   // the-crew-nx: fh1_dk_lluvia.cpp (thecrew_lluvia)
 extern std::atomic<uint32_t> crew_cuadro_gpu;  // the-crew-nx: swaps processed (switch/app/src/oclusion.cpp)
 REXCVAR_DECLARE(int32_t, fh1_untile_height);
@@ -1232,6 +1233,7 @@ void Deko3dCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
         const float dia = std::bit_cast<float>(lee(ambiente + 0x33C));
         crew_hora_juego.store(dia >= 0.0f && dia <= 1.0f ? dia * 86400.0f : -1.0f, std::memory_order_relaxed);
         crew_lluvia_swap(memory_->TranslateVirtual<uint8_t*>(ambiente));
+        crew_rayos_swap(memory_->TranslateVirtual<const uint8_t*>(ambiente));
       }
     }
   }

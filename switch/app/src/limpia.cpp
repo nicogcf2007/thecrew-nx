@@ -39,6 +39,11 @@ std::mutex g_cierra;
 Pieza g_piezas[24];
 uint32_t g_cuantas = 0, g_vista = 0;
 crew::VistaLimpia g_vistas[8];
+// El ultimo coche visto. Los trabajos del juego colocan las piezas cuando pueden: en la consola, a menudo despues de que se lea la camara, y ese cuadro salia sin
+// limpiaparabrisas y con todas las gotas de vuelta en el cristal (parpadeaban desde dentro, prueba 20). El coche apenas se mueve respecto a la camara de un cuadro a otro.
+crew::VistaLimpia g_ultima;
+uint32_t g_falta = 0, g_faltas = 0, g_camaras = 0;
+constexpr uint32_t kAguanta = 12;  // cuadros
 
 float Real(const uint8_t* p) {
   uint32_t u;
@@ -133,13 +138,27 @@ void crew_limpia_camara(const uint8_t* datos) {
     v.camara[i] = float(c[i]);
     for (uint32_t k = 0; k < 3; ++k) v.ejes[3 * i + k] = float(e[i][k]);
   }
-  if (!mejor) return;
+  if (++g_camaras % 3000 == 0) REXLOG_INFO("[limpia] {} de {} cuadros sin la pieza colocada a tiempo", g_faltas, g_camaras);
+  if (!mejor) {
+    if (!g_ultima.hay || ++g_falta > kAguanta) return;
+    ++g_faltas;
+    // Un salto de la camara (otra vista, un cambio de coche): lo de antes ya no vale
+    float salto = 0;
+    for (uint32_t i = 0; i < 3; ++i) salto += std::fabs(g_ultima.camara[i] - v.camara[i]);
+    if (salto > 12) return void(g_ultima.hay = false);
+    v.hay = true, v.cual = g_ultima.cual;
+    std::memcpy(v.m, g_ultima.m, sizeof(v.m));
+    std::copy_n(v.camara, 3, g_ultima.camara);
+    return;
+  }
+  g_falta = 0;
   v.cual = mejor->cual;
   for (uint32_t i = 0; i < 3; ++i) {
     for (uint32_t k = 0; k < 3; ++k)
       v.m[i][k] = float(e[i][0] * mejor->r[k][0] + e[i][1] * mejor->r[k][1] + e[i][2] * mejor->r[k][2]);
     v.m[i][3] = float(e[i][0] * d[0] + e[i][1] * d[1] + e[i][2] * d[2]);
   }
+  g_ultima = v;
 }
 
 // c: la camara con la que se dibuja, un eje del mundo por fila visto por ella y su sitio (RenderDk::lluvia_camara_)

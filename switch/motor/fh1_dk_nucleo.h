@@ -227,7 +227,9 @@ class Nucleo {
   // FH1-nx: the block holding every slot's upload ring, which the memory window (SSBO 15) is bound over.
   DkGpuAddr subida_gpu() const { return subida_gpu_; }
   uint32_t subida_bytes() const { return config_.ranuras * (config_.mb_subida << 20); }
-  BloqueImagen ReservarImagen(uint32_t bytes, uint32_t alineacion);
+  // the-crew-nx: `destino` (a render target or a resolved texture) may also use the chunks kept for them, so that the game's textures,
+  // which come and go by the thousand, never leave the picture without a place to be drawn (console test 20: all black after 49 min).
+  BloqueImagen ReservarImagen(uint32_t bytes, uint32_t alineacion, bool destino = false);
   // Returns it to the heap once the GPU has finished the slot being recorded now.
   void LiberarImagenLuego(const BloqueImagen& bloque);
   // GPU memory the CPU reads back (CPU-cached, GPU-uncached): flush its CPU cache (dkMemBlockFlushCpuCache)
@@ -255,6 +257,8 @@ class Nucleo {
   EstadisticasNucleo TomarEstadisticas();
   // What the image heap may still take before fh1_dk_imagenes_max_mb (the cap less the images in use).
   uint64_t HolguraImagenes() const;
+  // The largest run free in one piece, among the chunks any image may use: with less than a target needs, a sum of small holes is no room.
+  uint32_t MayorHuecoImagenes() const;
   // The room at the top of the process heap (what sbrk can still give), O(1): the logs show how near deko3d's memalign is to failing.
   static uint64_t SitioEnElHeapBytes();
 

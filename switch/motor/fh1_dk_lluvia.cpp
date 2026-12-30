@@ -47,11 +47,14 @@ std::atomic<float> crew_lluvia_nube{0.0f}, crew_lluvia_gotas{0.0f}, crew_lluvia_
 extern std::atomic<float> crew_hora_juego;  // fh1_dk_dibujos.cpp
 extern std::atomic<uint32_t> crew_interior_cuadro;  // camara.cpp: the last frame seen from inside the car
 
-float crew_lluvia_agua[4] = {0.20f, 0.60f, 0.12f, 0.34f};  // Lluvia.agua
+REXCVAR_DECLARE(int32_t, thecrew_rayos);  // fh1_dk_rayos.cpp
+bool crew_rayos_hay();
+
+float crew_lluvia_agua[4] = {0.20f, 0.14f, 0.10f, 0.335f};  // Lluvia.agua
 
 namespace {
 
-constexpr uint32_t kGotas = 1700, kSalpicaduras = 360, kLente = 26, kCristal = 420, kEspuma = 1000;
+constexpr uint32_t kGotas = 1700, kSalpicaduras = 360, kLente = 26, kCristal = 3000, kEspuma = 1000;
 constexpr uint32_t kFisica = 0x1FFFF000u;
 
 constexpr const char* kComun = R"(#version 460
@@ -101,23 +104,24 @@ void main() {
   float sube = dot(n, u.arriba.xyz) * inversesqrt(nn);
   float suelo = smoothstep(0.35, 0.65, sube) * plano;
   float charco = 0.0;
-  if (suelo > 0.5 && d < 120.0 && u.cantidad.y > 0.01) {
+  if (suelo > 0.5 && u.cantidad.y > 0.01) {
     vec2 m = vec2(u.este.w + dot(v, u.este.xyz), u.norte.w + dot(v, u.norte.xyz));
-    float borde = 0.96 - u.agua.w * u.cantidad.y;
-    // The last two are the asphalt's grains, that stick out of the water at the puddle's edge.
-    charco = smoothstep(borde, borde + 0.12, ruido(m, 1.0) * 0.66 + ruido(m, 6.0) * 0.26 + ruido(m, 72.0) * 0.08 +
-                                              ruido(m, 248.0) * 0.08 * smoothstep(25.0, 5.0, d)) *
-             smoothstep(120.0, 60.0, d);
+    float borde = 0.92 - u.agua.w * u.cantidad.y;
+    // Patches of a few metres with a clean edge; the last one is the asphalt's grains, that stick out of the water there.
+    charco = smoothstep(borde, borde + 0.05, ruido(m, 1.0) * 0.30 + ruido(m, 2.6) * 0.40 + ruido(m + vec2(7.0, 3.0), 7.0) * 0.22 +
+                                              ruido(m, 24.0) * 0.08 + ruido(m, 248.0) * 0.05 * smoothstep(25.0, 5.0, d) - 0.025);
+    // Far away the puddles are smaller than a pixel: what they cover on average.
+    charco = mix(0.14 * u.cantidad.y * u.cantidad.y, charco, smoothstep(220.0, 90.0, d));
   }
   float moja = u.cantidad.x * mix(0.35, 1.0, suelo);
   // Water shines at a low angle and lets the ground be seen from above.
   float roza = 1.0 - clamp(dot(-normalize(v), u.arriba.xyz), 0.0, 1.0);
   float fresnel = roza * roza * roza * roza;
   // The colour is multiplied: the PC's AlbedoLumCurve ends at 0.65; a puddle, a little darker.
-  s_color = vec4(vec3(mix(1.0, mix(0.55, 0.40, charco), moja)), 1.0);
+  s_color = vec4(vec3(mix(1.0, mix(0.62, 0.40, charco), moja)), 1.0);
   vec3 llano = u.arriba.xyz * 0.5 + 0.5;
-  s_normal = vec4(llano, u.cantidad.x * mix(0.80 * suelo, 0.97, charco));
-  vec3 material = mix(vec3(u.agua.z, 0.0, 0.42), vec3(u.agua.x, 0.0, 0.85), charco);
+  s_normal = vec4(llano, u.cantidad.x * mix(0.45 * suelo, 0.97, charco));
+  vec3 material = mix(vec3(u.agua.z, 0.0, 0.34), vec3(u.agua.x, 0.0, 0.85), charco);
   material.x *= mix(u.agua.y, 1.0, fresnel);
   s_material = vec4(material,
                     u.cantidad.x * suelo * mix(0.55, 1.0, charco) * smoothstep(1500.0, 300.0, d));
@@ -284,7 +288,8 @@ void main() {
     float reloj = u.proyeccion.w * (dentro ? 0.25 : 0.5) + h.x, vez = floor(reloj), vida = reloj - vez;
     vec3 g = azar3(float(i) * 5.0 + mod(vez, 977.0) * 57.0);
     if (fract(g.z * 7.31) > cae) return;
-    float grande = g.z * g.z * g.z, radio = dentro ? 0.005 + 0.013 * grande : 0.012 + 0.050 * grande;
+    if (dentro) g.y = 0.3 + 0.7 * g.y;  // lower there is only dashboard
+    float grande = g.z * g.z * g.z, radio = dentro ? 0.0065 + 0.0165 * grande : 0.012 + 0.050 * grande;
     if (dentro && texelFetch(t_fondo, ivec2(u.pantalla.xy * vec2(g.x, 1.0 - g.y)), 0).x * u.proyeccion.z < 2.5) return;
     if (dentro && vida * 4.0 > limpio(g.xy * 2.0 - 1.0)) return;
     vec2 pos = g.xy * 2.0 - 1.0 + vec2(e.x * u.pantalla.y * u.pantalla.z, e.y * 2.0 - 1.0) * radio;
@@ -669,11 +674,14 @@ void RenderDk::MojarSuelo(const uint32_t* r) {
     return;
   }
   lluvia_paso_ = 0;
+  if (REXCVAR_GET(thecrew_rayos) > 0) {
+    CrearShadersRayos();
+  }
   if (!lluvia_shaders_ && REXCVAR_GET(thecrew_lluvia)) {
     CrearShadersLluvia();  // now, with the first frame of the world: not while driving, when it starts to rain
   }
   const float mojado = crew_lluvia_mojado.load(std::memory_order_relaxed);
-  if (mojado <= 0.004f && crew_lluvia_gotas.load(std::memory_order_relaxed) <= 0.004f) {
+  if (mojado <= 0.004f && crew_lluvia_gotas.load(std::memory_order_relaxed) <= 0.004f && !crew_rayos_hay()) {
     return;
   }
   const auto c = [r](uint32_t i, uint32_t j) { return std::bit_cast<float>(r[kConstantes + i * 4 + j]); };

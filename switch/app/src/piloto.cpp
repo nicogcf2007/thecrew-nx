@@ -91,6 +91,7 @@ struct Pide {             // la postura, ya suavizada
   double ladea = 0, vuelve = 0;       // del tronco y de la cabeza respecto a la moto, en grados (hacia la izquierda)
   double tuerce = 0;                  // hacia donde mira
   double pie = 0;                     // 1: el derecho en el suelo
+  double anda = 0, paso = 0;          // 1: los dos, andando hacia atras; y por donde va el paso (en vueltas)
   double abre = 0;                    // la rodilla de dentro de la curva (con el signo de la inclinacion)
   double manillar = 0;                // radianes
   V3 cadera;
@@ -103,7 +104,7 @@ struct Piloto {
   double base = 20;                   // lo que tiene que echarse para llegar al manillar
   bool visto = false;                 // conducida alguna vez: en los talleres no lleva a nadie
   int64_t cuando = 0;
-  double velocidad = 0, tira = 0, gas = 0, freno = 0, parado = 0, reloj = 0, alto = 0, sube = 0, asiento = 0, espera = 0;
+  double velocidad = 0, tira = 0, gas = 0, freno = 0, parado = 0, reloj = 0, alto = 0, sube = 0, asiento = 0, espera = 0, anda = 0;
   Pide ve;
 } g_pilotos[8];                       // el juego tiene varias copias de la misma moto a la vez
 
@@ -145,12 +146,17 @@ void Postura(Piloto& p, const Sitio& s, const Pide& k, const V3& buje, const V3&
       if (yo == kLado) continue;
       const auto hueso = [&](int n) -> const Hueso& { return h[l[n]]; };
       const V3 ancho = hueso(kIndice).p - hueso(kMenique).p, largo = hueso(kCorazon).p - hueso(kMano).p;
-      const double suelo = L ? k.pie : 0;
+      const double suelo = L ? std::max(k.pie, k.anda) : k.anda;
       if (yo == kHombro) e.q = Eje(Z, sg * 14) * e.q;
       else if (yo == kMuslo) {
         const double dentro = std::max(0., -sg * k.abre), fuera = std::max(0., sg * k.abre);  // la de dentro se abre y la de fuera abraza el deposito
         const V3 en{sg * s.estribo.x, s.estribo.y, s.estribo.z}, abajo{sg * .33, std::min(k.cadera.y + .16, .02), -.215 + .105};
         V3 meta = en + (abajo - en) * suelo;
+        if (k.anda > 0) {  // el que empuja se queda donde pisa mientras la moto va hacia atras (medio paso, 38 cm); el otro vuelve por el aire
+          double t = k.paso + (L ? .5 : 0);
+          t -= std::floor(t);
+          meta.y += k.anda * (t < .5 ? -.19 + .76 * t : .19 - .76 * (t - .5)), meta.z += k.anda * (t < .5 ? 0 : .07 * std::sin((t - .5) * 2 * kPi));
+        }
         meta.z += .05 * std::sin(suelo * kPi), meta.x += sg * .06 * std::sin(suelo * kPi);
         const V3 polo = m(.16 + 1.1 * dentro - .12 * fuera, 1, .35) * (1 - suelo) + m(.4, 1, .1) * suelo;
         Extremidad(e, hueso(kPierna), hueso(kPie), meta, polo, V3{-1, 0, 0}, e.q, pierna[L]);
@@ -261,9 +267,10 @@ void moto::MueveAlPiloto(PPCContext& ctx, uint8_t* base, uint32_t entidad, uint3
     sigue(p.tira, std::clamp((m.velocidad - p.velocidad) / dt, -12., 12.), .22), p.velocidad = m.velocidad;
     sigue(p.gas, m.gas, .15), sigue(p.freno, m.freno, .12);
     const bool quieta = std::abs(m.velocidad) < 1.6 && m.gas < .15;
+    p.anda = std::clamp(p.anda + (m.empuja > .15 ? dt / .25 : -dt / .3), 0., 1.);
     p.parado = std::clamp(p.parado + (quieta ? dt / .45 : -dt / .3), 0., 1.);
     p.reloj += dt;
-    p.espera = p.parado >= 1 ? p.espera + dt : 0;
+    p.espera = p.parado >= 1 && p.anda <= 0 ? p.espera + dt : 0;
     // el cuerpo va sobre el asiento como sobre un muelle: se levanta en los saltos y se encoge al caer
     const double z = c.sitio.z;
     if (std::abs(z - p.asiento) > 3) p.alto = z, p.sube = 0;
@@ -288,6 +295,7 @@ void moto::MueveAlPiloto(PPCContext& ctx, uint8_t* base, uint32_t entidad, uint3
   k.mira = std::clamp(1.12 * k.torso - 5 - levanta / kGrado * .8, -10., 72.);
   k.ladea = -.22 * grados, k.vuelve = -.5 * grados, k.tuerce = std::clamp(grados * .45, -20., 20.);
   k.abre = std::clamp(inclina / .6, -1., 1.) * (1 - quieto), k.pie = quieto, k.manillar = manillar;
+  k.anda = std::min(Suave(0, 1, p.anda), 1.), k.paso = m.camina / .76, k.torso += 9 * k.anda;  // se echa algo hacia delante para empujar
   k.cadera = sitio.cadera + V3{-.07 * std::clamp(inclina / .6, -1., 1.) + .02 * quieto, -.05 * agacha - .04 * std::clamp(levanta / .5, 0., 1.), std::clamp(pesa, -.015, .1) - .012 * std::abs(k.abre)};
   // parado un rato mira a los lados, como en PC
   if (const double t = std::fmod(p.espera - 2.5, 13.); p.espera > 2.5)
@@ -296,7 +304,7 @@ void moto::MueveAlPiloto(PPCContext& ctx, uint8_t* base, uint32_t entidad, uint3
   Pide& e = p.ve;
   if (dt <= 0 || dt >= .1) e = k;
   sigue(e.torso, k.torso, .12), sigue(e.mira, k.mira, .1), sigue(e.ladea, k.ladea, .1), sigue(e.vuelve, k.vuelve, .1), sigue(e.tuerce, k.tuerce, .15), sigue(e.abre, k.abre, .15);
-  e.pie = k.pie, e.manillar = k.manillar, sigue(e.cadera.x, k.cadera.x, .12), sigue(e.cadera.y, k.cadera.y, .15), sigue(e.cadera.z, k.cadera.z, .04);
+  e.pie = k.pie, e.anda = k.anda, e.paso = k.paso, e.manillar = k.manillar, sigue(e.cadera.x, k.cadera.x, .12), sigue(e.cadera.y, k.cadera.y, .15), sigue(e.cadera.z, k.cadera.z, .04);
   if (!std::isfinite(e.torso + e.cadera.z)) e = k;
   Postura(p, sitio, e, c.buje, c.direccion);
 
