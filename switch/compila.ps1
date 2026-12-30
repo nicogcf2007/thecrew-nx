@@ -13,4 +13,7 @@ if(-not (Test-Path "$o\build.ninja")){
  else{Remove-Item Env:INCLUDE,Env:LIB;cmake -S "$PSScriptRoot\app" -B $o -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$($PSScriptRoot -replace '\\','/')/app/switch-devkitA64.cmake" "-DPython3_EXECUTABLE=$py"}
  if($LASTEXITCODE){"salida cfg $LASTEXITCODE";exit 1}}
 if($Destino -eq 'lto'){New-Item -ItemType Directory -Force "$PSScriptRoot\out\tmp"|Out-Null;$env:TMP=$env:TEMP="$PSScriptRoot\out\tmp";$env:PATH+=';C:\devkitPro\msys2\usr\bin'} # make, para enlazar por trozos a la vez
-cmake --build $o --target $Objetivo -j $Tareas -- -k 0;"salida $LASTEXITCODE en $([int]((Get-Date)-$t).TotalMinutes) min"
+cmake --build $o --target $Objetivo -j $Tareas -- -k 0;$s=$LASTEXITCODE;"salida $s en $([int]((Get-Date)-$t).TotalMinutes) min"
+# Funciones que en el PC van y en la Switch no existen: std::thread::detach() lanza una excepcion y el juego se cierra al abrir (paso con la 20c)
+if(-not $s -and $Destino -in 'nx','perfil','lto' -and (& 'C:\devkitPro\devkitA64\bin\aarch64-none-elf-nm.exe' "$o\thecrew" | Select-String -Quiet ' pthread_detach$')){"MAL: el programa usa pthread_detach: quita el detach()";$s=1}
+exit $s

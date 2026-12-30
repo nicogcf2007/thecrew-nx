@@ -85,7 +85,9 @@ void Lee(std::filesystem::path ruta) {
 }  // namespace
 
 void crew_limpia_abre(const std::filesystem::path& ruta) {
-  if (REXCVAR_GET(thecrew_limpiaparabrisas)) std::thread(Lee, ruta).detach();
+  // Sin detach(): en la Switch no existe (std::system_error, «Function not implemented») y el juego se cerraba al abrirlo. Se deja vivo hasta el final
+  static std::thread* hilo = nullptr;
+  if (REXCVAR_GET(thecrew_limpiaparabrisas) && !hilo) hilo = new std::thread(Lee, ruta);
 }
 
 // Desde Coloca (moto.cpp), solo si pasa el filtro. giro: derecha, delante y arriba (cuatro reales cada uno); sitio: parte entera y resto
