@@ -1,13 +1,13 @@
 """Pone en unos datos de The Crew (360) la luz de la version de PC (Wild Run): color del sol y de la luz del cielo a cada hora, el reparto entre sol y sombra,
 y el tono del cielo. Son solo numeros de la biblioteca de ambientes (global_db) y las fotos del cielo (global): no cuesta nada a la GPU.
 Cada zona del mapa recibe el ambiente que usa esa zona en PC.
-  python -X utf8 herramientas/pc_graficos_ambiente.py ORIGEN DESTINO [--sin luz,cielo] [--con brillo] [--parte 1.0] [--reposo SEG] [--cielos CARPETA]
+  python -X utf8 herramientas/pc_graficos_ambiente.py ORIGEN DESTINO [--sin luz,cielo,panorama,bruma] [--con brillo] [--parte 1.0] [--reposo SEG] [--cielos CARPETA]
      ORIGEN: la carpeta 555308CB/00000002 con los paquetes del juego (solo se lee). En DESTINO deja 555308CB00000000/data_xenon/global_db y global (.fat y .dat): los dos
      que se copian encima de los del juego (47 MB). Para quitarlo se vuelven a poner los de ORIGEN.
      --sin     partes que no se cambian        --con brillo   tambien los numeros del resplandor de PC (en la 360 queman los blancos)
      --parte   0 = como la 360, 1 = como PC    --reposo  segundos hasta la camara de reposo (pruebas)
      --cielos  donde buscar las fotos del cielo si ORIGEN no trae todos los paquetes (estan repartidas entre global, common y startchunk: son 44 archivos)
-Las unidades de luz de las dos versiones no son las mismas (la de PC va dividida entre pi y con exposicion automatica): a cada hora se escala lo de PC para que el
+Las unidades de luz de las dos versiones no son las mismas (la de PC va con exposicion automatica): a cada hora se escala lo de PC para que el
 conjunto de sol y sombra de la misma claridad que en la 360, y asi solo cambian el color y el contraste."""
 import glob, os, struct, sys
 import numpy as np
@@ -109,19 +109,42 @@ def pon(e, ruta, claves_):
 
 
 Y = lambda c: .2126 * c[0] + .7152 * c[1] + .0722 * c[2]
-HORAS = sorted({i / 96 for i in range(97)} | {.24, .245, .255, .265, .275, .725, .735, .745, .755, .765})
-# Tono que la tabla de color (LUT) de PC da a cada hora, medido en sus cuatro LUT: por canal no cabe en los programas de tono de la 360, asi que va en las luces
-NOCHE, TARDE = (1.03, .926, .921), (1.16, .929, .857)
-DIA = (1., 1.006, .972)      # la luz de mediodia de PC es mas azul; con mas contraste la arena salia rosa
-TONO = [(0., NOCHE), (.20, NOCHE), (.27, (1., 1., 1.)), (.36, DIA), (.60, DIA), (.66, (1., 1., 1.)), (.72, TARDE), (.775, TARDE), (.83, NOCHE), (1., NOCHE)]
-SOL_TARDE = (1.06, 1.20, .93)      # lo que ademas le falta al sol de la tarde (la pared con sol de la foto de PC)
-CLARO = [(0., 1.), (.27, 1.), (.34, .62), (.63, .62), (.70, 1.1), (.78, 1.1), (.83, 1.), (1., 1.)]      # claridad del cielo: de dia el de la 360 se quema con el tono de PC
-SOMBRA = [(0., 1.25), (.27, 1.25), (.36, .8), (.62, .8), (.70, 1.25), (1., 1.25)]      # las sombras de PC son mas claras: la exposicion automatica y la luz que rebota
-SOL = [(0., 1.), (.27, 1.), (.36, .82), (.62, .82), (.68, 1.25), (.76, 1.25), (.80, 1.), (1., 1.)]      # con el tono de PC (mas contraste) el sol alto de la 360 deja el suelo en blanco
+HORAS = sorted({i / 96 for i in range(97)} | {.165, .172, .18, .19, .195, .20, .205, .215, .225, .235, .24, .245, .255, .265, .275, .285, .30, .325, .70, .715, .725, .735, .745, .755, .765, .775, .782, .785, .79, .795, .80, .805, .815, .82, .828, .835})
+# Con la curva de color de PC en los programas de tono (switch/shaders/pasos/tono_pc.py) los colores de PC van tal cual. Lo que queda aqui son las dos cosas que en PC
+# no salen de estos numeros, medidas con parejas de fotos del mismo sitio y hora (pruebas/120-graficos/guiones/lin.py):
+# la luz de la sombra, que PC toma de una foto del cielo y sale mas azul que sus propios colores, y la claridad del cielo.
+# Los colores de los datos van en gamma y la intensidad en lineal (comprobado leyendo las constantes del sombreador): aqui las cuentas son en lineal.
+LIN = lambda c: tuple(max(x, 0.) ** 2.2 for x in c)
+GAM = lambda c: tuple(max(x, 0.) ** (1 / 2.2) for x in c)
+CIELO_DIA = (.79, 1.04, 1.20)
+AZUL = [(0., (1., 1., 1.)), (.30, (1., 1., 1.)), (.36, CIELO_DIA), (.68, CIELO_DIA), (.76, (.85, 1.03, 1.12)), (.80, (1., 1., 1.)), (1., (1., 1., 1.))]
+CLARO = [(0., 1.), (1., 1.)]
+CIELO_NOCHE = [(0., .3), (.165, .3), (.205, 1.), (.795, 1.), (.835, .3), (1., .3)]      # el cielo, las nubes y la bruma de noche: la curva de la 360 los hundia y la de PC no
+# En PC las farolas alumbran calles y fachadas; en la 360 no dan luz. De noche la luz ambiente de las ciudades lleva su color (medido en San Francisco y Las Vegas)
+CIUDADES = (0x022772d2, 0x04ede139, 0x064e82e3, 0x0650df0f, 0x078424b8, 0x0786499e, 0x078753f1)      # Chicago, Detroit, Nueva York, Las Vegas, Miami, Los Angeles, San Francisco
+FAROLAS = [(0., (1.8, .93, .45)), (.165, (1.8, .93, .45)), (.195, (1., 1., 1.)), (.805, (1., 1., 1.)), (.833, (1.8, .93, .45)), (1., (1.8, .93, .45))]
+# PC sube la exposicion sola cuando hay poca luz: desde las 4 la sombra se ve casi igual de clara que de dia, y el sol recien salido apenas pinta (medido en Los Angeles de 3:35 a 7:00). Al
+# anochecer lo mismo al reves: la sombra sigue clara hasta las 22:36 y la noche cae entre esa hora y las 23:00 (medido en Washington)
+# cuanto de esta regla, claridad de la luz del cielo (lineal) y tono sobre los colores de PC
+ALBA = [(0., 0.), (.165, 0.), (.205, 1.), (.300, 1.), (.345, 0.), (.660, 0.), (.700, 1.), (.795, 1.), (.835, 0.), (1., 0.)]
+ALBA_CLARIDAD = [(0., .05), (.165, .05), (.215, 1.05), (.250, 1.2), (.270, 1.05), (.700, 1.1), (.750, 1.), (.765, .85), (.782, .75), (.800, .7), (.835, .05), (1., .05)]
+ALBA_TONO = [(0., (.8, .97, 1.4)), (.215, (.8, .97, 1.4)), (.250, (1., 1., 1.)), (.715, (1., 1., 1.)), (.737, (1.05, 1.03, .9)), (.750, (1.1, 1., .85)), (.765, (.95, 1., 1.1)), (.782, (.8, 1., 1.35)), (1., (.8, 1., 1.35))]
+# la 360 tiene la vista adaptada a la noche (LightAdaptation: x4-6 de luz) hasta .26; en PC el alba empieza antes. Lo que no es luz de sol o de cielo va con la hora cambiada
+ANTES = [(0., 0.), (.165, .165), (.180, .215), (.210, .262), (.285, .285), (.715, .715), (.790, .738), (.820, .785), (.835, .835), (1., 1.)]
+CON_ANTES = (*(('LightAdaptation', q) for q in ('DarkAdaptation', 'LightAdaptation')), *(('AerialScattering', q) for q in ('SkyColor', 'TerrainColor', 'IntensityMax', 'Distance')), ('Fog', 'Color'),
+             *(('HdrLighting', q) for q in ('AerialSky', 'AerialTerrain', 'Fog', 'LightEntity', 'Emissive', 'SunHalo')), *(('Bloom', q) for q in ('IntensityV2', 'LuminanceThresholdV2', 'Size', 'Sharpness')), ('ParticlesAmbient', 'AmbientHDR'), ('ParticlesAmbient', 'AmbientColor'))
+# de dia la bruma de los montes y del cielo es la de PC (color e intensidad, en nuestras unidades de luz): la de la 360 pesa el doble y es azul
+BRUMA_DIA = [(0., 0.), (.30, 0.), (.36, 1.), (.64, 1.), (.70, 0.), (1., 0.)]
+ALBA_SOL = [(0., 1.), (.18, 1.), (.20, .05), (.252, .05), (.268, .25), (.284, .42), (.300, .65), (.345, 1.), (.655, 1.), (.700, .65), (.716, .42), (.732, .25), (.748, .05), (.800, .05), (.820, 1.), (1., 1.)]
+SUELO = [(0., 1.), (.165, 1.), (.205, 1.3), (.30, 1.3), (.36, 1.2), (.64, 1.2), (.69, 1.7), (.795, 1.7), (.835, 1.), (1., 1.)]      # la luz de lo que mira arriba: en PC el suelo ademas refleja el cielo y sale mas claro que las paredes
+ALBA_CIELO = [(0., 0.), (.165, 0.), (.205, 5.), (.28, 6.), (.30, 4.), (.33, 0.), (.67, 0.), (.70, 4.), (.72, 6.), (.795, 5.), (.835, 0.), (1., 0.)]      # HdrLighting/Cloud, por lo menos
+NIEBLA = .5      # la niebla baja (Fog) de la 360; en PC con buen tiempo no hay
+BRUMA = 1.      # cuanto de la distancia de la bruma de PC: en la 360 tapa a 1000 m y en PC a 2500
 
 
 # El mal tiempo: el motor de la 360 no cambia el panorama de nubes, solo la luz, y oscurece el cielo azul. Se le quita el color y se aclara: gris de lluvia
 GRIS = .08
+TONO_LLUVIA = (1.14, 1., .82)      # la sombra con lluvia, sobre los colores de PC: gris neutro (medido en Washington de 19:42 a 20:18)
 NUBE = [(0., .35), (.22, .35), (.24, .8), (.30, 2.), (.42, 3.), (.62, 3.2), (.70, 1.9), (.78, .8), (.82, .35), (1., .35)]
 SOL_TAPADO = [(0., 1.), (.27, .5), (.36, .75), (.62, .75), (.68, .3), (.76, .3), (.82, 1.), (1., 1.)]      # con lluvia el sol bajo no llega a las paredes
 NOCHE_LLUVIA = [(0., .4), (.22, .4), (.30, 1.), (.74, 1.), (.82, .4), (1., .4)]      # la noche de lluvia de la 360 es gris claro: bruma y luna mas bajas
@@ -130,32 +153,54 @@ SIN_SOL = [(0., .05), (1., .05)]      # el disco del sol, su halo y sus destello
 AMBIENTE_LLUVIA = [(0., .65), (.22, .65), (.27, 1.5), (.36, 1.65), (.62, 1.65), (.70, 1.6), (.78, 1.), (.83, .65), (1., .65)]
 
 
-def ambiente(ex, padre_x, op, padre_p, parte, sin):
+def ambiente(ex, padre_x, op, padre_p, parte, sin, ciudad=False, lluvia=False):
     """ficha nueva de la 360 a partir de la suya y de la de PC"""
-    cx = lambda *r: curva_x(nodo_x(ex, 'Graphics', *r) or nodo_x(padre_x, 'Graphics', *r))
+    def cx(*r):
+        try: return curva_x(nodo_x(ex, 'Graphics', *r) or nodo_x(padre_x, 'Graphics', *r))
+        except KeyError: return curva_x(nodo_x(padre_x, 'Graphics', *r))      # curvas con puntos sin valor
     cp = lambda *r: curva_p(nodo_p(op, 'Graphics', *r) or nodo_p(padre_p, 'Graphics', *r))
     mezcla = lambda a, b, k: tuple(x + (y - x) * k for x, y in zip(a, b)) if isinstance(a, tuple) else a + (b - a) * k
     N = {}
     if 'luz' not in sin:
         lx, sx, ax = cx('HdrLighting', 'Light'), cx('Sun', 'Color'), cx('HdrLighting', 'Ambient'); lp, sp, ap = cp('HdrLighting', 'Light'), cp('Sun', 'Color'), cp('HdrLighting', 'Ambient')
         bx, bp = {k: cx('Ambient', k) for k in AMB if nodo_x(padre_x, 'Graphics', 'Ambient', k)}, {k: cp('Ambient', k) for k in AMB}
-        S = []; A = []; B = {k: [] for k in bx}
+        S = []; A = []; B = {k: [] for k in bx}; E = []
         for t in HORAS:
-            dia = max(0., min(1., (t - .255) / .02, (.745 - t) / .02)) * parte      # de noche la luz es la de la luna: se queda la de la 360
-            l3, s3, a3 = en(lx, t), en(sx, t), en(ax, t); lP, sP, aP = en(lp, t) / 3.14159, en(sp, t), en(ap, t); tono = en(TONO, t); u = max(0., min(1., (t - .66) / .06, (.83 - t) / .06)); solo = [x * (1 + (y - 1) * u) for x, y in zip(tono, SOL_TARDE)]
-            medio = lambda b: (Y(en(b['Sky'], t)) + Y(en(b['North'], t)) + Y(en(b['South'], t)) + Y(en(b['Ground'], t))) / 4
+            dia = max(0., min(1., (t - .20) / .02, (.80 - t) / .02)) * parte      # de noche la luz es la de la luna: se queda la de la 360
+            l3, s3, a3 = en(lx, t), LIN(en(sx, t)), en(ax, t); lP, sP, aP = en(lp, t), LIN(en(sp, t)), en(ap, t); azul = tuple(x * y for x, y in zip(en(AZUL, t) if not lluvia else TONO_LLUVIA, en(FAROLAS, t) if ciudad else (1., 1., 1.)))
+            medio = lambda b: sum(Y(LIN(en(b[k], t))) for k in ('Sky', 'North', 'South', 'Ground')) / 4
             sol3, sola, luz3, luza = l3 * Y(s3), a3 * medio(bx), lP * Y(sP), aP * medio(bp)
             f = (sol3 * .6 + sola) / max(luz3 * .6 + luza, 1e-6); fn = sola / max(luza, 1e-6); fa = fn + (f - fn) * dia / max(parte, 1e-6)
-            sol = mezcla(tuple(l3 * x for x in s3), tuple(lP * f * en(SOL, t) * x * q for x, q in zip(sP, solo)), dia); S.append((t, tuple(min(x / max(l3, 1e-6), 1.) for x in sol))); A.append((t, a3))
-            for k in B: B[k].append((t, mezcla(en(bx[k], t), tuple(aP * fa * en(SOMBRA, t) * x * q ** .4 / max(a3, 1e-6) for x, q in zip(en(bp[k], t), tono)), parte)))
-        m = max(max(v) for k in B for _, v in B[k])
-        if m > 1: A = [(t, v * m) for t, v in A]; B = {k: [(t, tuple(x / m for x in v)) for t, v in c] for k, c in B.items()}
-        N.update({('Sun', 'Color'): S, ('HdrLighting', 'Ambient'): A, **{('Ambient', k): c for k, c in B.items()}})
+            E.append((t, f))
+            sol = mezcla(tuple(l3 * x for x in s3), tuple(lP * f * x * (1. if 'alba' in sin else en(ALBA_SOL, t)) for x in sP), dia); S.append((t, sol)); A.append((t, a3))
+            ta = min(max(t, .25), .73); ga, w = en(ALBA_CLARIDAD, t) / max(Y(LIN(en(bp['Sky'], ta))), 1e-6), 0. if 'alba' in sin else en(ALBA, t)
+            for k in B: B[k].append((t, mezcla(LIN(en(bx[k], t)), tuple((en(SUELO, t) if k in ('Sky', 'Spec') and 'alba' not in sin else 1.) * mezcla(aP * fa * q, ga * z, w) * x / max(a3, 1e-6) for x, q, z in zip(LIN(en(bp[k], t)), azul, tuple(z * u / max(v, 1e-6) for z, u, v in zip(en(ALBA_TONO, t), LIN(en(bp[k], ta)), LIN(en(bp[k], t)))))), parte)))
+        m = max(1., *(max(v) for k in B for _, v in B[k])); A = [(t, v * m) for t, v in A]; B = {k: [(t, GAM(x / m for x in v)) for t, v in c] for k, c in B.items()}
+        L = [(t, max(en(lx, t), max(v))) for t, v in S]; S = [(t, GAM(x / max(l, 1e-6) for x in v)) for (t, v), (_, l) in zip(S, L)]      # si el color no cabe, sube la intensidad
+        N.update({('Sun', 'Color'): S, ('HdrLighting', 'Light'): L, ('HdrLighting', 'Ambient'): A, **{('Ambient', k): c for k, c in B.items()}})
+    if 'alba' not in sin:
+        x = cx('HdrLighting', 'Cloud'); N['HdrLighting', 'Cloud'] = [(t, mezcla(en(x, t), max(en(x, t), en(ALBA_CIELO, t)), parte)) for t in HORAS]
     # las zonas de cielo mas claro (desierto, Miami, California...) se quemaban por la tarde
-    if 'cielo' not in sin: x = cx('HdrLighting', 'Cloud'); z = .78 if 4.9 < en(x, .70) < 5.1 else 1.; N['HdrLighting', 'Cloud'] = [(t, en(x, t) * en([(.62, 1.), (.68, z), (.76, z), (.82, 1.)], t) * (1 + (en(CLARO, t) - 1) * parte)) for t in HORAS]
+    if 'cielo' not in sin: x = N.get(('HdrLighting', 'Cloud')) or cx('HdrLighting', 'Cloud'); z = .78 if 4.9 < en(cx('HdrLighting', 'Cloud'), .70) < 5.1 else 1.; N['HdrLighting', 'Cloud'] = [(t, en(x, t) * en([(.62, 1.), (.68, z), (.76, z), (.82, 1.)], t) * (1 + (en(CLARO, t) - 1) * parte)) for t in HORAS]
+    if 'bruma' not in sin:
+        x, p = cx('AerialScattering', 'Range'), cp('AerialScattering', 'Range'); N['AerialScattering', 'Range'] = [(t, mezcla(en(x, t), max(en(x, t), en(p, t)), BRUMA * parte)) for t in HORAS]
+        for q in ('AerialSky', 'AerialTerrain', 'Fog', 'Cloud'):
+            x = N.get(('HdrLighting', q)) or cx('HdrLighting', q); N['HdrLighting', q] = [(t, en(x, t) * (1 + (en(CIELO_NOCHE, t) - 1) * parte)) for t in HORAS]
+        if 'luz' not in sin:
+            for q, c in (('AerialSky', 'SkyColor'), ('AerialTerrain', 'TerrainColor')):
+                xi, xc, pi, pc = N['HdrLighting', q], N.get(('AerialScattering', c)) or cx('AerialScattering', c), cp('HdrLighting', q), cp('AerialScattering', c); r = []
+                for t in HORAS:
+                    u = en(BRUMA_DIA, t) * parte; r.append((t, mezcla(tuple(en(xi, t) * x for x in LIN(en(xc, t))), tuple(en(pi, t) * en(E, t) * x for x in LIN(en(pc, t))), u)))
+                N['HdrLighting', q] = [(t, max(max(v), 1e-4)) for t, v in r]; N['AerialScattering', c] = [(t, GAM(x / max(max(v), 1e-4) for x in v)) for t, v in r]
+        x = cx('Fog', 'MaxIntensity'); N['Fog', 'MaxIntensity'] = [(t, en(x, t) * (1 + (NIEBLA - 1) * parte)) for t in HORAS]
     if 'brillo' not in sin:
         for k in ('IntensityV2', 'LuminanceThresholdV2', 'Sharpness'):
             x, p = cx('Bloom', k), cp('Bloom', k); N['Bloom', k] = [(t, mezcla(en(x, t), en(p, t), parte)) for t in HORAS]
+    if 'alba' not in sin:
+        for q in CON_ANTES:
+            try: x = N.get(q) or cx(*q)
+            except Exception: continue
+            N[q] = [(t, mezcla(en(x, t), en(x, en(ANTES, t)), parte)) for t in HORAS]
     if 'luz' not in sin and parte > .5:      # la fecha: decide de donde viene el sol a cada hora
         d = {}
         for o in (padre_p, op):
@@ -163,7 +208,7 @@ def ambiente(ex, padre_x, op, padre_p, parte, sin):
             if q: d.update({k: struct.unpack('<i', v)[0] for k, v in q[1] if k in (h32('Day'), h32('Month'))})
         F = tuple((k,) + dec(struct.pack('<f', d[h32(k)]), 1) for k in ('Day', 'Month')); g = nodo_x(ex, 'Graphics'); q = nodo_x(g, 'DateAndPosition') or ('DateAndPosition', [], [])
         q = (q[0], list(F) + [a for a in q[1] if a[0] not in ('Day', 'Month')], q[2]); g = (g[0], g[1], [q] + [h for h in g[2] if h[0] != q[0]]); ex = (ex[0], ex[1], [g if h[0] == 'Graphics' else h for h in ex[2]])
-    for r, c in N.items(): ex = pon(ex, ('Graphics',) + r, claves(simplifica(c)))
+    for r, c in N.items(): ex = pon(ex, ('Graphics',) + r, claves(simplifica(c, 18)))
     return ex, N
 
 
@@ -171,7 +216,7 @@ def biblioteca(b, parte=1., sin=(), reposo=0, cielos_pc=()):
     B = Biblio(b); F = B.fichas(); P = fichas(Fcb(open(PC, 'rb').read())); X = B.elem(F[PADRE_X])[0]; r = {}
     for k, p in ZONAS.items():
         if k not in F: print('no esta %08x' % k); continue
-        r[k], _ = ambiente(B.elem(F[k])[0], X, P[p], P[PADRE_P], parte, sin)
+        r[k], _ = ambiente(B.elem(F[k])[0], X, P[p], P[PADRE_P], parte, sin, k in CIUDADES, k == LLUVIA)
         if k == LLUVIA and 'cielo' not in sin:
             for q, por in ((('HdrLighting', 'Cloud'), NUBE), (('HdrLighting', 'AerialSky'), NUBE), (('Sun', 'Color'), SOL_TAPADO), (('HdrLighting', 'Ambient'), AMBIENTE_LLUVIA), *((('HdrLighting', q), NOCHE_LLUVIA) for q in ('AerialTerrain', 'Fog', 'Moon')), (('HdrLighting', 'Sky'), CIELO_LLUVIA), *((('HdrLighting', q), SIN_SOL) for q in ('Sun', 'SunHalo', 'SunLensFlare'))):
                 c = curva_x(nodo_x(r[k], 'Graphics', *q)); m = lambda t: 1 + (en(por, t) - 1) * parte
@@ -183,6 +228,11 @@ def biblioteca(b, parte=1., sin=(), reposo=0, cielos_pc=()):
             g = (g[0], g[1], [s if h[0] == 'Sky' else h for h in g[2]]); r[k] = (r[k][0], r[k][1], [g if h[0] == 'Graphics' else h for h in r[k][2]])
     for k in NUBES if cielos_pc else ():
         e = B.elem(F[k])[0]; r[k] = (e[0], [(a, t, v.replace(v.split('\\')[-1], 'pc_' + v.split('\\')[-1])) if isinstance(v, str) and v in cielos_pc else (a, t, v) for a, t, v in e[1]], e[2])
+    for k, t in (BUEN_TIEMPO if 'despejado' not in sin and parte > .5 else {}).items():
+        e = B.elem(F[k])[0]; m = dict(zip(('Morning', 'Noon', 'Evening'), t)); A = []
+        for a, n, v in e[1]:
+            q = m.get(a.split('_')[0]) if isinstance(v, str) and '_' in a else None; A.append((a, n, 'graphics\\sky\\%s_%s.xbt' % (q, v.split('_')[-1].split('.')[0]) if q else v))
+        r[k] = pon((e[0], A, e[2]), ('BlendFactor',), claves(CAMBIOS)) if nodo_x(e, 'BlendFactor') else (e[0], A, e[2])
     if reposo:
         e = B.elem(F[0x7b2a1])[0]; r[0x7b2a1] = (e[0], [(a, *dec(struct.pack('<f', reposo), 1)) if a == 'CameraDemoModeTimer' else (a, t, v) for a, t, v in e[1]], e[2])
     return B.cambia(r), len(r)
@@ -191,7 +241,11 @@ def biblioteca(b, parte=1., sin=(), reposo=0, cielos_pc=()):
 # ---- cielo: panoramas de 1024 x 256 en YCoCg-R (Y en 8 bits; Cg en el alfa y Co en el rojo de un DXT5 de 512 x 128). a: manana, b: mediodia, c: tarde (la noche se queda)
 CIELOS = [(c, h) for c in ('0-mission\\medium', '1_cirrus\\cirrus', '2_low\\low', '3_medium\\medium', '4_high\\high', '5_cover\\cover') for h in 'abcd']      # la noche (d) va igual, pero tiene que ir: si no, el juego deja puesta la foto de la manana
 NUBES = (0x0785f28a, 0x0785f2dc, 0x07861956, 0x0785f2a7, 0x07863ac4, 0x0786dc2a, 0x07875034, 0x0785f8ba)      # ProtoCloudSet: que panoramas lleva cada ambiente
-GRADO = {'a': (.75, (1.10, 1., .87), 1.05), 'b': (1.30, (1., 1., 1.02), 1.), 'c': (.30, (1.16, 1., .80), 1.10), 'd': (1., (1., 1., 1.), 1.)}      # cuanto color, tono y claridad
+# PC lleva un solo cielo de buen tiempo, azul claro con nubes blancas; la 360 pone en media America uno gris y tapado. Con los panoramas que ya trae: que foto va en cada parte del dia
+AZULES = ('1_cirrus\\cirrus_a', '2_low\\low_b', '1_cirrus\\cirrus_c')
+BUEN_TIEMPO = {**{k: AZULES for k in (0x0785f28a, 0x0785f2dc, 0x07863ac4, 0x07875034)}, 0x07861956: (None, AZULES[1], None), 0x0786dc2a: (None, AZULES[1], None)}
+CAMBIOS = [(0., 0.), (.165, 0.), (.20, 1.), (.25, 1.), (.25, 0.), (.317, 0.), (.371, 1.), (.5, 1.), (.5, 0.), (.65, 0.), (.70, 1.), (.75, 1.), (.75, 0.), (.80, 0.), (.833, 1.), (1., 1.)]
+GRADO = {k: (1., (1., 1., 1.), 1.) for k in 'abcd'}      # cuanto color, tono y claridad
 TAPADO = {'a': (.15, (1., 1., 1.02), 1.), 'b': (.8, (1., 1., 1.02), 1.), 'c': (.35, (1.04, 1., .95), 1.25), 'd': (.6, (1., 1., 1.), 1.)}      # el cielo cubierto de la lluvia: gris
 
 
@@ -262,7 +316,7 @@ def main():
     for k in ('--sin', '--con', '--parte', '--reposo', '--cielos'):
         if k in a: i = a.index(k); op[k] = a[i + 1]; del a[i:i + 2]
     o, d = a; sin = (set(op.get('--sin', '').split(',')) | {'brillo'}) - set(op.get('--con', '').split(',')); parte = float(op.get('--parte', 1)); q = '/555308CB00000000/data_xenon/'
-    os.makedirs(d + q, exist_ok=True); r = {} if 'cielo' in sin else cielos(op.get('--cielos', o), parte)
+    os.makedirs(d + q, exist_ok=True); r = {} if 'cielo' in sin or 'panorama' in sin else cielos(op.get('--cielos', o), parte)
     b = lee(o + q + 'global_db.fat', R2); n, k = biblioteca(b, parte, sin, float(op.get('--reposo', 0)), r)
     cambia(o + q + 'global_db.fat', d + q + 'global_db.fat', {R2: n}, comprime=comprime); assert lee(d + q + 'global_db.fat', R2) == n
     print(k, 'fichas cambiadas;', len(b), '->', len(n), 'bytes')

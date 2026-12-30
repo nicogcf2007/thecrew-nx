@@ -1,6 +1,7 @@
 // Los coches y piezas de pago que ya vienen en los discos (packs: CITEntityGiftPack, 47). La consola preguntaba a la tienda de Xbox cuales eran del
 // jugador; esa tienda ya no existe. La entrega es la del propio juego: 824DA488 mira que le falta al jugador de un pack y lo apunta como
 // pendiente ([app+0x1518]+0x60), y el concesionario da por suyos los coches de los packs pendientes (823DD8B8).
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -18,9 +19,6 @@
 REXCVAR_DEFINE_BOOL(thecrew_packs, false, "The Crew", "Los coches y piezas de los packs que vienen en los discos cuentan como comprados");
 // 2523014 es el camion gigante (Giant_Truck_A1): esta entero en los discos, pero el juego no lo vende ni viene en ningun pack
 REXCVAR_DEFINE_STRING(thecrew_coches_extra, "", "The Crew", "Coches que se entregan junto a los packs: sus ids (STARTER_KIT) en hexadecimal, separados por comas");
-static uint32_t g_hueco = 0;  // entrega solo para los coches extra: donde se puso el id prestado en la lista de coches de un pack ya dado, y el que habia
-static uint64_t g_habia = 0;
-static bool g_faltan = false;  // en la ultima entrega no cupieron todos los extra (20): al volver a conducir se pide otra, para la siguiente visita
 
 extern "C" REX_FUNC(__imp__sub_824DA488);  // entrega(servicio de packs, pack)
 extern "C" REX_FUNC(sub_82A22F48);         // gestor, id -> pack
@@ -32,11 +30,14 @@ extern "C" REX_FUNC(sub_82A4DDA0);         // jugador, modelo, version -> ya lo 
 extern "C" REX_FUNC(sub_823CD060);         // lista de coches entregados -> uno mas
 extern "C" REX_FUNC(sub_823C05D8);         // lista de mascaras de piezas -> una mas
 extern "C" REX_FUNC(sub_834717F8);         // el servidor: coche nuevo con sus piezas
+extern "C" REX_FUNC(sub_82A4C6B0);         // jugador, modelo -> su coche
+extern "C" REX_FUNC(sub_82A61FD8);         // jugador, lista de coches entregados, origen: guardarlos
+extern "C" REX_FUNC(sub_8263B930);         // sesion, 0: guardar la partida
 extern "C" REX_FUNC(__imp__sub_83471080);
 
 extern "C" REX_FUNC(sub_827D3328);  // modelos, id -> el suyo
 REXCVAR_DECLARE(uint32_t, user_language);
-static constexpr uint32_t kModeloCamion = 0x2316B5B, kNombreCamion = 0x7F0C0001;
+static constexpr uint32_t kCamion = 0x2523014, kModeloCamion = 0x2316B5B, kNombreCamion = 0x7F0C0001;
 
 extern "C" REX_FUNC(sub_82925890);  // donde, mapa, id: busca en un mapa de piezas
 extern "C" REX_FUNC(sub_824E4628);  // donde, mapa, id: busca un pack entre los entregados
@@ -52,6 +53,79 @@ static bool Tiene(const PPCContext& ctx, uint8_t* base, uint32_t pila, uint32_t 
   return false;
 }
 
+// El servidor de mentira: los coches que se dan se montan en la respuesta de los regalos del juego (peticion en servicio+0x75C8, respuesta en su +0x8C;
+// lista de coches en +0x38, hasta 20). Vale fuera de una peticion: el objeto existe siempre
+struct Reparto {
+  const PPCContext& antes;
+  uint8_t* base;
+  const uint32_t app = REX_LOAD_U32(0x83AFE088), svc = REX_LOAD_U32(app + 0x1510), datos = REX_LOAD_U32(app + 0x14F8);
+  const uint32_t pila = antes.r1.u32 - 0x400, id = pila + 0x100, clase = id + 8, modelo = id + 0x10, version = id + 0x18, fallo = id + 0x20, opciones = id + 0x40;
+  const uint32_t fabrica = svc + 0x8290 + 0x910;
+  Reparto(const PPCContext& c, uint8_t* b) : antes(c), base(b) {
+    REX_STORE_U32(pila, antes.r1.u32);
+    for (uint32_t i = 0; i < 7; ++i) REX_STORE_U64(opciones + 8 * i, ~0ull);  // sin elegir pintura ni acabados: los de serie
+  }
+  template <class F, class... A>
+  uint32_t llama(F* f, A... a) const {
+    PPCContext x = antes;
+    x.r1.u64 = pila;
+    PPCRegister* r[] = {&x.r3, &x.r4, &x.r5, &x.r6, &x.r7, &x.r8, &x.r9};
+    int i = 0;
+    ((r[i++]->u64 = static_cast<uint64_t>(a)), ...);
+    f(x, base);
+    return x.r3.u32;
+  }
+  void vacia(uint32_t objeto) const {
+    PPCContext ctx = antes;
+    ctx.r1.u64 = pila, ctx.r3.u64 = objeto;
+    REX_CALL_INDIRECT_FUNC(REX_LOAD_U32(REX_LOAD_U32(objeto) + 0x18));
+  }
+  bool letiene(uint32_t jugador, uint64_t cual) const {
+    REX_STORE_U64(id, cual), REX_STORE_U64(modelo, ~0ull), REX_STORE_U64(version, ~0ull);
+    const bool conocido = llama(sub_8261B9D8, datos, id, modelo, version) & 0xFF;
+    if (cual == kCamion) {  // la tabla no conoce su modelo: sin mirarlo aparte se daba otro en cada partida
+      REX_STORE_U64(modelo, kModeloCamion);
+      return llama(sub_82A4C6B0, jugador, modelo) != 0;
+    }
+    return !conocido || (llama(sub_82A4DDA0, jugador, modelo, version) & 0xFF);
+  }
+  bool monta(uint32_t respuesta, uint64_t cual) const {
+    const uint32_t nuevo = llama(sub_823CD060, respuesta + 0x38);
+    if (!nuevo) return false;
+    REX_STORE_U64(fallo, ~0ull);
+    vacia(fabrica + 0x10), vacia(fabrica + 0x344);
+    for (int m = 0; m < 0x78; ++m) llama(sub_823C05D8, fabrica + 0x344);
+    const uint32_t mal = llama(sub_834717F8, fabrica, cual, opciones, fabrica, fallo, nuevo, 0);
+    if (mal) REX_STORE_U32(respuesta + 0x40, REX_LOAD_U32(respuesta + 0x40) - 1);
+    REXLOG_INFO("[packs] coche {:X} (modelo {:X}, version {:X}){}", cual, REX_LOAD_U64(modelo), REX_LOAD_U64(version), mal ? fmt::format(": no se pudo ({:X}, {:X})", mal, REX_LOAD_U64(fallo)) : "");
+    return !mal;
+  }
+};
+
+// Los coches extra se dan al empezar a conducir, sin pasar por la pantalla de regalos: iban en la entrega de un pack prestado (el ultimo, el del McLaren
+// 12C), de 20 en 20, y cada visita al concesionario ensenaba otra vez ese pack como nuevo. Uno cada pocos cuadros: montarlo son 1,3 ms en la consola
+static std::vector<uint64_t> g_extra;
+static uint32_t g_dados = 0;
+static void DaExtra(const PPCContext& ctx, uint8_t* base, uint32_t jugador) {
+  static uint32_t s_cuadro = 0;
+  if (g_extra.empty() || ++s_cuadro % 4 || !thecrew::EnEstado("Freeride")) return;
+  const Reparto r{ctx, base};
+  const uint32_t respuesta = r.svc ? REX_LOAD_U32(r.svc + 0x75C8 + 0x8C) : 0;
+  if (!respuesta || !r.datos) return;
+  while (!g_extra.empty()) {  // los que ya tiene no cuestan nada
+    const uint64_t cual = g_extra.back();
+    g_extra.pop_back();
+    if (r.letiene(jugador, cual)) continue;
+    r.vacia(respuesta);
+    if (r.monta(respuesta, cual)) r.llama(sub_82A61FD8, jugador, respuesta + 0x38, 2), ++g_dados;
+    r.vacia(respuesta);
+    break;
+  }
+  if (!g_extra.empty()) return;
+  REXLOG_INFO("[packs] {} coches extra nuevos", g_dados);
+  if (std::exchange(g_dados, 0u)) r.llama(sub_8263B930, REX_LOAD_U32(r.app + 0x1514), 0);
+}
+
 // Lo llama el panel del jugador en cada cuadro (peliculas.cpp). Una vez por partida cargada
 void crew_retos_mapa(const PPCContext& ctx, uint8_t* base);  // retos.cpp
 void CrewPacks(const PPCContext& ctx, uint8_t* base) {
@@ -59,15 +133,16 @@ void CrewPacks(const PPCContext& ctx, uint8_t* base) {
   static uint32_t s_jugador = 0;
   const uint32_t app = REX_LOAD_U32(0x83AFE088), servicio = REX_LOAD_U32(app + 0x1518), gestor = REX_LOAD_U32(app + 0x16A0);
   const uint32_t sesion = REX_LOAD_U32(app + 0x1514), jugador = sesion ? REX_LOAD_U32(sesion + 0x474) : 0;
-  if ((jugador == s_jugador && !g_faltan) || !REXCVAR_GET(thecrew_packs)) return;
-  if (!jugador) return void(s_jugador = 0);
+  if (!REXCVAR_GET(thecrew_packs)) return;
+  if (!jugador) return g_extra.clear(), void(s_jugador = 0);
+  if (jugador == s_jugador) return DaExtra(ctx, base, jugador);
   // Con packs pendientes al iniciar sesion el juego abre su pantalla de regalos y espera para siempre a que el servidor los entregue: conduciendo ya no
   static uint32_t s_cuadro = 0;
   if (++s_cuadro % 32 || !servicio || !gestor || !thecrew::EnEstado("Freeride")) return;
-  s_jugador = jugador, g_faltan = false;
+  s_jugador = jugador;
   // Tabla hash con su lista: siguiente +0, clave +8, pack +0x18. Tipos: 0 creditos, 1 pase de temporada, 2 pack del mes, 3 pack de coche, 4 premio de Uplay
   const uint32_t lista = REX_LOAD_U32(gestor + 0x134);
-  uint32_t vistos = 0, dados = 0, ultimo = 0;
+  uint32_t vistos = 0, dados = 0;
   const uint32_t pila = ctx.r1.u32 - 0x200, entregados = jugador + 0x4E4;  // los que ya se entregaron (en la partida, DLCSet)
   REX_STORE_U32(pila, ctx.r1.u32);
   if (const uint32_t modelos = REX_LOAD_U32(app + 0x16FC)) {
@@ -83,39 +158,21 @@ void CrewPacks(const PPCContext& ctx, uint8_t* base) {
     PPCContext x = ctx;
     x.r1.u64 = pila, x.r3.u64 = pila + 0x1C0, x.r4.u64 = entregados, x.r5.u64 = pack + 0x10;
     sub_824E4628(x, base);
-    if (REX_LOAD_U32(pack + 0x138) >> 14) ultimo = pack;
     if (REX_LOAD_U32(pila + 0x1C0) != REX_LOAD_U32(entregados + 4)) continue;
     x = ctx;
     x.r3.u64 = servicio, x.r4.u64 = pack;
     __imp__sub_824DA488(x, base);
     ++dados;
   }
-  // Los coches extra van en la entrega de un pack. Si ya se dieron todos, el juego no pide nada: se le presta el primer extra que falte a uno de ellos
-  const std::string extra = !dados && ultimo && !g_hueco ? REXCVAR_GET(thecrew_coches_extra) : std::string();
-  bool aparte = false;
-  for (const char* c = extra.c_str(); *c && !aparte;) {
+  g_extra.clear(), g_dados = 0;
+  const std::string extra = REXCVAR_GET(thecrew_coches_extra);
+  for (const char* c = extra.c_str(); *c;) {
     char* fin;
-    const uint64_t cual = std::strtoull(c, &fin, 16);
+    if (const uint64_t cual = std::strtoull(c, &fin, 16)) g_extra.push_back(cual);
     c = fin == c ? c + 1 : fin;
-    if (!cual) continue;
-    const uint32_t id = pila + 0x1C0, modelo = id + 8, version = id + 0x10;
-    REX_STORE_U64(id, cual), REX_STORE_U64(modelo, ~0ull), REX_STORE_U64(version, ~0ull);
-    PPCContext x = ctx;
-    x.r1.u64 = pila, x.r3.u64 = REX_LOAD_U32(app + 0x14F8), x.r4.u64 = id, x.r5.u64 = modelo, x.r6.u64 = version;
-    sub_8261B9D8(x, base);
-    if (!(x.r3.u32 & 0xFF)) continue;  // la tabla no lo conoce (el camion): no se sabe si ya lo tiene
-    x = ctx;
-    x.r1.u64 = pila, x.r3.u64 = jugador, x.r4.u64 = modelo, x.r5.u64 = version;
-    sub_82A4DDA0(x, base);
-    if (x.r3.u32 & 0xFF) continue;
-    g_hueco = REX_LOAD_U32(ultimo + 0x134), g_habia = REX_LOAD_U64(g_hueco);
-    REX_STORE_U64(g_hueco, cual);
-    x = ctx;
-    x.r3.u64 = servicio, x.r4.u64 = ultimo;
-    __imp__sub_824DA488(x, base);
-    aparte = true;
   }
-  REXLOG_INFO("[packs] {} en los discos, {} por entregar{}", vistos, dados, aparte ? "; coches extra aparte" : "");
+  std::reverse(g_extra.begin(), g_extra.end());  // se dan desde el final
+  REXLOG_INFO("[packs] {} en los discos, {} por entregar; {} coches extra que mirar", vistos, dados, g_extra.size());
 }
 
 // Al entrar, el juego esconde los coches y piezas de los packs que la tienda no da por comprados (+0x18 de cada coche, +0x1C6 de cada preparacion):
@@ -143,85 +200,41 @@ extern "C" REX_FUNC(sub_83471080) {
 // Al recoger los regalos el juego pide hasta 10 packs (peticion +0x30: cuantos +8, punteros +0x14, id en +8) y espera la respuesta: codigo +8 (0 bien),
 // creditos +0x34 y coches +0x38 (hasta 20, como los de la compra). Las piezas se guardan aqui como las guarda 82A5A5B8. marcha: la peticion en marcha
 void CrewRegalos(const PPCContext& antes, uint8_t* base, uint32_t marcha) {
-  const uint32_t app = REX_LOAD_U32(0x83AFE088), gestor = REX_LOAD_U32(app + 0x16A0), datos = REX_LOAD_U32(app + 0x14F8), svc = REX_LOAD_U32(app + 0x1510);
-  const uint32_t sesion = REX_LOAD_U32(app + 0x1514), jugador = sesion ? REX_LOAD_U32(sesion + 0x474) : 0;
+  const Reparto r{antes, base};
+  const uint32_t gestor = REX_LOAD_U32(r.app + 0x16A0), sesion = REX_LOAD_U32(r.app + 0x1514), jugador = sesion ? REX_LOAD_U32(sesion + 0x474) : 0;
   const uint32_t peticion = REX_LOAD_U32(marcha + 0x88), respuesta = REX_LOAD_U32(marcha + 0x8C);
-  if (!REXCVAR_GET(thecrew_packs) || !gestor || !datos || !jugador || !peticion || !respuesta) return;
-  if (const uint32_t hueco = std::exchange(g_hueco, 0u)) REX_STORE_U64(hueco, g_habia);
-  const uint32_t pila = antes.r1.u32 - 0x400, id = pila + 0x100, clase = id + 8, modelo = id + 0x10, version = id + 0x18, fallo = id + 0x20, opciones = id + 0x40;
-  const uint32_t inventario = jugador + 0x2E8, fabrica = svc + 0x8290 + 0x910, cualquiera = 0x83A92A30;  // -1
-  REX_STORE_U32(pila, antes.r1.u32);
-  const auto llama = [&](auto* f, auto... a) {
-    PPCContext x = antes;
-    x.r1.u64 = pila;
-    PPCRegister* r[] = {&x.r3, &x.r4, &x.r5, &x.r6, &x.r7, &x.r8, &x.r9};
-    int i = 0;
-    ((r[i++]->u64 = static_cast<uint64_t>(a)), ...);
-    f(x, base);
-    return x.r3.u32;
-  };
-  const auto vacia = [&](uint32_t objeto) {
-    PPCContext ctx = antes;
-    ctx.r1.u64 = pila, ctx.r3.u64 = objeto;
-    REX_CALL_INDIRECT_FUNC(REX_LOAD_U32(REX_LOAD_U32(objeto) + 0x18));
-  };
-  vacia(respuesta);
+  if (!REXCVAR_GET(thecrew_packs) || !gestor || !r.datos || !jugador || !peticion || !respuesta) return;
+  const uint32_t inventario = jugador + 0x2E8, cualquiera = 0x83A92A30;  // -1
+  r.vacia(respuesta);
   REX_STORE_U16(respuesta + 8, 0);
   REX_STORE_U32(respuesta + 0x34, REX_LOAD_U32(jugador + 0x7C));
-  for (uint32_t i = 0; i < 7; ++i) REX_STORE_U64(opciones + 8 * i, ~0ull);  // sin elegir pintura ni acabados: los de serie
   uint32_t piezas = 0, coches = 0, sin = 0;
-  const auto coche = [&](uint64_t cual) {  // falso: en esta respuesta no caben mas (20)
-    REX_STORE_U64(id, cual);
-    REX_STORE_U64(modelo, ~0ull), REX_STORE_U64(version, ~0ull);
-    if (!(llama(sub_8261B9D8, datos, id, modelo, version) & 0xFF) || (llama(sub_82A4DDA0, jugador, modelo, version) & 0xFF)) return true;
-    const uint32_t nuevo = llama(sub_823CD060, respuesta + 0x38);
-    REX_STORE_U64(fallo, ~0ull);
-    if (!nuevo) return false;
-    vacia(fabrica + 0x10), vacia(fabrica + 0x344);
-    for (int m = 0; m < 0x78; ++m) llama(sub_823C05D8, fabrica + 0x344);
-    const uint32_t mal = llama(sub_834717F8, fabrica, cual, opciones, fabrica, fallo, nuevo, 0);
-    if (mal) REX_STORE_U32(respuesta + 0x40, REX_LOAD_U32(respuesta + 0x40) - 1);
-    REXLOG_INFO("[packs] coche {:X} (modelo {:X}, version {:X}){}", cual, REX_LOAD_U64(modelo), REX_LOAD_U64(version), mal ? fmt::format(": no se pudo ({:X}, {:X})", mal, REX_LOAD_U64(fallo)) : "");
-    coches += !mal;
-    return true;
-  };
   const uint32_t cuantos = REX_LOAD_U32(peticion + 0x38);
   for (uint32_t i = 0; i < cuantos && i < 10; ++i) {
     const uint32_t e = REX_LOAD_U32(peticion + 0x44 + 4 * i);
     if (!e) continue;
-    REX_STORE_U64(id, REX_LOAD_U64(e + 8));
-    const uint32_t pack = llama(sub_82A22F48, gestor, id);
+    REX_STORE_U64(r.id, REX_LOAD_U64(e + 8));
+    const uint32_t pack = r.llama(sub_82A22F48, gestor, r.id);
     if (!pack) continue;
     for (const uint32_t lista : {0x13Cu, 0x144u, 0x14Cu, 0x154u, 0x15Cu, 0x164u}) {
       for (uint32_t k = 0, n = REX_LOAD_U32(pack + lista + 4) >> 14; k < n; ++k) {
-        REX_STORE_U64(id, REX_LOAD_U64(REX_LOAD_U32(pack + lista) + 8 * k));
-        if (Tiene(antes, base, pila, inventario, id)) continue;
-        REX_STORE_U32(clase, 0);
-        llama(sub_82A48318, id, clase);
-        const uint32_t pieza = llama(sub_82A59098, inventario, REX_LOAD_U32(clase), id, cualquiera, cualquiera);
+        REX_STORE_U64(r.id, REX_LOAD_U64(REX_LOAD_U32(pack + lista) + 8 * k));
+        if (Tiene(antes, base, r.pila, inventario, r.id)) continue;
+        REX_STORE_U32(r.clase, 0);
+        r.llama(sub_82A48318, r.id, r.clase);
+        const uint32_t pieza = r.llama(sub_82A59098, inventario, REX_LOAD_U32(r.clase), r.id, cualquiera, cualquiera);
         if (!pieza) { ++sin; continue; }
         REX_STORE_U8(pieza + 0x20, 1);
-        llama(sub_82A56810, inventario, pieza, 4);
+        r.llama(sub_82A56810, inventario, pieza, 4);
         ++piezas;
       }
     }
-    for (uint32_t k = 0, n = REX_LOAD_U32(pack + 0x138) >> 14; k < n; ++k) coche(REX_LOAD_U64(REX_LOAD_U32(pack + 0x134) + 8 * k));
-  }
-  // La tabla de coches no conoce algunos extra (el camion): no se sabe si ya los tiene. Una vez por jugador y sesion; los que no caben, con los packs siguientes
-  static uint32_t s_extra = 0;
-  static std::vector<uint64_t> s_quedan;
-  if (std::exchange(s_extra, jugador) != jugador) {
-    s_quedan.clear();
-    const std::string extra = REXCVAR_GET(thecrew_coches_extra);
-    for (const char* c = extra.c_str(); *c;) {
-      char* fin;
-      if (const uint64_t cual = std::strtoull(c, &fin, 16)) s_quedan.push_back(cual);
-      c = fin == c ? c + 1 : fin;
+    for (uint32_t k = 0, n = REX_LOAD_U32(pack + 0x138) >> 14; k < n; ++k) {
+      const uint64_t cual = REX_LOAD_U64(REX_LOAD_U32(pack + 0x134) + 8 * k);
+      if (!r.letiene(jugador, cual)) coches += r.monta(respuesta, cual);
     }
   }
-  while (!s_quedan.empty() && coche(s_quedan.front())) s_quedan.erase(s_quedan.begin());
-  g_faltan = !s_quedan.empty();
-  REXLOG_INFO("[packs] {} packs pedidos: {} piezas y {} coches nuevos, {} piezas que no se pudieron dar; quedan {}", cuantos, piezas, coches, sin, s_quedan.size());
+  REXLOG_INFO("[packs] {} packs pedidos: {} piezas y {} coches nuevos, {} piezas que no se pudieron dar", cuantos, piezas, coches, sin);
 }
 
 // Las misiones de los DLC (faccion, 16) tambien estan en los discos, apagadas: la mision con +0x350 a 0 y su marca del mapa escondida (+4). Los

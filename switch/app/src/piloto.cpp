@@ -275,7 +275,8 @@ void moto::MueveAlPiloto(PPCContext& ctx, uint8_t* base, uint32_t entidad, uint3
     }
     p.alto = std::clamp(p.alto, z - .12, z + .12);
   }
-  double inclina = c.inclina, levanta = c.levanta, manillar = c.gira, v = std::abs(p.velocidad), parado = p.parado;
+  Dibujo dibujo = c.dibujo;
+  double &inclina = dibujo.inclina, &levanta = dibujo.levanta, manillar = c.gira, v = std::abs(p.velocidad), parado = p.parado;
   if (const std::string t = REXCVAR_GET(thecrew_piloto_prueba); !t.empty()) {
     double kmh = 0;
     if (std::sscanf(t.c_str(), "%lf,%lf,%lf,%lf,%lf", &inclina, &levanta, &manillar, &kmh, &parado) == 5) v = kmh / 3.6;
@@ -330,10 +331,8 @@ void moto::MueveAlPiloto(PPCContext& ctx, uint8_t* base, uint32_t entidad, uint3
     V3 t = b.t - q * b.p;
     // con la moto: primero se levanta y luego se inclina, como sus piezas
     if (!c.inclinada) {
-      const V3 X{1, 0, 0}, Y{0, 1, 0}, pisa{0, c.levanta >= 0 ? -c.buje.y : c.buje.y, -c.suelo}, linea{0, 0, -c.suelo};
-      const auto gira = [&](const V3& a) { return Gira(Gira(a, X, levanta), Y, -inclina); };
-      t = linea + Gira(pisa + Gira(t - pisa, X, levanta) - linea, Y, -inclina);
-      q = {gira(q.x), gira(q.y), gira(q.z)};
+      t = dibujo.Punto(t);
+      q = {dibujo.Eje(q.x), dibujo.Eje(q.y), dibujo.Eje(q.z)};
     }
     const double k1 = escondido ? 0 : 1;
     pon(sale + 64 * i, q.x * k1, 0), pon(sale + 64 * i + 16, q.y * k1, 0), pon(sale + 64 * i + 32, q.z * k1, 0), pon(sale + 64 * i + 48, escondido ? sitio.cadera : t, 1);

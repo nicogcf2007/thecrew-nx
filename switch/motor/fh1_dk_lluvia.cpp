@@ -7,28 +7,37 @@
 //                 darkens the colour of what looks up, raises its shine and flattens the normal in the puddles. The game's
 //                 own lights, shadows and reflections do the rest.
 //   PintarLluvia  after the tone mapping: the drops (lines anchored in the world, stretched by the camera's own speed) and
-//                 the splashes on the ground, hidden by the scene's depth.
+//                 the splashes on the ground, hidden by the scene's depth. Then the windscreen wipers of the car the camera
+//                 is in (or nearest to), that clear the drops of the glass seen from inside.
 // thecrew_lluvia = 0 turns it all off and the frame is the console's.
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
 #include <rex/cvar.h>
+#include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 
 #include "fh1_dk_compilador.h"
 #include "fh1_dk_render.h"
 #include "fh1_lluvia.h"
 #include "fh1_nativo_xenos.h"
+#include "limpia.h"
 
 REXCVAR_DEFINE_INT32(thecrew_lluvia, 1, "The Crew",
                      "Lluvia de la version de PC: 0 = nunca (como en la 360), 1 = de vez en cuando, 2 = siempre");
 REXCVAR_DEFINE_INT32(thecrew_lluvia_gotas, 100, "The Crew",
                      "Fuerza de las gotas y salpicaduras de la lluvia, en % (0 = no se dibujan, solo el suelo mojado)");
+REXCVAR_DEFINE_INT32(thecrew_lluvia_cielo, 55, "The Crew",
+                     "Cuanto se nubla el cielo cuando llueve, en %: a 100, la tormenta de la 360, casi de noche a mediodia");
+REXCVAR_DEFINE_INT32(thecrew_lluvia_reflejo, 100, "The Crew",
+                     "Cuanto refleja el suelo mojado la calle y el cielo, en % (0 = no se dibuja)");
 REXCVAR_DEFINE_BOOL(thecrew_lluvia_suelo, true, "The Crew", "Suelo mojado y charcos cuando llueve");
 REXCVAR_DEFINE_BOOL(thecrew_lluvia_paga, true, "The Crew",
                     "Mientras llueve o el suelo sigue mojado, sin el suavizado SMAA de la salida (queda el del juego): "
@@ -36,12 +45,13 @@ REXCVAR_DEFINE_BOOL(thecrew_lluvia_paga, true, "The Crew",
 
 std::atomic<float> crew_lluvia_nube{0.0f}, crew_lluvia_gotas{0.0f}, crew_lluvia_mojado{0.0f}, crew_lluvia_charcos{0.0f};
 extern std::atomic<float> crew_hora_juego;  // fh1_dk_dibujos.cpp
+extern std::atomic<uint32_t> crew_interior_cuadro;  // camara.cpp: the last frame seen from inside the car
 
-float crew_lluvia_agua[4] = {0.50f, 0.15f, 0.20f, 0.34f};  // Lluvia.agua
+float crew_lluvia_agua[4] = {0.20f, 0.60f, 0.12f, 0.34f};  // Lluvia.agua
 
 namespace {
 
-constexpr uint32_t kGotas = 1700, kSalpicaduras = 360, kLente = 16;
+constexpr uint32_t kGotas = 1700, kSalpicaduras = 360, kLente = 26, kCristal = 420, kEspuma = 1000;
 constexpr uint32_t kFisica = 0x1FFFF000u;
 
 constexpr const char* kComun = R"(#version 460
@@ -54,6 +64,10 @@ layout(std140, binding = 0) uniform Lluvia {
   vec4 estela;               // where a drop was (m)
   vec4 color;
   vec4 agua;                 // the puddle's shine and how much of it is left seen from above; the wet ground's; the puddles' size
+  vec4 vista;                // 1 from inside the car; the wipers: seconds into their cycle, its length (0: none)
+  vec4 pivote[2];            // each wiper's, seen by the camera; w: 1 if there is one
+  vec4 cristal;              // the windscreen's normal
+  vec4 hacia[2];             // where each points at rest and, in w, the angle it sweeps, with its sign
 } u;
 )";
 
@@ -67,6 +81,7 @@ layout(binding = 3) uniform sampler2D t_ruido;
 layout(location = 0) out vec4 s_color;
 layout(location = 1) out vec4 s_normal;
 layout(location = 2) out vec4 s_material;
+layout(location = 3) out vec4 s_moja;  // for the reflections (kFsReflejo): how wet, and how much of it is a puddle
 // The noise's texture, mirrored so that it goes on for ever; whole repetitions in the 4096 m the position is kept in.
 float ruido(vec2 m, float veces) { return texture(t_ruido, abs(fract(m * (veces / 4096.0)) * 2.0 - 1.0)).x; }
 void main() {
@@ -74,8 +89,10 @@ void main() {
   vec3 n = texelFetch(t_normal, p, 0).xyz * 2.0 - 1.0;
   float d = texelFetch(t_fondo, p, 0).x * u.proyeccion.z;
   float nn = dot(n, n);
+  s_color = vec4(1.0);
+  s_normal = s_material = s_moja = vec4(0.0);
   // Not the sky nor the cars (the colour's alpha, 0 in the world, is their paint).
-  if (nn < 0.25 || d > 2000.0 || texelFetch(t_color, p, 0).a > 0.01) discard;
+  if (nn < 0.25 || d > 2000.0 || texelFetch(t_color, p, 0).a > 0.01) return;
   vec2 ndc = vec2(gl_FragCoord.x * u.pantalla.z * 2.0 - 1.0, 1.0 - gl_FragCoord.y * u.pantalla.w * 2.0);
   vec3 v = vec3(ndc * u.proyeccion.xy * d, -d);
   // Leaves have normals that look up too: only what is really a floor (the depth's own slope) shines.
@@ -104,6 +121,55 @@ void main() {
   material.x *= mix(u.agua.y, 1.0, fresnel);
   s_material = vec4(material,
                     u.cantidad.x * suelo * mix(0.55, 1.0, charco) * smoothstep(1500.0, 300.0, d));
+  s_moja = vec4(u.cantidad.x * suelo * smoothstep(1500.0, 300.0, d), charco, 0.0, 0.0);
+}
+)";
+
+// What the wet ground reflects: the picture itself, looked up where the mirrored ray ends. Three guesses of how far it goes, each
+// with the depth found at the last one, then three reads one above the other: water on asphalt smears what it reflects.
+// The light is added as light: out of the PC's curve (fh1_color_pc.h) and back into it. The target reads itself, after a
+// barrier: the ground reads what is above it.
+constexpr const char* kFsReflejo = R"(
+layout(binding = 0) uniform sampler2D t_moja;
+layout(binding = 1) uniform sampler2D t_fondo;
+layout(binding = 2) uniform sampler2D t_imagen;
+layout(binding = 3) uniform sampler2D t_ruido;
+layout(location = 0) out vec4 salida;
+float ruido(vec2 m, float veces) { return texture(t_ruido, abs(fract(m * (veces / 4096.0)) * 2.0 - 1.0)).x; }
+vec2 apantalla(vec3 v) { return v.xy / (-v.z * u.proyeccion.xy); }
+vec3 luz(vec3 g) { return 0.133 * g / (1.035 - g); }
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec2 q = texelFetch(t_moja, p, 0).xy;
+  if (q.x < 0.01) discard;
+  float d = texelFetch(t_fondo, p, 0).x * u.proyeccion.z;
+  vec2 ndc = vec2(gl_FragCoord.x * u.pantalla.z * 2.0 - 1.0, 1.0 - gl_FragCoord.y * u.pantalla.w * 2.0);
+  vec3 v = vec3(ndc * u.proyeccion.xy * d, -d), w = normalize(v);
+  vec2 m = vec2(u.este.w + dot(v, u.este.xyz), u.norte.w + dot(v, u.norte.xyz));
+  // The asphalt's grain, close by, and the patches where the water has not filled it.
+  vec2 g = (vec2(ruido(m, 248.0), ruido(m.yx + 37.0, 248.0)) - 0.5) * smoothstep(45.0, 6.0, d) * mix(0.14, 0.015, q.y);
+  float roto = mix(mix(0.25, 1.0, smoothstep(0.38, 0.62, ruido(m, 22.0) * 0.6 + ruido(m, 5.0) * 0.4)), 1.0, q.y);
+  vec3 r = reflect(w, normalize(u.arriba.xyz + u.este.xyz * g.x + u.norte.xyz * g.y));
+  float t = 0.3 * d;
+  vec2 s = ndc;
+  for (int i = 0; i < 4; ++i) {
+    vec3 x = v + r * t;
+    s = clamp(apantalla(vec3(x.xy, min(x.z, -0.3))), vec2(-0.99), vec2(0.99));
+    if (i < 3) {
+      float z = texelFetch(t_fondo, ivec2(u.pantalla.xy * vec2(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5)), 0).x * u.proyeccion.z;
+      t = clamp((z + v.z) / max(-r.z, 0.05), 0.3, 500.0);
+    }
+  }
+  vec2 escala = u.pantalla.xy / vec2(textureSize(t_imagen, 0)), uv = vec2(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5);
+  vec3 suma = vec3(0.0);
+  for (int k = 0; k < 3; ++k) {
+    vec2 a = vec2(uv.x, clamp(uv.y - float(k) * mix(0.045, 0.006, q.y), 0.004, 0.996));
+    suma += luz(textureLod(t_imagen, a * escala, 0.0).rgb);
+  }
+  float c = 1.0 - clamp(-dot(w, u.arriba.xyz), 0.0, 1.0), c2 = c * c;
+  float f = (0.02 + 0.98 * c2 * c2 * c) * mix(u.agua.y, 1.0, q.y) * roto * q.x * u.cantidad.w;
+  vec3 x = mix(luz(texelFetch(t_imagen, p, 0).rgb), suma / 3.0, clamp(f, 0.0, 1.0));
+  salida = vec4(1.035 * x / (x + 0.133), 1.0);
 }
 )";
 
@@ -129,6 +195,24 @@ float mira(ivec2 q, vec3 a) {
   vec3 n = cross(sitio(q + ivec2(2, 0)) - a, sitio(q - ivec2(0, 2)) - a);
   return dot(n, u.arriba.xyz) * inversesqrt(max(dot(n, n), 1e-12));
 }
+// The seconds since a wiper went over that point of the image, where it is the windscreen; many if none does.
+float limpio(vec2 n) {
+  if (u.vista.z <= 0.0) return 1e9;
+  vec3 rayo = vec3(n * u.proyeccion.xy, -1.0);
+  float menos = 1e9;
+  for (int k = 0; k < 2; ++k) {
+    if (u.pivote[k].w < 0.5) continue;
+    float s = dot(u.cristal.xyz, u.pivote[k].xyz) / dot(u.cristal.xyz, rayo);
+    vec3 x = rayo * s - u.pivote[k].xyz;
+    float r = length(x), barre = abs(u.hacia[k].w);
+    if (s <= 0.0 || r > u.pivote[k].w || r < u.pivote[k].w * 0.25) continue;
+    float a = atan(dot(cross(u.cristal.xyz, u.hacia[k].xyz), x) * sign(u.hacia[k].w), dot(u.hacia[k].xyz, x)) / barre;
+    if (a < -0.03 || a > 1.03) continue;
+    float p = acos(1.0 - 2.0 * clamp(a, 0.0, 1.0)) / 3.14159265, t1 = SUBE * p, t2 = SUBE * (2.0 - p), t = u.vista.y;
+    menos = min(menos, t >= t2 ? t - t2 : t >= t1 ? t - t1 : t + u.vista.z - t2);
+  }
+  return menos;
+}
 void main() {
   int k = gl_VertexID % 6;
   vec2 e = vec2((k == 1 || k == 2 || k == 4) ? 1.0 : -1.0, (k == 2 || k == 4 || k == 5) ? 1.0 : 0.0);
@@ -136,12 +220,32 @@ void main() {
   gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
   v_dato = vec4(0.0);
   v_anillo = 0.0;
-  // Under a roof (a tunnel, a bridge) there is no rain: what the upper part of the image shows faces down.
+  if (i >= GOTAS + SALPICA + CRISTAL) {
+    // The froth the wipers push to the edge of what they sweep: along the arc's end and, less, along its far side.
+    int k = i & 1;
+    if (u.pivote[k].w < 0.5) return;
+    vec3 g = azar3(float(i) * 3.0 + 11.0), h = azar3(float(i) + 1.0);
+    bool lado = g.x > 0.76;
+    float grosor = g.y * g.y * g.y, a = lado ? 1.01 + 0.05 * grosor : h.x, r = u.pivote[k].w * (lado ? 0.35 + 0.65 * h.x : 1.0 + 0.040 * grosor);
+    a *= u.hacia[k].w;
+    vec3 x = u.pivote[k].xyz + (u.hacia[k].xyz * cos(a) + cross(u.cristal.xyz, u.hacia[k].xyz) * sin(a)) * r;
+    if (x.z > -0.2) return;
+    vec2 n = apantalla(x);
+    if (abs(n.x) > 1.0 || abs(n.y) > 1.0 || limpio(n) < 1e8) return;
+    if (texelFetch(t_fondo, ivec2(u.pantalla.xy * vec2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5)), 0).x * u.proyeccion.z < -x.z) return;
+    float radio = 0.0035 + 0.0065 * g.z * g.z * g.z;
+    gl_Position = vec4(n + vec2(e.x * u.pantalla.y * u.pantalla.z, e.y * 2.0 - 1.0) * radio, 0.0, 1.0);
+    v_dato = vec4(e.x, e.y * 2.0 - 1.0, (0.45 + 0.45 * h.y) * min(u.cantidad.z * 2.0, 1.0), 0.0);
+    v_anillo = 5.0;
+    return;
+  }
+  // Under a roof (a tunnel, a bridge) there is no rain: what the upper part of the image shows faces down. The car's own
+  // does not count: from inside, what is seen through the windscreen.
   float techo = 0.0;
   for (int j = 0; j < 8; ++j) {
-    ivec2 q = ivec2(u.pantalla.xy * vec2(0.08 + 0.12 * float(j), (j & 1) == 0 ? 0.08 : 0.22));
+    ivec2 q = ivec2(u.pantalla.xy * vec2(0.08 + 0.12 * float(j), ((j & 1) == 0 ? 0.08 : 0.22) + (u.vista.x > 0.5 ? 0.24 : 0.0)));
     vec3 a = sitio(q);
-    techo += a.z > -60.0 && mira(q, a) < -0.6 ? 1.0 : 0.0;
+    techo += a.z > -60.0 && a.z < (u.vista.x > 0.5 ? -2.5 : 0.0) && mira(q, a) < -0.6 ? 1.0 : 0.0;
   }
   float cae = u.cantidad.z * clamp(2.5 - 0.5 * techo, 0.0, 1.0);
   if (cae <= 0.0) return;
@@ -150,7 +254,7 @@ void main() {
     if (h.y * 0.999 > cae) return;
     vec3 m = (fract(h + u.caja.xyz) - 0.5) * vec3(26.0, 26.0, 13.0);
     vec3 a = aojo(m), b = aojo(m + u.estela.xyz);
-    if (a.z > -0.7 || b.z > -0.7) return;
+    if (a.z > (u.vista.x > 0.5 ? -2.5 : -0.7) || b.z > -0.7) return;
     vec2 pa = apantalla(a), pb = apantalla(b);
     vec2 l = (pb - pa) * u.pantalla.xy * 0.5;
     float largo = length(l);
@@ -165,38 +269,63 @@ void main() {
     ivec2 q = ivec2(u.pantalla.xy * vec2(g.x, 0.45 + 0.55 * g.y));
     vec3 a = sitio(q);
     float d = -a.z;
-    if (g.z > cae || d > 22.0 || d < 1.0 || mira(q, a) < 0.85) return;
+    if (g.z > cae || d > 22.0 || d < 1.6 || mira(q, a) < 0.85) return;
     vec2 centro = (vec2(q) + 0.5) * u.pantalla.zw * 2.0 - 1.0;
-    float radio = (0.010 + 0.030 * vida) / d;
+    float radio = (0.008 + 0.024 * vida) / d;
     vec2 pos = vec2(centro.x, -centro.y) + vec2(e.x, (e.y * 2.0 - 1.0) * 0.55) * radio / u.proyeccion.xy;
     gl_Position = vec4(pos, 0.0, 1.0);
-    v_dato = vec4(e.x, e.y * 2.0 - 1.0, (1.0 - vida) * 0.75, 0.0);
+    v_dato = vec4(e.x, e.y * 2.0 - 1.0, (1.0 - vida) * 0.70 * smoothstep(1.6, 4.0, d), 0.0);
     v_anillo = 1.0;
   } else {
-    // A few drops on the lens, out of focus: they land, slide a little and dry.
-    float reloj = u.proyeccion.w * 0.35 + h.x, vez = floor(reloj), vida = reloj - vez;
+    // On the lens, as the PC does: round soft spots out of focus, still on the screen, that last a second and a half. From inside
+    // the car the drops are on its windows (where what is seen is far): small, sharp, and they last longer.
+    bool dentro = u.vista.x > 0.5;
+    if (!dentro && i >= GOTAS + SALPICA + LENTE) return;
+    float reloj = u.proyeccion.w * (dentro ? 0.25 : 0.5) + h.x, vez = floor(reloj), vida = reloj - vez;
     vec3 g = azar3(float(i) * 5.0 + mod(vez, 977.0) * 57.0);
-    if (g.z > cae * 0.8) return;
-    float radio = 0.008 + 0.022 * g.z * g.z;
-    vec2 pos = vec2(g.x, g.y - 0.02 * vida) * 2.0 - 1.0 +
-               vec2(e.x * u.pantalla.y * u.pantalla.z, e.y * 2.0 - 1.0) * radio;
+    if (fract(g.z * 7.31) > cae) return;
+    float grande = g.z * g.z * g.z, radio = dentro ? 0.005 + 0.013 * grande : 0.012 + 0.050 * grande;
+    if (dentro && texelFetch(t_fondo, ivec2(u.pantalla.xy * vec2(g.x, 1.0 - g.y)), 0).x * u.proyeccion.z < 2.5) return;
+    if (dentro && vida * 4.0 > limpio(g.xy * 2.0 - 1.0)) return;
+    vec2 pos = g.xy * 2.0 - 1.0 + vec2(e.x * u.pantalla.y * u.pantalla.z, e.y * 2.0 - 1.0) * radio;
     gl_Position = vec4(pos, 0.0, 1.0);
-    v_dato = vec4(e.x, e.y * 2.0 - 1.0, 0.32 * smoothstep(0.0, 0.05, vida) * smoothstep(1.0, 0.5, vida), 0.0);
-    v_anillo = 2.0;
+    v_dato = vec4(e.x, e.y * 2.0 - 1.0, smoothstep(0.0, 0.04, vida) * smoothstep(1.0, 0.7, vida), radio * u.pantalla.y * 0.5);
+    v_anillo = 2.0 + h.z;
   }
 }
 )";
 
 constexpr const char* kFsGotas = R"(
 layout(binding = 1) uniform sampler2D t_fondo;
+layout(binding = 2) uniform sampler2D t_imagen;  // the target itself: a drop only reads around it, after a barrier
 layout(location = 0) in vec4 v_dato;
 layout(location = 1) flat in float v_anillo;
 layout(location = 0) out vec4 salida;
 void main() {
   float a;
-  if (v_anillo > 1.5) {
+  if (v_anillo > 4.5) {
     float r = length(v_dato.xy);
-    a = smoothstep(1.0, 0.75, r) * (0.55 + 0.45 * r * r);
+    salida = vec4(min(u.color.rgb * (1.05 + 0.25 * v_dato.y), vec3(0.96)), smoothstep(1.0, 0.35, r) * v_dato.z);
+    return;
+  }
+  if (v_anillo > 1.5) {
+    // Not quite round. What is behind it, blurred and upside down as in a lens, a little lighter above and darker below.
+    float s = (v_anillo - 2.0) * 40.0, w = atan(v_dato.y, v_dato.x), dentro = u.vista.x;
+    float r = length(v_dato.xy) * (1.10 + 0.07 * sin(w * 2.0 + s) + 0.04 * sin(w * 3.0 + s * 1.7));
+    if (r >= 1.0) discard;
+    vec2 q = vec2(v_dato.x, -v_dato.y), pieza = 1.0 / vec2(textureSize(t_imagen, 0));
+    vec2 c = gl_FragCoord.xy - q * v_dato.w * mix(1.9, 3.6, dentro);
+    vec3 suma = vec3(0.0);
+    for (int k = 0; k < 8; ++k) {
+      float g = float(k) * 2.4 + s;
+      vec2 o = vec2(cos(g), sin(g)) * sqrt((float(k) + 0.5) / 8.0) * v_dato.w * mix(1.5, 0.7, dentro);
+      suma += textureLod(t_imagen, clamp((c + o) * pieza, vec2(0.002), min(u.pantalla.xy * pieza, vec2(1.0)) - 0.002), 0.0).rgb;
+    }
+    suma *= 0.125;
+    float borde = smoothstep(0.45, 0.95, r), luz = -q.y;
+    suma = suma * (1.0 + borde * luz * mix(0.14, 0.40, dentro)) + u.color.rgb * (mix(0.045, 0.14, dentro) + mix(0.10, 0.32, dentro) * borde * max(luz, 0.0));
+    salida = vec4(suma, v_dato.z * mix(smoothstep(1.0, 0.45, r) * 0.78, smoothstep(1.0, 0.80, r) * 0.88, dentro));
+    return;
   } else if (v_anillo > 0.5) {
     float r = length(v_dato.xy);
     a = smoothstep(0.45, 0.75, r) * smoothstep(1.0, 0.8, r) + smoothstep(0.3, 0.0, r) * 0.6;
@@ -208,8 +337,57 @@ void main() {
 }
 )";
 
+// The wipers: a mesh of triangles, 8 bytes a vertex (herramientas/pc_limpia.py).
+constexpr const char* kVsLimpia = R"(#version 460
+layout(std140, binding = 0) uniform Limpia {
+  vec4 brazo[9];     // from the car to the camera, three rows for each: the left arm, the right one and what stays still
+  vec4 proyeccion;   // half widths at 1 m (x, y), the depth's scale
+  vec4 pantalla;
+  vec4 color;
+} u;
+layout(std430, binding = 0) readonly buffer Malla { uvec2 v[]; };
+layout(location = 0) out vec3 v_normal;
+layout(location = 1) out float v_lejos;
+void main() {
+  uvec2 q = v[gl_VertexID];
+  vec4 p = vec4(vec3(float(int(q.x << 16) >> 16), float(int(q.x) >> 16), float(int(q.y << 16) >> 16)) / 8192.0, 1.0);
+  uint w = q.y >> 16, k = min((w >> 12) & 3u, 2u) * 3u;
+  vec2 o = vec2(float(w & 63u), float((w >> 6) & 63u)) / 31.5 - 1.0;
+  vec3 n = vec3(o, 1.0 - abs(o.x) - abs(o.y));
+  if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x < 0.0 ? -1.0 : 1.0, n.y < 0.0 ? -1.0 : 1.0);
+  vec3 x = vec3(dot(u.brazo[k], p), dot(u.brazo[k + 1u], p), dot(u.brazo[k + 2u], p));
+  v_normal = vec3(dot(u.brazo[k].xyz, n), dot(u.brazo[k + 1u].xyz, n), dot(u.brazo[k + 2u].xyz, n));
+  v_lejos = -x.z;
+  gl_Position = vec4(x.xy / u.proyeccion.xy, -x.z * 0.5, -x.z);
+}
+)";
+constexpr const char* kFsLimpia = R"(#version 460
+layout(std140, binding = 0) uniform Limpia {
+  vec4 brazo[9];
+  vec4 proyeccion;
+  vec4 pantalla;
+  vec4 color;        // the sky's light; w: how much of it reaches the wipers
+} u;
+layout(binding = 1) uniform sampler2D t_fondo;
+layout(location = 0) in vec3 v_normal;
+layout(location = 1) in float v_lejos;
+layout(location = 0) out vec4 salida;
+void main() {
+  if (texelFetch(t_fondo, ivec2(gl_FragCoord.xy), 0).x * u.proyeccion.z < v_lejos - 0.03) discard;
+  vec3 n = normalize(v_normal);
+  salida = vec4(u.color.rgb * u.color.w * (0.03 + 0.11 * max(n.y, 0.0)), 1.0);
+}
+)";
+struct DatosLimpia {
+  float brazo[9][4], proyeccion[4], pantalla[4], color[4];
+};
+static_assert(sizeof(DatosLimpia) <= 256);
+// Up in kSube seconds, down in as many, and a rest: what the PC's take, whatever the rain or the speed.
+constexpr double kSube = 0.55, kCiclo = 1.9;
+
 struct Datos {
-  float este[4], norte[4], arriba[4], proyeccion[4], pantalla[4], cantidad[4], caja[4], estela[4], color[4], agua[4];
+  float este[4], norte[4], arriba[4], proyeccion[4], pantalla[4], cantidad[4], caja[4], estela[4], color[4], agua[4], vista[4], pivote[2][4],
+      cristal[4], hacia[2][4];
 };
 static_assert(sizeof(Datos) <= 256);
 
@@ -241,8 +419,21 @@ Datos DatosDe(const std::array<float, 16>& c, uint32_t ancho, uint32_t alto) {
     u.caja[i] = float(q - std::floor(q));
     u.estela[i] = std::clamp((marcha[i] - kCaida[i]) * 0.030f, -1.6f, 1.6f);
   }
+#if defined(_WIN32)
+  // Tests on the PC: "agua.txt" next to the game, the four values of the wet ground, read again twice a second.
+  static uint32_t vuelta = 0;
+  if (++vuelta % 15 == 0) {
+    if (FILE* x = std::fopen("agua.txt", "rb")) {
+      float v[4];
+      if (std::fscanf(x, "%f %f %f %f", v, v + 1, v + 2, v + 3) == 4) std::copy_n(v, 4, crew_lluvia_agua);
+      std::fclose(x);
+    }
+  }
+#endif
   std::copy_n(crew_lluvia_agua, 4, u.agua);
   u.caja[3] = 6.0f;
+  const uint32_t dentro = crew_interior_cuadro.load(std::memory_order_relaxed);
+  u.vista[0] = dentro && uint32_t(rex::kernel::xboxkrnl::VdSwapCount()) + 1 - dentro <= 3 ? 1.0f : 0.0f;
   // Lit by the sky: pale by day, almost black at night (they only show against the lights).
   const float d = std::clamp(crew_hora_juego.load(std::memory_order_relaxed) / 86400.0f, 0.0f, 1.0f);
   const float dia = std::clamp(std::min((d - 0.22f) / 0.06f, (0.79f - d) / 0.06f), 0.0f, 1.0f);
@@ -300,7 +491,20 @@ void crew_lluvia_swap(uint8_t* e) {
     }
     puesto = clima;
   }
-  *reinterpret_cast<uint32_t*>(e + 0x670) = __builtin_bswap32(std::bit_cast<uint32_t>(nube));
+  float tope = float(std::clamp(REXCVAR_GET(thecrew_lluvia_cielo), 0, 100)) / 100.0f;
+#if defined(_WIN32)
+  // Tests on the PC: a file "lluvia" with that share and the slope of the rain's colour curve, without leaving the game.
+  static float prueba[2] = {-1.0f, -1.0f};
+  if (static uint32_t n = 0; n++ % 16 == 0) {
+    prueba[0] = prueba[1] = -1.0f;
+    if (FILE* f = std::fopen("lluvia", "r")) {
+      if (std::fscanf(f, "%f %f", &prueba[0], &prueba[1]) < 1) prueba[0] = -1.0f;
+      std::fclose(f);
+    }
+  }
+  if (prueba[0] >= 0.0f) tope = prueba[0];
+#endif
+  *reinterpret_cast<uint32_t*>(e + 0x670) = __builtin_bswap32(std::bit_cast<uint32_t>(nube * tope));
 }
 
 namespace fh1::nativo {
@@ -358,14 +562,23 @@ bool RenderDk::CrearShadersLluvia() {
   lluvia_shaders_ = 2;
   const uint64_t inicio = deko::AhoraNs();
   const std::string comun = std::string(kComun) + "#define GOTAS " + std::to_string(kGotas) +
-                            "\n#define SALPICA " + std::to_string(kSalpicaduras) + "\n";
+                            "\n#define SALPICA " + std::to_string(kSalpicaduras) + "\n#define LENTE " + std::to_string(kLente) + "\n#define CRISTAL " + std::to_string(kCristal) +
+                            "\n#define SUBE " + std::to_string(kSube) + "\n";
   const deko::Compilador::Resultado suelo = compilador_.Compilar(false, comun + kFsSuelo);
+  const deko::Compilador::Resultado reflejo = compilador_.Compilar(false, comun + kFsReflejo);
   const deko::Compilador::Resultado vs = compilador_.Compilar(true, comun + kVsGotas);
   const deko::Compilador::Resultado fs = compilador_.Compilar(false, comun + kFsGotas);
-  if (!suelo.ok || !vs.ok || !fs.ok || !nucleo_.CargarShader(fs_lluvia_suelo_, suelo.dksh, "wet ground") ||
+  const deko::Compilador::Resultado vsl = compilador_.Compilar(true, kVsLimpia), fsl = compilador_.Compilar(false, kFsLimpia);
+  if (!vsl.ok || !fsl.ok || !nucleo_.CargarShader(vs_limpia_, vsl.dksh, "wipers (vertex)") ||
+      !nucleo_.CargarShader(fs_limpia_, fsl.dksh, "wipers")) {
+    REXLOG_ERROR("[deko3d] could not compile the wipers: {} {}", vsl.log, fsl.log);
+    return false;
+  }
+  if (!suelo.ok || !reflejo.ok || !vs.ok || !fs.ok || !nucleo_.CargarShader(fs_lluvia_suelo_, suelo.dksh, "wet ground") ||
+      !nucleo_.CargarShader(fs_lluvia_reflejo_, reflejo.dksh, "wet ground's reflections") ||
       !nucleo_.CargarShader(vs_lluvia_, vs.dksh, "rain (vertex)") ||
       !nucleo_.CargarShader(fs_lluvia_, fs.dksh, "rain")) {
-    REXLOG_ERROR("[deko3d] could not compile the rain, off: {} {} {}", suelo.log, vs.log, fs.log);
+    REXLOG_ERROR("[deko3d] could not compile the rain, off: {} {} {} {}", suelo.log, reflejo.log, vs.log, fs.log);
     return false;
   }
   lluvia_shaders_ = 1;
@@ -375,9 +588,10 @@ bool RenderDk::CrearShadersLluvia() {
 
 // `texturas`: read as the engine wrote them (intercambio_rb is only what the game's own fetches undo).
 // What both passes share: a whole target without depth, `n` targets blended, the textures and the uniforms.
-void RenderDk::PasadaLluvia(const std::array<const ImagenDk*, 3>& destinos, uint32_t n, const DkBlendState* mezclas,
+void RenderDk::PasadaLluvia(const std::array<const ImagenDk*, 4>& destinos, uint32_t n, const DkBlendState* mezclas,
                             uint32_t mascaras, const DkShader* vs, const DkShader* fs,
-                            const std::array<const ImagenDk*, 3>& texturas, DkGpuAddr datos, uint32_t vertices) {
+                            const std::array<const ImagenDk*, 3>& texturas, DkGpuAddr datos, uint32_t vertices,
+                            DkGpuAddr bufer, uint32_t bytes) {
   uint32_t vistas[3];
   for (uint32_t i = 0; i < 3; ++i) {
     vistas[i] = VistaDe(*texturas[i], 0x688, 0x688);
@@ -386,8 +600,8 @@ void RenderDk::PasadaLluvia(const std::array<const ImagenDk*, 3>& destinos, uint
   DesactivarTiledCache(true);
   DkCmdBuf cmd = nucleo_.comandos();
   dkCmdBufBarrier(cmd, transferencia_sin_barrera_ ? DkBarrier_Full : DkBarrier_Fragments, DkInvalidateFlags_Image);
-  DkImageView vista[3];
-  const DkImageView* colores[3];
+  DkImageView vista[4];
+  const DkImageView* colores[4];
   for (uint32_t i = 0; i < n; ++i) {
     dkImageViewDefaults(&vista[i], &destinos[i]->imagen);
     colores[i] = &vista[i];
@@ -434,6 +648,9 @@ void RenderDk::PasadaLluvia(const std::array<const ImagenDk*, 3>& destinos, uint
     }
     dkCmdBufBindTexture(cmd, etapa, 3, dkMakeTextureHandle(ruido, 0));
   }
+  if (bufer) {
+    dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, 0, bufer, bytes);
+  }
   dkCmdBufDraw(cmd, DkPrimitive_Triangles, vertices, 1, 0, 0);
   dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);  // the lights (or the copy) read it next
   OlvidarEstado();
@@ -478,28 +695,47 @@ void RenderDk::MojarSuelo(const uint32_t* r) {
   }
   AsegurarTrabajo();
   const deko::Subida ubo = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
-  if (!ubo || !CrearRuidoLluvia()) {
+  if (!ubo || !CrearRuidoLluvia() ||
+      (!lluvia_moja_.viva && !CrearImagen(lluvia_moja_, DkImageType_2D, DkImageFormat_RG8_Unorm, b[0]->ancho,
+                                          std::min(b[0]->alto, kAltoEscena), 1, 1, DkImageFlags_UsageRender, "wet ground"))) {
     return;
   }
   Datos u = DatosDe(lluvia_camara_, b[0]->ancho, std::min(b[0]->alto, kAltoEscena));
   std::memcpy(ubo.cpu, &u, sizeof(u));
   EmitirCieloPendiente();
-  DkBlendState mezclas[3];
+  DkBlendState mezclas[4];
   for (DkBlendState& m : mezclas) {
     dkBlendStateDefaults(&m);
     dkBlendStateSetFactors(&m, DkBlendFactor_SrcAlpha, DkBlendFactor_InvSrcAlpha, DkBlendFactor_Zero, DkBlendFactor_One);
   }
   dkBlendStateSetFactors(&mezclas[0], DkBlendFactor_Zero, DkBlendFactor_SrcColor, DkBlendFactor_Zero, DkBlendFactor_One);
-  PasadaLluvia({b[0], b[1], b[2]}, 3, mezclas, 0x7u | (0x7u << 4) | (0x5u << 8), &vs_salida_, &fs_lluvia_suelo_,
-               {b[1], b[3], b[0]}, ubo.gpu, 3);
+  dkBlendStateSetFactors(&mezclas[3], DkBlendFactor_One, DkBlendFactor_Zero, DkBlendFactor_One, DkBlendFactor_Zero);
+  PasadaLluvia({b[0], b[1], b[2], &lluvia_moja_}, 4, mezclas, 0x7u | (0x7u << 4) | (0x5u << 8) | (0x3u << 12), &vs_salida_,
+               &fs_lluvia_suelo_, {b[1], b[3], b[0]}, ubo.gpu, 3);
+  lluvia_moja_lista_ = true;
 }
 
-// The drops, over the target the tone mapping has just drawn and before it is resolved.
+// The drops and the wipers, over the target the tone mapping has just drawn and before it is resolved.
 void RenderDk::PintarLluvia(const RegistrosCopia& reg) {
   lluvia_tono_ = false;
-  const float gotas =
-      std::min(crew_lluvia_gotas.load(std::memory_order_relaxed), 1.0f) * float(REXCVAR_GET(thecrew_lluvia_gotas)) / 100.0f;
-  if (gotas <= 0.004f || !lluvia_camara_valida_ || (reg.rb_copy_control & 0x7) || !CrearShadersLluvia()) {
+  const float refleja = lluvia_moja_lista_ ? float(std::clamp(REXCVAR_GET(thecrew_lluvia_reflejo), 0, 200)) / 100.0f : 0.0f;
+  lluvia_moja_lista_ = false;
+  const float llueve = crew_lluvia_gotas.load(std::memory_order_relaxed),
+              gotas = std::min(llueve, 1.0f) * float(REXCVAR_GET(thecrew_lluvia_gotas)) / 100.0f;
+  // The wipers work while it rains, end the sweep they are in and stay at rest until the ground is dry.
+  static double fase = 0;
+  static uint64_t antes = 0;
+  const uint64_t ahora = deko::AhoraNs();
+  const double paso = std::min(double(ahora - antes) / 1e9, 0.25);
+  antes = ahora;
+  if (llueve > 0.25f || fase > 0) {
+    fase += paso;
+    if (fase >= kCiclo) {
+      fase = llueve > 0.25f ? std::fmod(fase, kCiclo) : 0;
+    }
+  }
+  if ((gotas <= 0.004f && crew_lluvia_mojado.load(std::memory_order_relaxed) <= 0.004f) || !lluvia_camara_valida_ ||
+      (reg.rb_copy_control & 0x7) || !CrearShadersLluvia()) {
     return;
   }
   const uint32_t info = reg.rb_color_info[0];
@@ -508,19 +744,83 @@ void RenderDk::PintarLluvia(const RegistrosCopia& reg) {
   if (!destino || !fondo || destino->ancho != kAnchoEscena || fondo->ancho != kAnchoEscena || destino->profundidad) {
     return;
   }
+  crew::VistaLimpia vista;
+  crew::MallaLimpia malla{};
+  const bool limpia = crew_limpia_lee(lluvia_camara_.data(), vista, malla);
+  if (gotas <= 0.004f && !limpia && refleja <= 0.0f) {
+    return;
+  }
   const deko::Subida ubo = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
   if (!ubo) {
     return;
   }
   Datos u = DatosDe(lluvia_camara_, destino->ancho, kAltoEscena);
-  u.cantidad[2] = gotas;
+  u.cantidad[2] = gotas, u.cantidad[3] = refleja;
+  DatosLimpia l{};
+  if (limpia) {
+    const auto lleva = [&vista](const float* p, float w, float* sale) {
+      for (uint32_t i = 0; i < 3; ++i) {
+        sale[i] = vista.m[i][0] * p[0] + vista.m[i][1] * p[1] + vista.m[i][2] * p[2] + vista.m[i][3] * w;
+      }
+    };
+    const double sube = fase < kSube ? fase / kSube : std::max(2.0 - fase / kSube, 0.0);
+    const float parte = float(0.5 - 0.5 * std::cos(3.14159265358979 * sube));
+    u.vista[1] = float(fase), u.vista[2] = fase > 0 ? float(kCiclo) : 0.0f;
+    const float* const n = malla.datos + 24;
+    lleva(n, 0.0f, u.cristal);
+    for (uint32_t k = 0; k < 3; ++k) {
+      float r[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+      const float* const d = malla.datos + 12 * k;
+      if (k < 2 && d[3] > 0.5f) {
+        lleva(d, 1.0f, u.pivote[k]), lleva(d + 4, 0.0f, u.hacia[k]);
+        u.pivote[k][3] = d[9], u.hacia[k][3] = d[7];
+        // Around the glass's normal, at the pivot (Rodrigues).
+        const float a = d[7] * parte, c = std::cos(a), s = std::sin(a), t = 1.0f - c;
+        const float g[3][3] = {{c + n[0] * n[0] * t, n[0] * n[1] * t - n[2] * s, n[0] * n[2] * t + n[1] * s},
+                               {n[1] * n[0] * t + n[2] * s, c + n[1] * n[1] * t, n[1] * n[2] * t - n[0] * s},
+                               {n[2] * n[0] * t - n[1] * s, n[2] * n[1] * t + n[0] * s, c + n[2] * n[2] * t}};
+        for (uint32_t i = 0; i < 3; ++i) {
+          std::copy_n(g[i], 3, r[i]);
+          r[i][3] = d[i] - g[i][0] * d[0] - g[i][1] * d[1] - g[i][2] * d[2];
+        }
+      }
+      for (uint32_t i = 0; i < 3; ++i) {
+        for (uint32_t j = 0; j < 4; ++j) {
+          l.brazo[3 * k + i][j] = vista.m[i][0] * r[0][j] + vista.m[i][1] * r[1][j] + vista.m[i][2] * r[2][j] +
+                                  (j == 3 ? vista.m[i][3] : 0.0f);
+        }
+      }
+    }
+    std::copy_n(u.proyeccion, 4, l.proyeccion);
+    std::copy_n(u.pantalla, 4, l.pantalla);
+    std::copy_n(u.color, 3, l.color);
+    l.color[3] = u.vista[0] > 0.5f ? 0.6f : 1.0f;
+  }
   std::memcpy(ubo.cpu, &u, sizeof(u));
   HacerBorradoPendiente(*destino);
   DkBlendState mezcla;
   dkBlendStateDefaults(&mezcla);
   dkBlendStateSetFactors(&mezcla, DkBlendFactor_SrcAlpha, DkBlendFactor_InvSrcAlpha, DkBlendFactor_Zero, DkBlendFactor_One);
-  PasadaLluvia({destino, nullptr, nullptr}, 1, &mezcla, 0x7u, &vs_lluvia_, &fs_lluvia_, {fondo, fondo, fondo}, ubo.gpu,
-               (kGotas + kSalpicaduras + kLente) * 6);
+  if (refleja > 0.0f) {
+    DkBlendState tapa;
+    dkBlendStateDefaults(&tapa);
+    dkBlendStateSetFactors(&tapa, DkBlendFactor_One, DkBlendFactor_Zero, DkBlendFactor_One, DkBlendFactor_Zero);
+    PasadaLluvia({destino}, 1, &tapa, 0x7u, &vs_salida_, &fs_lluvia_reflejo_, {&lluvia_moja_, fondo, destino}, ubo.gpu, 3);
+  }
+  if (gotas > 0.004f) {
+    PasadaLluvia({destino, nullptr, nullptr}, 1, &mezcla, 0x7u, &vs_lluvia_, &fs_lluvia_, {fondo, fondo, destino},
+                 ubo.gpu, (kGotas + kSalpicaduras + (u.vista[0] < 0.5f ? kLente : u.vista[2] > 0.0f ? kCristal + kEspuma : kCristal)) * 6);
+  }
+  if (limpia) {
+    const uint32_t bytes = malla.cuantos * 8;
+    const deko::Subida datos = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT), puntos = Reservar(bytes, 256);
+    if (datos && puntos) {
+      std::memcpy(datos.cpu, &l, sizeof(l));
+      std::memcpy(puntos.cpu, malla.vertices, bytes);
+      PasadaLluvia({destino, nullptr, nullptr}, 1, &mezcla, 0x7u, &vs_limpia_, &fs_limpia_, {fondo, fondo, fondo},
+                   datos.gpu, malla.cuantos, puntos.gpu, bytes);
+    }
+  }
 }
 
 }  // namespace fh1::nativo

@@ -20,6 +20,7 @@
 #include "thecrew_init.h"
 
 #include "ajustes_incluidos.h"  // de config/switch.toml y config/jugador.toml (CMake)
+#include "limpia.h"
 #include "perfil.h"
 #include "prueba.h"
 #if defined(__SWITCH__) || defined(CREW_DKGL)
@@ -136,6 +137,7 @@ class TheCrewApp : public rex::ReXApp {
     if (p.game_data_root.empty()) p.game_data_root = aqui / "juego";
     if (REXCVAR_GET(user_data_root).empty()) p.user_data_root = aqui / "datos";
     p.cache_root = p.user_data_root / "partida" / "cache";
+    crew_limpia_abre(p.user_data_root / "limpia.bin");
     crew_partida = p.cache_root / "The Crew" / "1.gameSave";  // online.cpp
     std::error_code e;
     std::filesystem::create_directories(p.cache_root, e);

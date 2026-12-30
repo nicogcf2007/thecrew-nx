@@ -176,10 +176,11 @@ extern "C" REX_FUNC(sub_82367570);         // pelicula, valor y ruta -> la lee
 namespace {
 struct Ajuste { uint32_t donde; float de360, dePc; };
 constexpr float kGrado = 3.14159265f / 180;
+// Las distancias de PC (1 y .9) aqui quedan al doble de cerca: a 160 km/h la calle de detras tapaba el mapa. Medidas contra videos de PC
 constexpr Ajuste kMinimapa[] = {
     {0x3C0, 20, 80}, {0x3C4, 200, 160},                                                    // km/h de la vista lenta y de la rapida
-    {0x3D0, 100 * kGrado, 136 * kGrado}, {0x3E4, .1f, 0}, {0x3E8, 1.25f, 1}, {0x3F0, 1, .91f}, {0x40C, 45, 0},  // lenta: angulo, centro, distancia, campo y giro de los iconos
-    {0x41C, 100 * kGrado, 145.8f * kGrado}, {0x434, 2.2f, .9f}, {0x444, .8f, 1}, {0x448, .6f, .8f}, {0x458, 50, 0},  // rapida; ademas, tamano de las flechas
+    {0x3D0, 100 * kGrado, 136 * kGrado}, {0x3E4, .1f, 0}, {0x3E8, 1.25f, 2}, {0x3F0, 1, .91f}, {0x40C, 45, 0},  // lenta: angulo, centro, distancia, campo y giro de los iconos
+    {0x41C, 100 * kGrado, 145.8f * kGrado}, {0x434, 2.2f, 2.5f}, {0x444, .8f, 1}, {0x448, .6f, .8f}, {0x458, 50, 0},  // rapida; ademas, tamano de las flechas
     {0x468, 90 * kGrado, 110 * kGrado}, {0x480, 7, 9},                                     // mapa grande
     {0x384, .8f, 1}, {0x3A0, .694118f, 1},                                                 // atajos y agua, opacos
 };

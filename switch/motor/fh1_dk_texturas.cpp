@@ -1628,9 +1628,17 @@ void RenderDk::AbrirTexturasPc() {
   }
   auto pc = std::make_shared<TexturasPc>();
   std::string motivo;
-  const auto ruta = rex::filesystem::GetExecutableFolder() / "texturas_pc.bin";
-  if (!pc->Abrir(ruta.string(), motivo)) {
-    REXLOG_INFO("[deko3d] PC textures: {} ({})", motivo, ruta.string());
+  for (const char* nombre : {"texturas_pc.bin", "texturas_calles.bin"}) {
+    const auto ruta = rex::filesystem::GetExecutableFolder() / nombre;
+    if (!pc->Abrir(ruta.string(), motivo)) {
+      REXLOG_INFO("[deko3d] PC textures: {} ({})", motivo, ruta.string());
+    }
+  }
+  if (!pc->texturas()) {
+    return;
+  }
+  if (!pc->Empezar(motivo)) {
+    REXLOG_INFO("[deko3d] PC textures: {}", motivo);
     return;
   }
   REXLOG_INFO("[deko3d] PC textures: {} in the package, up to {} MB of them at a time", pc->texturas(),
@@ -1692,13 +1700,22 @@ void RenderDk::AtenderTexturasPc() {
     TexturaDk& t = it->second;
     const uint32_t extra = p.entrada->extra;
     if (!t.imagen.viva || t.bytes_pc || t.huella_cruda != p.huella || t.ultimo_uso + kSinUso < fotograma_ ||
-        bytes_pc_ + p.niveles_pc.size() > limite) {
+        (bytes_pc_ + p.niveles_pc.size() > limite && !(p.entrada->clase & TexturasPc::kEntera))) {
       continue;
     }
     const uint32_t niveles = t.imagen.niveles + extra;
     const uint32_t ancho = t.imagen.ancho << extra, alto = t.imagen.alto << extra;
     const uint32_t bloque = p.entrada->formato == 18 ? 8 : 16;
-    const uint32_t total = uint32_t(p.niveles_pc.size() + p.niveles_juego.size());
+    uint32_t anadidos = 0;  // bytes of the levels the game does not have
+    for (uint32_t n = 0; n < extra; ++n) {
+      anadidos += (std::max(ancho >> n, 1u) + 3) / 4 * ((std::max(alto >> n, 1u) + 3) / 4) * bloque;
+    }
+    const uint32_t total = uint32_t(anadidos + p.niveles_juego.size());
+    // Whole: the game's levels come from the package too (it goes down to 1x1; the game's may stop earlier).
+    const bool entera = p.entrada->clase & TexturasPc::kEntera;
+    if (entera ? p.niveles_pc.size() < total : p.niveles_pc.size() != anadidos) {
+      continue;
+    }
     const deko::Subida subida = Reservar(total, 256);
     if (!subida) {
       continue;
@@ -1708,8 +1725,10 @@ void RenderDk::AtenderTexturasPc() {
                      "texture with the PC's levels", 1, float(1u << extra))) {
       break;  // no memory: what there is stays
     }
-    std::memcpy(subida.cpu, p.niveles_pc.data(), p.niveles_pc.size());
-    std::memcpy(subida.cpu + p.niveles_pc.size(), p.niveles_juego.data(), p.niveles_juego.size());
+    std::memcpy(subida.cpu, p.niveles_pc.data(), entera ? total : anadidos);
+    if (!entera) {
+      std::memcpy(subida.cpu + anadidos, p.niveles_juego.data(), p.niveles_juego.size());
+    }
     DkCmdBuf previos = nucleo_.ComandosPrevios();
     uint32_t en = 0;
     for (uint32_t n = 0; n < niveles; ++n) {
@@ -1725,7 +1744,7 @@ void RenderDk::AtenderTexturasPc() {
     }
     DestruirImagen(t.imagen);
     t.imagen = nueva;
-    t.bytes_pc = uint32_t(p.niveles_pc.size());
+    t.bytes_pc = std::max(anadidos, 1u);  // 0 means none
     t.bytes += t.bytes_pc;
     bytes_texturas_ += t.bytes_pc;
     bytes_pc_ += t.bytes_pc;

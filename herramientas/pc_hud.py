@@ -186,6 +186,7 @@ if (_te._fuenteArbol == undefined) { _te._fuenteArbol = _te._updateDataSource; _
  for (j = 0; j < t.length; j++) if (t[j].s_type != undefined) { q = t[j].s_parent_3; if (q == undefined || q == 'none') q = t[j].s_parent_2; if (q == undefined || q == 'none') q = t[j].s_parent_1;
   t[j].parent = m[q] == undefined ? null : m[q]; if (t[j].s_id != 'none') m[t[j].s_id] = j; if (t[j].s_id == 'general') t[j].expanded = true; }
  this._fuenteArbol(); }; }"""
+EXOTICO="function _exotico(d) { return d == 'monster' || d == 'drift' || d == 'dragster'; } "
 ARREGLOS={
  'widgets\\unitpolice':lambda p:p.cuadro('raiz',1,'function openMostWantedBlink() {} function closeMostWantedBlink() {}'),
  'widgets\\unitobjectivebar':lambda p:p.cuadro('sprite684',1,MODOS+"""var _objetivo = setObjectif; setObjectif = function() { _modo(); _objetivo(); };
@@ -193,7 +194,9 @@ ARREGLOS={
  'widgets\\unitgroup':lambda p:p.init('IT.Widgets.AS.HUDGroup',GRUPO),
  # 'red' (Imposible en 360) es Muy dificil en PC, que ademas no esta en los textos de 360
  'widgets\\unitmissionsinformations':lambda p:p.cuadro('sprite152',1,"var _centro = EnterCenter; EnterCenter = function() { if (_root.CurDifficulty == 'red') _root.CurDifficulty = 'red_2'; _centro(); };"),
- 'menus\\hudlogin':lambda p:p.cuadro('sprite293',1,"var _menu = setBootChoiceMenu; setBootChoiceMenu = function() { "+quita('setMenu','c_id','shop','redeem','uplay','xbox_help','select_profile')+" _menu(); };").cuadro('raiz',1,PRECARGA),
+ 'menus\\hudlogin':lambda p:p.cuadro('sprite293',1,"var _menu = setBootChoiceMenu; setBootChoiceMenu = function() { "+quita('setMenu','c_id','shop','redeem','uplay','xbox_help','select_profile')+" _menu(); };")
+  # un rotulo de desarrollo, «Press to play Online / Offline», que ensena pressStart mientras carga el menu
+  .cuadro('raiz',1,PRECARGA+" play_offline._y = 3000;"),
  'common\\lib':lambda p:(p.init('IT.Common.AS.ITCarItem',CARTA),p.cuadro('sprite3530',1,"var _menu = setChoiceMenu; setChoiceMenu = function() { "+quita('setMenu','c_id','coop','multi','coop_stunts','frc_play_coop','play_coop','send_friends','gamertag')+" if (num_menu >= setMenu.length) num_menu = 0; _menu(); };"),
   p.cuadro('sprite2969',1,"var _abre = Open; Open = function(a, b, c) { _abre(a, b, c); if (carPartClip.val_rarity != undefined) carPartClip.rarity.gotoAndStop(carPartClip.val_rarity); };"),
   # 'red' (Imposible en 360) es Muy dificil en PC, que ademas no esta en los textos de 360
@@ -226,12 +229,25 @@ ARREGLOS={
  else if (id == 'only_Close') button_bar.setButtonBar(1, 'Cancel', '$Close');
  else if (id == 'wiki_page' || id == 'wiki_page_video') button_bar.setButtonBar(1, 'Cancel', '$Back');
  else if (id == 'medium') button_bar.setButtonBar(2, 'Cancel', '$Close', 'Help', '$OpenFullSize'); };"""),
- # garaje movil: el motor de 360 da los coches en setCarList y con 7 filtros (sin policia, motos ni exoticos)
+ # garaje movil: el motor de 360 da los coches en setCarList, repartidos en 7 filtros. Las motos y las preparaciones de Wild Run van entre los «de serie»:
+ # se reparten aqui en los suyos con lo que dice garaje.cpp en setCarFam (una letra por coche). Queda fuera la policia
  'menus\\sp_missiondiary':lambda p:(p.init('IT.Common.AS.Lists.TabListBase',"""var _tl = IT.Common.AS.Lists.TabListBase.prototype;
-  if (_tl._fuente == undefined) { _tl._fuente = _tl._updateDataSource; _tl._updateDataSource = function() { if (this.diaryType == 'car') this._dataProviderName = '_root.setCarList'; this._fuente(); }; }"""),
-  p.cuadro('sprite242',1,"var _filtros = setFilters; setFilters = function() { _filtros(); if (list_master.diaryType == 'car') { "+quita('_root.setFilters','f_id','police','bike','drift','monster','dragster')+""" if (_root.OnlyOneDress && list_master.FORCED_TAB > 3) list_master.FORCED_TAB = list_master.FORCED_TAB - 2;
+  if (_tl._fuente == undefined) { _tl._fuente = _tl._updateDataSource; _tl._updateDataSource = function() { if (this.diaryType == 'car') { this._dataProviderName = '_root.setCarList';
+   var L = _root.setCarList, F = _root.setCarFam, R = [], i = 0, k = 0, q = null, f = ''; if (L.length == 7 && F != undefined) {
+    for (k = 0; k < 7; k++) { q = []; for (i = 0; i < L[k].length; i++) if (k != 1 || _root.OnlyOneDress || F.charAt(L[k][i].l_index) == '-') q.push(L[k][i]); R.push(q); }
+    for (k = 0; k < 4; k++) { f = 'BDMG'.charAt(k); q = []; for (i = 0; i < L[0].length; i++) if (F.charAt(L[0][i].l_index) == f) q.push(L[0][i]); R.push(q); }
+    _root.setCarList = R; } }
+   this._fuente(); }; }"""),
+  p.cuadro('sprite242',1,"""var _filtros = setFilters; setFilters = function() { _filtros(); if (list_master.diaryType == 'car') { var _l = _root.setFilters, _q = [], _i = 0, _m = null;
+  for (_i = 0; _i < _l.length; _i++) if (_l[_i].f_id == 'bike') _m = _l[_i]; else if (_l[_i].f_id != 'police') { _q.push(_l[_i]); if (_l[_i].f_id == 'racing' && _m != null) _q.push(_m); }
+  _root.setFilters = _q; if (_root.OnlyOneDress && list_master.FORCED_TAB > 3) list_master.FORCED_TAB = list_master.FORCED_TAB - 2;
   _root.CurFilterNum = list_master.CURRENT_TAB; _root.CurFilterId = _root.setFilters[_root.CurFilterNum].f_id; _root.CurFilterName = _root.setFilters[_root.CurFilterNum].f_name; D_filters.txt.cart.txt.text = _root.CurFilterName;
-  if (!_root.OnlyOneDress) _root.NbFilter = _root.setFilters.length; } };""")),
+  if (!_root.OnlyOneDress) _root.NbFilter = _root.setFilters.length; } };"""),
+  # sin ninguno de Wild Run, el aviso normal (el suyo manda a jugar en la Cumbre, que aqui no esta); y sus datos, que son los de un coche de serie, en el recuadro de serie
+  p.cuadro('sprite71',1,EXOTICO+"var _vacia = onHandle_EmptyList; onHandle_EmptyList = function(a, b) { _vacia(a, b); if (_exotico(_root.CurFilterId)) msg.txt_empty.text = '$NoCar'; };"),
+  *(p.cuadro('sprite71',n,"if (_exotico(_root.CurFilterId)) msg.txt_empty.text = '$NoCar';") for n in(66,78)),
+  p.cuadro('sprite221',1,EXOTICO+"""function _deserie(f, a, b, c) { var d = _root.CurDress; if (_exotico(d)) { _root.CurDress = 'fullstock'; f(a, b, c); _root.CurDress = d; car.dress_ic.gotoAndStop(d); } else f(a, b, c); }
+  var _ve = setDetailVisibility, _pon = setDetails; setDetailVisibility = function(a, b, c) { _deserie(_ve, a, b, c); }; setDetails = function(a, b, c) { _deserie(_pon, a, b, c); };""")),
  'menus\\hudggmap':lambda p:p.cuadro('raiz',1,quita('_root.setFilters','f_id','cau','summit')+""" for (_i = 0; _i < _q.length; _i++) if (_q[_i].f_id == 'faction') _q[_i].f_name = '$FactionMissions'; _root.CurFilterId = _root.setFilters[_root.CurFilterNum].f_id; _root.CurFilterName = _root.setFilters[_root.CurFilterNum].f_name;
  var _filtro = openFilterTool; openFilterTool = function() { var n = _root.CurFilterNum; if (n > 1) _root.CurFilterNum = n + 2; _filtro(); _root.CurFilterNum = n; };"""),
  'menus\\hudprofilemenu':lambda p:p.cuadro('raiz',33,quita('setRootMenu','icn','community','summit','leagues','challenges','wall','leaderboards')+"""

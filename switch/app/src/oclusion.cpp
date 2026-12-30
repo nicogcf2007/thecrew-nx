@@ -30,6 +30,7 @@
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 
+#include "limpia.h"
 #include "thecrew_init.h"
 
 REXCVAR_DEFINE_BOOL(thecrew_oclusion, true, "The Crew", "La profundidad con la que se decide lo tapado va con la camara de su cuadro");
@@ -44,6 +45,7 @@ REXCVAR_DEFINE_BOOL(thecrew_oclusion_moviles, true, "The Crew", "Lo tapado: un c
 extern std::atomic<uint32_t> crew_interior_cuadro;
 #if defined(_WIN32)
 void crew_camara_vuelca(const uint8_t* datos, uint32_t cuadro);
+FILE* crew_apunte_piezas();  // moto.cpp
 #endif
 
 // Las escribe el motor: intercambios procesados, y cuadro (+1) de la profundidad que tiene ahora la memoria del juego
@@ -242,8 +244,14 @@ extern "C" REX_FUNC(sub_835D0838) {
   g_dentro.store(g.interior, std::memory_order_relaxed);
   g_ultima = cuadro;
   g_ranura[ranura] = cuadro;
+  crew_limpia_camara(g.datos);
 #if defined(_WIN32)
   crew_camara_vuelca(g.datos, cuadro);
+  if (FILE* f = crew_apunte_piezas()) {
+    std::fprintf(f, "%u,c,%x", uint32_t(rex::kernel::xboxkrnl::VdSwapCount()), c);
+    for (uint32_t i = 0; i < 24; ++i) std::fprintf(f, ",%.6f", Real(g.datos + 4 * i));
+    std::fputc(10, f);
+  }
 #endif
 }
 

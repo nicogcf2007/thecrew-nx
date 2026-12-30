@@ -27,6 +27,12 @@
 
 #ifdef CREW_DKGL
 #include <cstdlib>
+#if defined(_WIN32)
+#include <cstdio>
+#include <filesystem>
+#include <system_error>
+#include <vector>
+#endif
 #include "dkgl.h"
 #endif
 #include "fh1_ajustes_graficos.h"
@@ -50,9 +56,9 @@
 // the-crew-nx: the second of the game's day, written at each swap (fh1_dk_graphics.cpp); -1: not known.
 std::atomic<float> crew_hora_juego{-1.0f};
 REXCVAR_DEFINE_INT32(thecrew_color_pc, 100, "The Crew",
-                     "Color de la version de PC (Wild Run): sus tablas de contraste y saturacion por hora del dia, en "
-                     "las constantes que ya usa el juego (no cuesta GPU). En %: 0 = el de la Xbox 360")
-    .range(0, 150);
+                     "Color de la version de PC (Wild Run): su curva de tono y sus tablas de color por hora del dia y "
+                     "clima (no cuesta GPU). 0 = el de la Xbox 360")
+    .range(0, 100);
 REXCVAR_DEFINE_INT32(thecrew_color_pc_hora, -1, "The Crew",
                      "Pruebas: hora fija (0-24) para thecrew_color_pc; -1 = la del juego")
     .range(-1, 24);
@@ -1122,6 +1128,11 @@ uint32_t RenderDk::CalcularEncuadre(const PeticionDibujo& p, uint32_t vte, uint3
   const float centro_pixel = (r[gr::XE_GPU_REG_PA_SU_VTX_CNTL] & 0x1) ? 0.0f
                              : (g_.pase[0] & kClaveHud)               ? 0.5f / pase_escala_
                                                                       : 0.5f;
+  // The enlarged surroundings of the cars (EscalaDeClase): none, or their first texels stay undrawn, black ones that the
+  // paint's decoding makes infinite. Its clears, in screen space, already count the half pixel.
+  const uint64_t destino_reflejos = g_.pase[0] ? g_.pase[0] : g_.pase[4];
+  const bool reflejos_grandes = pase_escala_ > 1.0f && uint32_t(destino_reflejos & 0x3FFF) == kAnchoReflejos &&
+                                (uint32_t(destino_reflejos >> 24) & 0xFFF) != kBaseResplandor;
   viewport[4] = std::clamp(centro_z, 0.0f, 1.0f);
   viewport[5] = std::clamp(centro_z + escala_z, 0.0f, 1.0f);
   // Guest pixels; the pass is pase_escala_ times that.
@@ -1133,7 +1144,8 @@ uint32_t RenderDk::CalcularEncuadre(const PeticionDibujo& p, uint32_t vte, uint3
   }
   if (!renut.pantalla) {
     // SetViewport's rectangle back from its scale and offset.
-    viewport[0] = centro_x + centro_pixel - escala_x;
+    const float centro_pixel_vista = reflejos_grandes ? 0.0f : centro_pixel;
+    viewport[0] = centro_x + centro_pixel_vista - escala_x;
     // FH1-nx: Direct3D's clip space (+y up) as it is (the shaders are built without a y flip): the rectangle's top is
     // at the offset minus the scale and its height is twice the scale, negative for the usual negative YSCALE, which
     // the emission makes a positive height with clip-space y negated. With the height positive, deko3d (origin upper
@@ -1144,7 +1156,7 @@ uint32_t RenderDk::CalcularEncuadre(const PeticionDibujo& p, uint32_t vte, uint3
     // the PC as they are here unflipped) and its last pass turns the picture over; the flipped modes made the stages
     // look upright and the frame wrong. 1 (always), 2 (passes with depth) and 3 (D3D9 pixel centres) were those tries.
     const bool voltear = voltear_y == 1 || (voltear_y == 2 && g_.pase[4] != 0) || (voltear_y == 3 && centro_pixel != 0.0f);
-    viewport[1] = centro_y + centro_pixel + (voltear ? -escala_y : escala_y);
+    viewport[1] = centro_y + centro_pixel_vista + (voltear ? -escala_y : escala_y);
     viewport[2] = 2.0f * escala_x;
     viewport[3] = voltear ? 2.0f * escala_y : -2.0f * escala_y;
     renut.tamano[0] = viewport[2];
@@ -1647,6 +1659,21 @@ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
     // FH1-nx: the container's hash is the package's key (tools/fh1_shader_library.py).
     if (const fh1::deko::PaqueteGlsl::Entrada* e = paquete_.Buscar(entrada.shader->huella)) {
       info.glsl = paquete_.Glsl(*e);
+#if defined(_WIN32)
+      // Tests on the PC: a shader of its own in "parches" next to the game, instead of the package's
+      char suyo[64];
+      std::snprintf(suyo, sizeof(suyo), "parches/%s_%016llX.glsl", entrada.vertices ? "vs" : "ps",
+                    (unsigned long long)entrada.shader->huella);
+      if (FILE* x = std::fopen(suyo, "rb")) {
+        info.glsl.clear();
+        char trozo[4096];
+        for (size_t n; (n = std::fread(trozo, 1, sizeof(trozo), x)) > 0;) {
+          info.glsl.append(trozo, n);
+        }
+        std::fclose(x);
+        REXLOG_INFO("[deko3d] {}", suyo);
+      }
+#endif
     }
     if (info.glsl.empty() || !fh1::deko::LeerUso(info.glsl, info.uso)) {
       REXLOG_ERROR("[deko3d] {} {:016X}: no GLSL in the package", entrada.vertices ? "VS" : "PS",
@@ -1780,12 +1807,64 @@ static inline size_t AnadirBooleanos(std::span<const uint16_t> booleanos, const 
   return n;
 }
 
+#if defined(_WIN32)
+// Tests on the PC: when "parches/recarga" changes, the pixel shaders in "parches" are read again (their constants and
+// textures must be the same as before)
+void RenderDk::RecargarParche(const EntradaShader& entrada, InfoShader& info) {
+  static uint64_t visto = ~0ull;
+  static uint32_t version = 0;
+  static std::filesystem::file_time_type fecha{};
+  static uint32_t primero = 0;
+  if (visto != fotograma_) {
+    visto = fotograma_;
+    std::error_code error;
+    const auto ahora = std::filesystem::last_write_time("parches/recarga", error);
+    if (!error && ahora != fecha) {
+      fecha = ahora;
+      ++version;
+      ++generacion_shaders_;
+      lista_fotograma_ = uint64_t(fotograma_) + 3;
+      for (auto& v : ultima_busqueda_) {
+        for (auto& u : v) {
+          u.resultado = nullptr;
+        }
+      }
+    }
+  }
+  if (info.recarga == version || entrada.vertices) {
+    return;
+  }
+  if (version > 1) {
+    // Los que se piden tras cada recarga, en el orden del cuadro.
+    if (FILE* lista = std::fopen("parches/usados.txt", primero != version ? "w" : "a")) {
+      primero = version;
+      std::fprintf(lista, "%u %llu %016llX\n", version, (unsigned long long)fotograma_, (unsigned long long)entrada.shader->huella);
+      std::fclose(lista);
+    }
+  }
+  char suyo[64];
+  std::snprintf(suyo, sizeof(suyo), "parches/ps_%016llX.glsl", (unsigned long long)entrada.shader->huella);
+  if (FILE* x = std::fopen(suyo, "rb")) {
+    info.glsl.clear();
+    char trozo[4096];
+    for (size_t n; (n = std::fread(trozo, 1, sizeof(trozo), x)) > 0;) {
+      info.glsl.append(trozo, n);
+    }
+    std::fclose(x);
+  }
+  info.recarga = version;
+}
+#endif
+
 // The same shader, constants and inputs' key as the previous call of its kind (a vertex or a pixel shader, specialised or
 // generic): the answer is the last one (it was 4.8 % of the recorder's samples with InfoDe's 2.2 %: draws of one material
 // repeat them). Only a shader that was found is kept; the DkShaders never move or go (cargados_ is never erased).
 const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, const InfoShader& info,
                                    std::span<const fh1::deko::ConstanteEspecializacion> valores,
                                    const EntradaVerticesDk* entrada_vs, bool especulativa) {
+#if defined(_WIN32)
+  RecargarParche(entrada, const_cast<InfoShader&>(info));
+#endif
   const uint32_t via = uint32_t((uint64_t(uintptr_t(&entrada)) * 0x9E3779B97F4A7C15ull) >> 58);
   UltimaBusquedaShader& u = ultima_busqueda_[(entrada.vertices ? 0 : 2) + (especulativa ? 1 : 0)][via];
   const uint64_t clave_entradas = entrada_vs ? entrada_vs->clave_entradas : 0;
@@ -1815,8 +1894,14 @@ const DkShader* RenderDk::ShaderDeLento(const EntradaShader& entrada, const Info
   // fh1_dk_tabla_entradas = false by the inputs it rebuilds in its text.
   const bool fijas = !hot_.tabla_entradas && entrada.vertices && entrada_vs && entrada_vs->clave_entradas;
   // The variant of these values (fh1_dk_variante.h): memoised by the draw's whole list of values.
+#if defined(_WIN32)
+  const uint64_t variante =
+      memo_variantes_.Variante(&entrada, info.declaradas, valores, fijas ? entrada_vs->clave_entradas : 0) ^
+      (entrada.vertices ? 0 : uint64_t(info.recarga) * 0x9E3779B97F4A7C15ull);
+#else
   const uint64_t variante =
       memo_variantes_.Variante(&entrada, info.declaradas, valores, fijas ? entrada_vs->clave_entradas : 0);
+#endif
   const ClaveCargado clave{&entrada, variante};
   const uint64_t hash_cargado = Mezclar64(uint64_t(uintptr_t(&entrada)) ^ variante);
   if (const std::unique_ptr<DkShader>* c = cache_cargados_.Buscar(clave, hash_cargado)) {
@@ -2253,42 +2338,108 @@ void RenderDk::RefrescarCalientes() {
   if (frescas_out) *frescas_out = todas_frescas;
 }
 
-// The PC's colour grading in the tone mapping's constants, over what the game wrote there. The registers keep what is
-// left in them until the game writes them again, so its values are kept to start from them every time.
+// The PC's tone mapping (fh1_color_pc.h): c70 to c72 of its draw, that the console's shaders do not use there. Other
+// shaders do, and the registers keep what is left in them, so the next draw gives them their values back.
 void RenderDk::PonerColorPc(uint32_t* constantes) {
-  constexpr uint32_t kPalabras[4] = {68 * 4, 68 * 4 + 1, 68 * 4 + 2, 69 * 4};
-  std::array<float, 4> ahora;
-  for (uint32_t i = 0; i < 4; ++i) {
-    ahora[i] = std::bit_cast<float>(constantes[kPalabras[i]]);
-  }
-  if (ahora != color_pc_puesto_) {
-    color_pc_juego_ = ahora;
-  }
   const int32_t fija = REXCVAR_GET(thecrew_color_pc_hora);
   const float hora = fija >= 0 ? float(fija) * 3600.0f : crew_hora_juego.load(std::memory_order_relaxed);
-  const float parte = hora < 0.0f ? 0.0f : float(REXCVAR_GET(thecrew_color_pc)) / 100.0f;
-  const fh1::deko::ColorPc pc = fh1::deko::ColorPcA(hora, crew_lluvia_nube.load(std::memory_order_relaxed));
-  const float meta[4] = {pc.cubo, pc.cuadrado, pc.lineal, pc.saturacion};
-  std::array<float, 4> nuevo;
-  for (uint32_t i = 0; i < 4; ++i) {
-    nuevo[i] = color_pc_juego_[i] + (meta[i] - color_pc_juego_[i]) * parte;
+  std::array<float, 12> pc = fh1::deko::ColorPcA(hora, crew_lluvia_nube.load(std::memory_order_relaxed));
+  if (hora < 0.0f || !REXCVAR_GET(thecrew_color_pc)) {
+    pc[7] = 0.0f;
+    pc[11] = 1.0f;
   }
-  color_pc_puesto_ = nuevo;
-  if (const uint32_t h = uint32_t(std::max(hora, 0.0f)) / 3600u; h != color_pc_anotado_) {
-    color_pc_anotado_ = h;
-    REXLOG_INFO("[deko3d] PC colour at {:.0f} s: the game's {:.3f} {:.3f} {:.3f}, saturation {:.3f} -> {:.3f} {:.3f} "
-                "{:.3f}, saturation {:.3f}",
-                hora, color_pc_juego_[0], color_pc_juego_[1], color_pc_juego_[2], color_pc_juego_[3], nuevo[0],
-                nuevo[1], nuevo[2], nuevo[3]);
+  pc[7] *= Exposicion();
+  for (uint32_t i = 0; i < 12; ++i) {
+    color_pc_juego_[i] = constantes[kColorPcPalabra + i];
+    constantes[kColorPcPalabra + i] = color_pc_puesto_[i] = std::bit_cast<uint32_t>(pc[i]);
   }
-  if (nuevo == ahora) {
+  color_pc_prestado_ = true;
+  constantes_pendientes_[4 + (70 >> 6)] |= uint64_t(7) << (70 & 63);
+}
+
+void RenderDk::DevolverColorPc(uint32_t* constantes) {
+  for (uint32_t i = 0; i < 12; ++i) {
+    if (constantes[kColorPcPalabra + i] == color_pc_puesto_[i]) {
+      constantes[kColorPcPalabra + i] = color_pc_juego_[i];
+    }
+  }
+  color_pc_prestado_ = false;
+  constantes_pendientes_[4 + (70 >> 6)] |= uint64_t(7) << (70 & 63);
+}
+
+#if defined(_WIN32)
+// Tests on the PC: "ajuste.txt" next to the game, read again when it changes. Each line, a pixel shader's hash (or 0, all of them), a constant and
+// its four values ("-" leaves the game's): 8650DE032199C914 68 -1.2 1.6 0.8 -
+void RenderDk::AjustarPruebas(uint32_t* constantes, uint64_t huella) {
+  struct Regla {
+    uint64_t huella;
+    uint32_t registro;
+    float v[4];
+    bool pone[4];
+  };
+  struct Guardada {
+    uint32_t palabra, juego, puesta;
+  };
+  static std::vector<Regla> reglas;
+  static std::vector<Guardada> guardadas;
+  static uint64_t visto = ~0ull;
+  static std::filesystem::file_time_type fecha{};
+  static uint32_t primero = 0;
+  if (visto != fotograma_) {
+    visto = fotograma_;
+    std::error_code error;
+    const auto ahora = std::filesystem::last_write_time("ajuste.txt", error);
+    if (error) {
+      reglas.clear();
+      fecha = {};
+    } else if (ahora != fecha) {
+      fecha = ahora;
+      reglas.clear();
+      if (FILE* x = std::fopen("ajuste.txt", "rb")) {
+        char que[32], v[4][32];
+        unsigned reg = 0;
+        while (std::fscanf(x, "%31s %u %31s %31s %31s %31s", que, &reg, v[0], v[1], v[2], v[3]) == 6) {
+          Regla q = {std::strtoull(que, nullptr, 16), reg & 255u, {}, {}};
+          for (int i = 0; i < 4; ++i) {
+            q.pone[i] = std::strcmp(v[i], "-") != 0;
+            q.v[i] = q.pone[i] ? std::strtof(v[i], nullptr) : 0.0f;
+          }
+          reglas.push_back(q);
+        }
+        std::fclose(x);
+      }
+      REXLOG_INFO("[deko3d] ajuste.txt: {} reglas", reglas.size());
+    }
+  }
+  const auto pon = [&](uint32_t palabra, uint32_t valor) {
+    if (constantes[palabra] != valor) {
+      constantes[palabra] = valor;
+      constantes_pendientes_[4 + (palabra >> 8)] |= uint64_t(1) << ((palabra >> 2) & 63);
+    }
+  };
+  for (size_t i = guardadas.size(); i-- > 0;) {
+    if (constantes[guardadas[i].palabra] == guardadas[i].puesta) {
+      pon(guardadas[i].palabra, guardadas[i].juego);
+    }
+  }
+  guardadas.clear();
+  if (!huella) {
     return;
   }
-  for (uint32_t i = 0; i < 4; ++i) {
-    constantes[kPalabras[i]] = std::bit_cast<uint32_t>(nuevo[i]);
+  for (const Regla& q : reglas) {
+    if (q.huella && q.huella != huella) {
+      continue;
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (q.pone[i]) {
+        const uint32_t palabra = q.registro * 4 + i, valor = std::bit_cast<uint32_t>(q.v[i]);
+        guardadas.push_back({palabra, constantes[palabra], valor});
+        pon(palabra, valor);
+      }
+    }
   }
-  constantes_pendientes_[4 + (68 >> 6)] |= uint64_t(3) << (68 & 63);  // c68 and c69, for the upload by differences
 }
+#endif
 
 // ---- The draw
 
@@ -2757,7 +2908,15 @@ void RenderDk::PonerColorPc(uint32_t* constantes) {
     }
     // Dynamic resolution: the screen-sized targets are escala_dr_ of the guest's size (EscalaDeClase, the one made them),
     // so the pass draws at that scale: viewport, scissor and the shaders' resolution-scale constant.
-    escala_muestras *= EscalaDeClase(pitch, muestras_pase);
+    const float escala_clase = EscalaDeClase(pitch, muestras_pase, claves[0] ? uint32_t(claves[0] >> 24) & 0xFFF : 0);
+    escala_muestras *= escala_clase;
+#ifdef _WIN32
+    if (uint64_t(fotograma_) == lista_fotograma_) {
+      REXLOG_INFO("[lista] pass pitch {} colour {:X} {:X} depth {:X} samples {} scissor {:08X} {:08X} viewport {:.0f} {:.0f} kind {}", pitch, claves[0], claves[1],
+                  claves[4], muestras_pase, r[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL], r[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR],
+                  Flotante(r[gr::XE_GPU_REG_PA_CL_VPORT_XSCALE]), Flotante(r[gr::XE_GPU_REG_PA_CL_VPORT_YSCALE]), tipo);
+    }
+#endif
     destino_sombras = pitch >= 1600 && claves[4] && !claves[0] && !claves[1] && !claves[2] && !claves[3];
     if (tipo != 8) {
       rt_cache_ps_salidas_ = ps_salidas_color;
@@ -3120,6 +3279,25 @@ void RenderDk::PonerColorPc(uint32_t* constantes) {
     encuadre_generacion_ = p.generacion_encuadre;
     encuadre_pase_serie_ = g_.pase_serie;
   }
+#ifdef _WIN32
+  if (uint64_t(fotograma_) == lista_fotograma_ && pitch == kAnchoReflejos) {
+    const uint32_t* v0 = r + 0x4800;
+    std::string vertices;
+    for (uint32_t i = 0; i < 1 && (v0[0] & 0x3) == 3; ++i) {
+      if (const uint8_t* m = memoria_->TranslatePhysical(v0[0] & 0x1FFFFFFC)) {
+        for (uint32_t k = 0; k < 16; ++k) {
+          const uint32_t w = uint32_t(m[k * 4]) << 24 | uint32_t(m[k * 4 + 1]) << 16 | uint32_t(m[k * 4 + 2]) << 8 | m[k * 4 + 3];
+          vertices += fmt::format(" {:.4f}", Flotante(w));
+        }
+      }
+    }
+    REXLOG_INFO("[lista] draw ps {:016X} vs {:016X} kind {} count {} depth {:X} vte {:X} -> viewport {} {} {}x{} scissor {} {} {}x{} screen {} scale {} {} offset {} {} control {:X} f0{}",
+                ps ? ps->shader->huella : 0, p.vs->shader->huella, tipo, cuenta, claves[4], vte, encuadre_viewport_[0], encuadre_viewport_[1], encuadre_viewport_[2],
+                encuadre_viewport_[3], encuadre_tijera_.x, encuadre_tijera_.y, encuadre_tijera_.width, encuadre_tijera_.height, encuadre_renut_.pantalla,
+                encuadre_renut_.escala[0], encuadre_renut_.escala[1], encuadre_renut_.desplazamiento[0], encuadre_renut_.desplazamiento[1],
+                r[gr::XE_GPU_REG_RB_DEPTHCONTROL], vertices);
+  }
+#endif
   if (encuadre_vacio_) {
     return true;  // empty viewport or scissor
   }
@@ -4358,10 +4536,21 @@ void RenderDk::PonerColorPc(uint32_t* constantes) {
       p.constantes_sucias[i] = 0;
     }
   }
+#if defined(_WIN32)
+  AjustarPruebas(const_cast<uint32_t*>(r) + kRegConstantesPs, 0);
+#endif
+  if (color_pc_prestado_) {
+    DevolverColorPc(const_cast<uint32_t*>(r) + kRegConstantesPs);
+  }
   if (ps && fh1::deko::EsTonoDelJuego(huella_ps)) {
     PonerColorPc(const_cast<uint32_t*>(r) + kRegConstantesPs);
     lluvia_tono_ = true;
+  } else if (ps && huella_ps == fh1::deko::kSombreadorHalo) {
+    PonerColorPc(const_cast<uint32_t*>(r) + kRegConstantesPs);
   }
+#if defined(_WIN32)
+  AjustarPruebas(const_cast<uint32_t*>(r) + kRegConstantesPs, ps ? huella_ps : 0);
+#endif
   auto sobreponer_literales_cpu = [](uint8_t* cpu, uint32_t* sombra, uint32_t base_reg,
                                      const EntradaShader* shader, std::array<uint64_t, 4>* lit_mask,
                                      uint32_t max_bytes) {

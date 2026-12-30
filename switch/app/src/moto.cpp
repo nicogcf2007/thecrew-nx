@@ -6,12 +6,19 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <iterator>
+#include <mutex>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #include <rex/cvar.h>
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 
+#include "limpia.h"
 #include "moto.h"
 #include "thecrew_init.h"
 
@@ -30,43 +37,55 @@ constexpr uint32_t kPrimera = 0x7E10000, kRuedas = 0x50, kPiezas = 0xE0;
 enum { kBastidor, kFaro, kGuardabarros, kPiloto, kBasculante, kDeposito, kRetrovisores, kManillar, kHorquilla, kMotor, kAsiento, kDiscoD, kDiscoT, kCuantas, kSinMalla = kCuantas };
 struct Medidas {
   double lanzamiento;  // de la direccion, en radianes
-  V3 buje;             // el centro de la rueda de delante
-  double radio;        // de las ruedas
+  V3 buje, trasero;    // el centro de la rueda de delante y el de la de detras
+  V3 pivote;           // de donde cuelga el basculante
+  double radio[2];     // de las ruedas
   bool fija;           // el faro y los retrovisores van en el carenado y no giran con el manillar
   uint32_t lleva;      // la pieza en la que va el tablero digital
   V3 tablero;          // y donde
 };
 constexpr Medidas kMotos[] = {  // lo imprime pc_moto.py
-    {0.419, {0, 0.755, 0.109}, 0.312, false, kFaro, {0, 0.509, 0.823}},
-    {0.436, {0, 0.725, 0.109}, 0.315, true, kFaro, {0.059, 0.542, 0.784}},
-    {0.448, {0, 0.741, 0.138}, 0.332, false, kManillar, {0, 0.361, 0.991}},
-    {0.506, {0, 0.781, 0.114}, 0.304, false, kManillar, {0, 0.319, 0.733}},
-    {0.416, {0, 0.723, 0.109}, 0.310, true, kBastidor, {0.032, 0.579, 0.772}},
-    {0.487, {0, 0.790, 0.105}, 0.315, false, kManillar, {0, 0.314, 0.857}},
-    {0.437, {0, 0.745, 0.103}, 0.305, false, kManillar, {0.041, 0.423, 0.894}},
-    {0.422, {0, 0.759, 0.138}, 0.321, false, kFaro, {0.018, 0.497, 0.964}},
-    {0.419, {0, 0.721, 0.105}, 0.309, true, kFaro, {0, 0.635, 0.715}},
-    {0.502, {0, 0.762, 0.141}, 0.332, false, kCuantas, {}},
-    {0.413, {0, 0.718, 0.105}, 0.305, false, kFaro, {0, 0.386, 0.821}},
-    {0.403, {0, 0.716, 0.122}, 0.320, true, kBastidor, {0, 0.59, 0.804}},
-    {0.506, {0, 0.866, 0.130}, 0.323, false, kBastidor, {0, 0.184, 0.792}},
-    {0.456, {0, 0.751, 0.105}, 0.303, false, kFaro, {0, 0.419, 0.928}},
-    {0.493, {0, 0.715, 0.109}, 0.315, true, kCuantas, {}},
-    {0.416, {0, 0.723, 0.109}, 0.310, true, kBastidor, {0.032, 0.579, 0.772}},
+    {0.419, {0, 0.755, 0.109}, {0, -0.755, 0.128}, {0, -0.208, 0.207}, {0.303, 0.320}, false, kFaro, {0, 0.509, 0.823}},
+    {0.436, {0, 0.725, 0.110}, {0, -0.725, 0.135}, {0, -0.151, 0.230}, {0.303, 0.329}, true, kFaro, {0.059, 0.542, 0.784}},
+    {0.448, {0, 0.741, 0.138}, {0, -0.741, 0.138}, {0, -0.161, 0.276}, {0.330, 0.333}, false, kManillar, {0, 0.361, 0.991}},
+    {0.506, {0, 0.781, 0.114}, {0, -0.781, 0.107}, {0, -0.296, 0.129}, {0.301, 0.307}, false, kManillar, {0, 0.319, 0.733}},
+    {0.416, {0, 0.723, 0.109}, {0, -0.723, 0.125}, {0, -0.129, 0.238}, {0.303, 0.318}, true, kBastidor, {0.032, 0.579, 0.772}},
+    {0.487, {0, 0.790, 0.105}, {0, -0.790, 0.138}, {0, -0.168, 0.206}, {0.303, 0.326}, false, kManillar, {0, 0.314, 0.857}},
+    {0.437, {0, 0.745, 0.103}, {0, -0.745, 0.119}, {0, -0.150, 0.185}, {0.300, 0.309}, false, kManillar, {0.041, 0.423, 0.894}},
+    {0.422, {0, 0.759, 0.138}, {0, -0.759, 0.118}, {0, -0.161, 0.259}, {0.331, 0.312}, false, kFaro, {0.018, 0.497, 0.964}},
+    {0.419, {0, 0.721, 0.105}, {0, -0.721, 0.126}, {0, -0.183, 0.189}, {0.294, 0.324}, true, kFaro, {0, 0.635, 0.715}},
+    {0.502, {0, 0.762, 0.140}, {0, -0.762, 0.135}, {0, -0.191, 0.284}, {0.330, 0.333}, false, kCuantas, {}},
+    {0.413, {0, 0.718, 0.105}, {0, -0.718, 0.119}, {0, -0.148, 0.213}, {0.300, 0.311}, false, kFaro, {0, 0.386, 0.821}},
+    {0.403, {0, 0.716, 0.121}, {0, -0.716, 0.131}, {0, -0.149, 0.236}, {0.306, 0.333}, true, kBastidor, {0, 0.59, 0.804}},
+    {0.506, {0, 0.866, 0.130}, {0, -0.866, 0.130}, {0, -0.372, 0.132}, {0.311, 0.335}, false, kBastidor, {0, 0.184, 0.792}},
+    {0.456, {0, 0.751, 0.106}, {0, -0.751, 0.115}, {0, -0.199, 0.216}, {0.291, 0.317}, false, kFaro, {0, 0.419, 0.928}},
+    {0.493, {0, 0.715, 0.109}, {0, -0.715, 0.135}, {0, -0.207, 0.185}, {0.298, 0.333}, true, kCuantas, {}},
+    {0.416, {0, 0.723, 0.109}, {0, -0.723, 0.125}, {0, -0.129, 0.238}, {0.303, 0.318}, true, kBastidor, {0.032, 0.579, 0.772}},
 };
-constexpr double kSuelo = .215;                     // el suelo por debajo del centro
-constexpr double kCubo = .18;                       // el juego pone las ruedas a 18 cm del centro y su malla va corrida otro tanto
-constexpr double kGiroMaximo = .15;                 // lo que gira el manillar como mucho (las manos del piloto no se mueven)
+constexpr double kCubo = .18;                       // el juego pone las ruedas a 18 cm del centro
+constexpr double kGiroMaximo = .15;                 // lo que gira el manillar como mucho; derrapando, el doble
+constexpr double kRedonda = .075;                   // el redondeo de la goma
+constexpr double kRecorre = .35, kRecorrido = .025; // cuanto de la suspension del juego se ve, y como mucho (m)
 constexpr double kInclinacion = .8, kTarda = .2;    // como mucho, en radianes; y lo que tarda, en segundos
 
 struct Moto {
-  V3 sitio, derecha{1, 0, 0}, delante{0, 1, 0}, arriba{0, 0, 1};
-  V3 frente{0, 1, 0};                               // como delante, pero segun las ruedas
-  V3 puesta{0, 0, 1};                               // hacia arriba, ya inclinada
-  double inclina = 0, gira = 0, levanta = 0;        // hacia la izquierda y con el morro arriba, en radianes
+  V3 sitio, derecha{1, 0, 0}, delante{0, 1, 0}, arriba{0, 0, 1};  // donde la pone el juego
+  V3 guia[3]{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};      // lo mismo; si las ruedas llegan antes que el bastidor, girado con ellas
+  V3 puesta[2]{{0, 1, 0}, {0, 0, 1}};               // delante y arriba, ya dibujada
+  moto::Dibujo dibujo;
+  double gira = 0;                                  // el manillar, en radianes
   double rapidez = 0;                               // m/s
   std::chrono::steady_clock::time_point cuando{};
+  // el cuadro que se esta dibujando: que ha llegado ya (las ruedas, los bits 0 a 7; el bastidor, el 8), y donde
+  uint32_t vistas = 0;
+  std::chrono::steady_clock::time_point ultima{};
+  V3 ruedas[8];
+  double mide[2]{}, hunde[2]{};                     // lo que ha subido cada rueda respecto a su sitio en la moto: en este cuadro y en el anterior, que es con lo que se dibuja
+  V3 bujes[2];                                      // donde se dibujan en la moto: delante y detras
+  double basculante = 0;                            // y lo que gira el basculante
 } g_motos[std::size(kMotos)];
+std::mutex g_cierra;
+moto::Dibujo g_dibujo;
 
 bool Direccion(uint32_t pieza, bool fija) {
   return pieza == kGuardabarros || pieza == kDiscoD || pieza == kHorquilla || pieza == kManillar || (!fija && (pieza == kFaro || pieza == kRetrovisores));
@@ -95,29 +114,93 @@ bool Interior() {
   return dentro && uint32_t(rex::kernel::xboxkrnl::VdSwapCount()) + 1 - dentro <= 3;
 }
 
-// Lo que se inclina lo dice la conduccion (manejo.cpp); sin ella (una moto parada en un taller), lo que pide la curva que hace
+// Las ruedas suben y bajan con la suspension del coche, y la horquilla y el basculante de la moto no iban con ellas. Ahora las ruedas se dibujan en su sitio de la
+// moto y es el bastidor el que se coloca (alto y cabeceo) para que queden donde el juego las tiene; de lo que se mueve la suspension se ve una parte
+void Suspende(Moto& moto, const Medidas& medidas) {
+  double v[2];
+  for (int k = 0; k < 2; ++k) moto.hunde[k] = moto.mide[k], v[k] = std::clamp(moto.hunde[k] * kRecorre, -kRecorrido, kRecorrido);
+  moto.basculante = -v[1] / std::max(medidas.pivote.y - medidas.trasero.y, .3);
+  moto.bujes[0] = medidas.buje + V3{0, -std::tan(medidas.lanzamiento), 1} * v[0];
+  moto.bujes[1] = medidas.pivote + Gira(medidas.trasero - medidas.pivote, {1, 0, 0}, moto.basculante);
+  const double a = medidas.buje.z + moto.hunde[0] - moto.bujes[0].z, b = medidas.trasero.z + moto.hunde[1] - moto.bujes[1].z;
+  moto::Dibujo& d = moto.dibujo;
+  d.cabeceo = std::atan2(a - b, medidas.buje.y - medidas.trasero.y), d.alto = (a + b) / 2;
+  d.delantera = d.Nivela(moto.bujes[0]), d.trasera = d.Nivela(moto.bujes[1]);
+  d.linea = (d.delantera.z - medidas.radio[0] + d.trasera.z - medidas.radio[1]) / 2 + kRedonda;
+}
+
+// Al llegar una rueda o el bastidor. Lo que se inclina lo dice la conduccion (manejo.cpp), y se lee una vez por cuadro: si entre la goma y la llanta cambiaba lo
+// levantada que va la moto, se separaban. Un cuadro nuevo empieza al volver a llegar una pieza o tras un hueco
+void Cuadro(Moto& moto, const Medidas& medidas, uint32_t pieza) {
+  const auto ahora = std::chrono::steady_clock::now();
+  if (moto.vistas >> pieza & 1 || ahora - moto.ultima > std::chrono::milliseconds(8)) {
+    moto.vistas = 0;
+    const moto::Marcha m = moto::LeeMarcha();
+    if (m.cuando && moto::Ahora() - m.cuando < 300) {
+      const double k = REXCVAR_GET(thecrew_moto_inclina), tope = kGiroMaximo * (1 + std::min(std::abs(m.deriva) / .25, 1.));
+      moto.dibujo.inclina = m.inclina * k, moto.dibujo.levanta = m.levanta * k, moto.gira = std::clamp(m.direccion, -tope, tope);
+    }
+    Suspende(moto, medidas);
+  }
+  moto.vistas |= 1u << pieza, moto.ultima = ahora;
+}
+void MideRuedas(Moto& moto, const Medidas& medidas) {
+  if (!(moto.vistas >> 8 & 1)) return;
+  for (int k = 0; k < 2; ++k) {
+    double z = 0;
+    int n = 0;
+    for (int i : {2 * k, 2 * k + 4})  // la llanta y la goma, a los dos lados
+      if ((moto.vistas >> i & 3) == 3) z += (moto.ruedas[i] + moto.ruedas[i + 1] - moto.sitio * 2).por(moto.arriba) / 2, ++n;
+    if (n) moto.mide[k] = std::clamp(z / n - (k ? medidas.trasero : medidas.buje).z, -.15, .15);
+  }
+}
+
+// Al llegar el bastidor. Sin la conduccion (una moto parada en un taller), se inclina lo que pide la curva que hace
 void Mide(Moto& moto, const V3& p, const V3& derecha, const V3& delante, const V3& arriba) {
   const auto ahora = std::chrono::steady_clock::now();
   const double dt = std::chrono::duration<double>(ahora - moto.cuando).count();
   const V3 paso = p - moto.sitio;
-  if (dt < .002) return;
   const moto::Marcha m = moto::LeeMarcha();
-  const double k = REXCVAR_GET(thecrew_moto_inclina);
-  if (m.cuando && moto::Ahora() - m.cuando < 300) {
-    moto.inclina = m.inclina * k, moto.levanta = m.levanta * k;
-    moto.gira = std::clamp(m.direccion, -kGiroMaximo, kGiroMaximo);
-  } else if (dt > .7 || paso.largo() > 90 * dt + 2) {
-    moto.inclina = moto.levanta = moto.gira = 0;
-  } else if (paso.largo() > 0) {  // sin moverse nada: el juego esta en pausa
-    const double v = paso.por(delante) / dt, giro = moto.delante.cruz(delante).z / dt;
-    const double pide = std::clamp(std::atan(v * giro / 9.81) * k, -kInclinacion, kInclinacion);
-    moto.inclina += (pide - moto.inclina) * (1 - std::exp(-dt / kTarda)), moto.levanta = moto.gira = 0;
+  if (dt >= .002) {
+    if (m.cuando && moto::Ahora() - m.cuando < 300) {
+    } else if (dt > .7 || paso.largo() > 90 * dt + 2) {
+      moto.dibujo.inclina = moto.dibujo.levanta = moto.gira = 0;
+    } else if (paso.largo() > 0) {  // sin moverse nada: el juego esta en pausa
+      const double v = paso.por(delante) / dt, giro = moto.delante.cruz(delante).z / dt;
+      const double pide = std::clamp(std::atan(v * giro / 9.81) * REXCVAR_GET(thecrew_moto_inclina), -kInclinacion, kInclinacion);
+      moto.dibujo.inclina += (pide - moto.dibujo.inclina) * (1 - std::exp(-dt / kTarda)), moto.dibujo.levanta = moto.gira = 0;
+    }
+    if (REXCVAR_GET(thecrew_moto_notas))
+      REXLOG_INFO("[moto] cuadro {} {} dt {:.3f} paso {:.3f} inclinada {:.2f}, levantada {:.2f}, manillar {:.2f}, suspension {:.3f} {:.3f}, corregida {:.3f} rad y {:.3f} m", uint32_t(rex::kernel::xboxkrnl::VdSwapCount()),
+                  int(&moto - g_motos), dt, paso.largo(), moto.dibujo.inclina, moto.dibujo.levanta, moto.gira, moto.hunde[0], moto.hunde[1], moto.dibujo.cabeceo, moto.dibujo.alto);
+    moto.rapidez = dt < .7 ? std::min(paso.largo() / dt, 120.) : 0, moto.cuando = ahora;
   }
-  if (REXCVAR_GET(thecrew_moto_notas)) REXLOG_INFO("[moto] cuadro {} {} dt {:.3f} paso {:.3f} inclinada {:.2f}, levantada {:.2f}, manillar {:.2f}", uint32_t(rex::kernel::xboxkrnl::VdSwapCount()), int(&moto - g_motos), dt, paso.largo(), moto.inclina, moto.levanta, moto.gira);
-  moto.rapidez = dt < .7 ? std::min(paso.largo() / dt, 120.) : 0;
-  moto.sitio = p, moto.derecha = derecha, moto.delante = moto.frente = delante, moto.arriba = arriba, moto.cuando = ahora;
+  moto.sitio = p, moto.derecha = moto.guia[0] = derecha, moto.delante = moto.guia[1] = delante, moto.arriba = moto.guia[2] = arriba;
 }
+#if defined(_WIN32)
+// Pruebas: con un archivo "piezas.on" junto al juego, donde llega y donde se dibuja cada pieza queda en "piezas.csv"
+FILE* Apunte() {
+  static std::mutex m;
+  std::lock_guard<std::mutex> l(m);
+  static FILE* f = nullptr;
+  static uint32_t n = 0;
+  if (n++ % 256 == 0) {
+    const bool pide = GetFileAttributesA("piezas.on") != INVALID_FILE_ATTRIBUTES;
+    if (pide && !f) f = std::fopen("piezas.csv", "w");
+    if (!pide && f) std::fclose(f), f = nullptr;
+  }
+  return f;
+}
+#endif
 }  // namespace
+#if defined(_WIN32)
+FILE* crew_apunte_piezas() { return Apunte(); }
+#endif
+
+moto::Dibujo moto::LeeDibujo() {
+  std::lock_guard<std::mutex> l(g_cierra);
+  return g_dibujo;
+}
 
 // Coloca(pieza, giro, sitio): +0x14 la ficha de la pieza; r4, derecha, delante, arriba y sitio (cuatro reales cada uno); r5, el sitio en parte entera y resto
 extern "C" REX_FUNC(__cuerpo__sub_827F1980);
@@ -125,29 +208,25 @@ extern "C" REX_FUNC(__imp__sub_827F1980) {
   uint32_t ficha = REX_LOAD_U32(ctx.r3.u32 + 0x14) - kPrimera, cual = ficha >> 8;
   bool tablero = false;
   if (cual >= std::size(kMotos)) [[likely]] {
+#if defined(_WIN32)
+    if (FILE* f = Apunte()) {
+      std::fprintf(f, "%u,%x,%x", uint32_t(rex::kernel::xboxkrnl::VdSwapCount()), ficha + kPrimera, ctx.r3.u32);
+      for (uint32_t i = 0; i < 8; ++i) std::fprintf(f, ",%.5f", std::bit_cast<float>(REX_LOAD_U32(ctx.r5.u32 + 4 * i)));
+      for (uint32_t i = 0; i < 16; ++i) std::fprintf(f, ",%.6f", std::bit_cast<float>(REX_LOAD_U32(ctx.r4.u32 + 4 * i)));
+      std::fputc(10, f);
+    }
+#endif
+    crew_limpia_mira(ficha + kPrimera, base + ctx.r4.u32, base + ctx.r5.u32);
     if (ficha + kPrimera - kTableros >= 0x20000 || !EsTablero(ficha + kPrimera)) [[likely]] return __cuerpo__sub_827F1980(ctx, base);
     auto real = [&](uint32_t d) { return double(std::bit_cast<float>(REX_LOAD_U32(ctx.r5.u32 + d))); };
     cual = DeQuien(real(0) + real(16), real(4) + real(20));
     if (cual >= std::size(kMotos)) return __cuerpo__sub_827F1980(ctx, base);
     tablero = true, ficha = kPiezas + kMotos[cual].lleva;
   }
-  const uint32_t pieza = (ficha & 0xFF) - kPiezas;
-  const bool rueda = (ficha & 0xFF) - kRuedas < 8u;
-  if (pieza == kSinMalla) {
-    // la pieza del piloto no se mueve: se mueven sus huesos
-    const Moto& m = g_motos[cual];
-    const double l = kMotos[cual].lanzamiento;
-    moto::Colocada c{m.sitio, kMotos[cual].buje, {0, -std::sin(l), std::cos(l)}, m.inclina, m.levanta, m.gira, kSuelo};
-    V3 z;
-    double* const e[] = {&z.x, &z.y, &z.z};
-    for (uint32_t i = 0; i < 3; ++i) *e[i] = std::bit_cast<float>(REX_LOAD_U32(ctx.r4.u32 + 32 + 4 * i));
-    c.inclinada = z.por(m.arriba) < z.por(m.puesta), c.dentro = Interior();
-    moto::MueveAlPiloto(ctx, base, ctx.r3.u32, cual, c);
-    return __cuerpo__sub_827F1980(ctx, base);
-  }
-  if ((!rueda && pieza >= kCuantas) || REXCVAR_GET(thecrew_moto_inclina) <= 0) return __cuerpo__sub_827F1980(ctx, base);
+  const uint32_t pieza = (ficha & 0xFF) - kPiezas, rueda = (ficha & 0xFF) - kRuedas;
+  if (rueda >= 8 && pieza >= kCuantas && pieza != kSinMalla) return __cuerpo__sub_827F1980(ctx, base);
   const Medidas& medidas = kMotos[cual];
-  const V3 direccion{0, -std::sin(medidas.lanzamiento), std::cos(medidas.lanzamiento)}, &buje = medidas.buje;
+  const V3 direccion{0, -std::sin(medidas.lanzamiento), std::cos(medidas.lanzamiento)};
   Moto& moto = g_motos[cual];
   auto lee = [&](uint32_t d) {
     V3 v;
@@ -159,50 +238,85 @@ extern "C" REX_FUNC(__imp__sub_827F1980) {
     return v;
   };
   const uint32_t giro = ctx.r4.u32, sitio = ctx.r5.u32;
-  V3 eje[3] = {lee(giro), lee(giro + 16), lee(giro + 32)}, p = lee(sitio) + lee(sitio + 16);
+  V3 eje[3] = {lee(giro), lee(giro + 16), lee(giro + 32)};
+  // lo que cuelga del bastidor llega ya dibujado con el, o de pie, como lo tiene el juego
+  const auto lejos = [&](const V3& delante, const V3& arriba) { return (eje[1] - delante).largo() + (eje[2] - arriba).largo(); };
+  const bool puesta = lejos(moto.puesta[0], moto.puesta[1]) <= lejos(moto.delante, moto.arriba);
+  if (pieza == kSinMalla && !tablero) {
+    // la pieza del piloto no se mueve: se mueven sus huesos
+    moto::MueveAlPiloto(ctx, base, ctx.r3.u32, cual, {moto.sitio, medidas.buje, direccion, moto.gira, moto.dibujo, puesta, Interior()});
+    return __cuerpo__sub_827F1980(ctx, base);
+  }
+  V3 p = lee(sitio) + lee(sitio + 16);
   const V3 antes = p;
-  const V3 sitio0 = tablero ? p - moto.derecha * medidas.tablero.x - moto.delante * medidas.tablero.y - moto.arriba * medidas.tablero.z : p;  // el centro de la moto: todas las piezas van colocadas desde el
-  auto rota = [&](const V3& centro, const V3& alrededor, double a) {
-    for (V3& e : eje) e = Gira(e, alrededor, a);
-    p = centro + Gira(p - centro, alrededor, a);
-  };
-  // primero se levanta, alrededor de donde pisa la rueda que se queda en el suelo, y luego se inclina todo sobre la linea del suelo
-  auto ladea = [&](const V3& centro, const V3& derecha, const V3& delante, const V3& arriba) {
-    const V3 suelo = centro - arriba * kSuelo;
-    rota(suelo + delante * (moto.levanta >= 0 ? -buje.y : buje.y), derecha, moto.levanta);
-    rota(suelo, delante, -moto.inclina);
-  };
-  if (!rueda && !tablero && pieza == kBastidor) Mide(moto, p, eje[0], eje[1], eje[2]);
-  if (rueda) {
-    // de cada par se ve la primera. La malla gira alrededor del buje que no se ve, a 18 cm: se lleva al centro de la moto.
-    // Las ruedas llegan antes que el bastidor, primero las de detras: su eje dice hacia donde mira la moto en este cuadro
-    const bool delante = (ficha & 2) == 0;
-    if (!delante) {
-      const V3 d = eje[0] * ((eje[0].por(moto.derecha) < 0 ? -1 : 1) / std::max(eje[0].largo(), 1e-3));
-      if (d.por(moto.derecha) > .5) moto.derecha = d, moto.frente = moto.arriba.cruz(d);
+#if defined(_WIN32)
+  const V3 eje0[3] = {eje[0], eje[1], eje[2]};
+#endif
+  if (rueda < 8) {
+    Cuadro(moto, medidas, rueda);
+    const bool detras = rueda & 2;
+    moto.ruedas[rueda] = p;
+    MideRuedas(moto, medidas);
+    V3 centro = moto.sitio, *const g = moto.guia;
+    if (!(moto.vistas >> 8 & 1)) {
+      // aun no se sabe donde esta el bastidor en este cuadro: el eje de las de detras dice hacia donde mira, y la rueda, donde
+      const V3 d = eje[0] * ((eje[0].por(g[0]) < 0 ? -1 : 1) / std::max(eje[0].largo(), 1e-3));
+      if (detras && d.por(g[0]) > .5) g[0] = d, g[1] = g[2].cruz(d), g[1] = g[1] * (1 / g[1].largo());
+      const V3& b = detras ? medidas.trasero : medidas.buje;
+      centro = p - g[0] * (rueda & 1 ? -kCubo : kCubo) - g[1] * b.y - g[2] * (b.z + moto.hunde[detras]);
     }
-    p = p - moto.derecha * kCubo;
-    if (delante) {
-      const double lado = eje[0].por(moto.derecha) < 0 ? -1 : 1, a = std::atan2(lado * eje[0].por(moto.frente), lado * eje[0].por(moto.derecha));
-      rota(p, moto.arriba, -a);
-      rota(p, moto.frente * direccion.y + moto.arriba * direccion.z, moto.gira);
+    // de cada par se ve la primera. Va al centro de la moto, con el eje recto (el juego la gira y la tumba como a la de un coche) y lo que haya rodado
+    V3 suyo[3];
+    for (int i = 0; i < 3; ++i) suyo[i] = {eje[i].por(g[0]), eje[i].por(g[1]), eje[i].por(g[2])};
+    const V3 recto{suyo[0].x < 0 ? -1. : 1., 0, 0}, vuelta = suyo[0].cruz(recto);
+    const double seno = vuelta.largo() / std::max(suyo[0].largo(), 1e-3);
+    for (V3& e : suyo) {
+      if (seno > 1e-6) e = Gira(e, vuelta * (1 / vuelta.largo()), std::asin(std::min(seno, 1.)));
+      if (!detras) e = Gira(e, direccion, moto.gira);
+      e = moto.dibujo.Eje(e);
     }
-    ladea(p - moto.frente * (delante ? buje.y : -buje.y) + moto.arriba * (kSuelo - medidas.radio), moto.derecha, moto.frente, moto.arriba);
-    p = p + eje[0] * (kCubo / std::max(eje[0].largo(), 1e-3));
+    const V3 q = moto.dibujo.Punto(moto.bujes[detras]);
+    for (int i = 0; i < 3; ++i) eje[i] = g[0] * suyo[i].x + g[1] * suyo[i].y + g[2] * suyo[i].z;
+    p = centro + g[0] * q.x + g[1] * q.y + g[2] * q.z;
   } else {
-    const V3 derecha = tablero ? moto.derecha : eje[0], delante = tablero ? moto.delante : eje[1], arriba = tablero ? moto.arriba : eje[2];
-    if (Direccion(pieza, medidas.fija)) rota(sitio0 + delante * buje.y + arriba * buje.z, delante * direccion.y + arriba * direccion.z, moto.gira);
-    // las demas piezas cuelgan del bastidor y llegan ya inclinadas con el (inclinarlas otra vez las tumbaba el doble que a las ruedas)
-    if (tablero) p = p + (arriba - delante) * (REXCVAR_GET(thecrew_moto_tablero) * .7071);
-    // las que no tienen tablero digital llevan uno prestado: sin el, el juego no pone la pieza del piloto
-    if (tablero && medidas.lleva == kCuantas)
-      for (V3& e : eje) e = e * 1e-3;
-    if (tablero || pieza == kBastidor || arriba.por(moto.arriba) >= arriba.por(moto.puesta)) ladea(sitio0, derecha, delante, arriba);
-    if (pieza == kBastidor && !tablero) moto.puesta = eje[2];
-    // El asiento lleva encima al piloto: desde sus ojos solo taparia el manillar
-    if (pieza == kAsiento && Interior())
+    const bool bastidor = pieza == kBastidor && !tablero;
+    if (bastidor) Cuadro(moto, medidas, 8), Mide(moto, p, eje[0], eje[1], eje[2]), MideRuedas(moto, medidas);
+    // sitio y ejes de la pieza en la moto. Todas van colocadas desde el centro, y el tablero, desde el suyo
+    const V3 g[3] = {tablero ? moto.derecha : eje[0], tablero ? moto.delante : eje[1], tablero ? moto.arriba : eje[2]};
+    V3 q = tablero ? medidas.tablero : V3{}, suyo[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    const V3 centro = p - g[0] * q.x - g[1] * q.y - g[2] * q.z;
+    if (tablero)
+      for (int i = 0; i < 3; ++i) suyo[i] = {eje[i].por(g[0]), eje[i].por(g[1]), eje[i].por(g[2])};
+    if (Direccion(pieza, medidas.fija)) {
+      q = medidas.buje + Gira(q - medidas.buje, direccion, moto.gira);
+      for (V3& e : suyo) e = Gira(e, direccion, moto.gira);
+    }
+    if (pieza == kHorquilla || pieza == kGuardabarros || pieza == kDiscoD) q = q + moto.bujes[0] - medidas.buje;  // la horquilla se encoge con la rueda
+    if (pieza == kBasculante) {
+      q = medidas.pivote + Gira(q - medidas.pivote, {1, 0, 0}, moto.basculante);
+      for (V3& e : suyo) e = Gira(e, {1, 0, 0}, moto.basculante);
+    }
+    if (tablero) q = q + V3{0, -.7071, .7071} * REXCVAR_GET(thecrew_moto_tablero);
+    if (tablero || bastidor || !puesta) {
+      q = moto.dibujo.Punto(q);
+      for (V3& e : suyo) e = moto.dibujo.Eje(e);
+    }
+    for (int i = 0; i < 3; ++i) eje[i] = g[0] * suyo[i].x + g[1] * suyo[i].y + g[2] * suyo[i].z;
+    p = centro + g[0] * q.x + g[1] * q.y + g[2] * q.z;
+    if (bastidor) {
+      moto.puesta[0] = eje[1], moto.puesta[1] = eje[2];
+      std::lock_guard<std::mutex> l(g_cierra);
+      g_dibujo = moto.dibujo;
+    }
+    // Las que no tienen tablero digital llevan uno prestado: sin el, el juego no pone la pieza del piloto. Y el asiento lleva encima al piloto: desde sus ojos solo taparia el manillar
+    if ((tablero && medidas.lleva == kCuantas) || (pieza == kAsiento && Interior()))
       for (V3& e : eje) e = e * 1e-3;
   }
+#if defined(_WIN32)
+  if (FILE* f = Apunte())
+    std::fprintf(f, "%u,%x,%x,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f\n", uint32_t(rex::kernel::xboxkrnl::VdSwapCount()), ficha, ctx.r3.u32, antes.x, antes.y, antes.z,
+                 eje0[0].x, eje0[0].y, eje0[0].z, eje0[1].x, eje0[1].y, eje0[1].z, eje0[2].x, eje0[2].y, eje0[2].z, p.x, p.y, p.z, eje[0].x, eje[0].y, eje[0].z, eje[1].x, eje[1].y, eje[1].z, eje[2].x, eje[2].y, eje[2].z, moto.dibujo.inclina, moto.dibujo.levanta, moto.gira);
+#endif
   // los datos nuevos van en la pila del juego, por debajo de lo que usa
   const uint64_t pila = ctx.r1.u64;
   const uint32_t d = (ctx.r1.u32 - 0x200) & ~15u;

@@ -10,6 +10,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <mutex>
 #include <utility>
 
@@ -20,11 +23,21 @@
 #include "thecrew_init.h"
 
 REXCVAR_DEFINE_BOOL(thecrew_moto_fisica, true, "The Crew", "Las motos se conducen como motos: gira la inclinacion, no las ruedas");
-REXCVAR_DEFINE_DOUBLE(thecrew_moto_agarre, 1.45, "The Crew", "Motos: cuanto gira cada grado de inclinacion (1: como una de verdad)");
+REXCVAR_DEFINE_DOUBLE(thecrew_moto_agarre, 1.75, "The Crew", "Motos: cuanto gira cada grado de inclinacion (1: como una de verdad)");
+REXCVAR_DEFINE_DOUBLE(thecrew_moto_derrape, 1.0, "The Crew", "Motos: cuanto derrapan con el freno de mano, o con gas a fondo y el stick a tope (0: nada; 1: hasta unos 40 grados)");
+REXCVAR_DEFINE_DOUBLE(thecrew_moto_invertido, .2, "The Crew", "Motos: cuanto se levanta la rueda de atras al frenar a fondo con el stick adelante del todo, en radianes (0: nunca)");
+REXCVAR_DEFINE_DOUBLE(thecrew_encarrila, 20.0, "The Crew", "Mantener el freno de mano solo recoloca el vehiculo (ENCARRILADO) si se pulsa a menos de estos km/h (0: a cualquier velocidad)");
+REXCVAR_DEFINE_DOUBLE(thecrew_moto_endereza, .1, "The Crew", "Motos: cuanto se endereza en una curva al frenar a fondo (0: nada, gira igual que sin freno; .3: gira un tercio menos)");
+REXCVAR_DEFINE_DOUBLE(thecrew_moto_morro, 3.0, "The Crew", "Motos: lo que baja el morro como mucho al frenar, en grados respecto al suelo");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_embrague, 0.01, "The Crew", "Motos: inercia del embrague, que en la 360 es la de un coche (0,5) y no las deja acelerar");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_patina, 1.0, "The Crew", "Motos: cuanto patina la rueda de atras al acelerar (1: lo que mas agarra; 0: sin limite)");
 REXCVAR_DEFINE_DOUBLE(thecrew_monster_inclina, 1.0, "The Crew", "Monster Truck: fuerza con la que el stick levanta o baja el morro (0: nada; 1: como en PC)");
 REXCVAR_DEFINE_BOOL(thecrew_drag_ruedines, true, "The Crew", "Drag: al levantar el morro se apoyan en los ruedines de detras, como en PC");
+REXCVAR_DEFINE_DOUBLE(thecrew_drag_ventaja, 1.0, "The Crew", "Drag: cuanto ayudan los neumaticos calientes, la buena salida y el cambio a tiempo (0: nada)");
+REXCVAR_DEFINE_BOOL(thecrew_monster_ruedas, true, "The Crew", "Monster Truck: las ruedas chocan con los coches y las paredes, como en PC (vale para los que aparezcan despues)");
+REXCVAR_DEFINE_DOUBLE(thecrew_drift_ayuda, 1.0, "The Crew", "Drift: la ayuda que endereza el coche a partir de 10 grados de deriva, como en PC (0: nada)");
+REXCVAR_DEFINE_DOUBLE(thecrew_drift_embrague, 0.95, "The Crew", "Drift: inercia del embrague (la ficha de PC; en la 360, 0,5 para todos)");
+REXCVAR_DEFINE_BOOL(thecrew_drag_manual, true, "The Crew", "Drag: las marchas las cambia el jugador, como en PC, tambien con el cambio automatico puesto");
 REXCVAR_DEFINE_BOOL(thecrew_manejo_notas, false, "The Crew", "Pruebas: anotar como van las motos y los Monster");
 
 namespace moto {
@@ -76,11 +89,11 @@ int EnElSuelo(uint8_t* base, uint32_t veh) {
 }
 
 // Los gatillos y el stick izquierdo del mando 1. El stick, -1..1, sin la holgura del centro
-struct Mando { double x = 0, y = 0, gas = 0, freno = 0; };
+struct Mando { double x = 0, y = 0, gas = 0, freno = 0; bool mano = false; };  // mano: el freno de mano (B)
 Mando LeeMando() {
   const uint64_t a = moto::g_mando[0].load(), b = moto::g_mando[1].load();
   Mando m;
-  m.freno = double(a >> 8 & 0xFF) / 255, m.gas = double(a & 0xFF) / 255;
+  m.freno = double(a >> 8 & 0xFF) / 255, m.gas = double(a & 0xFF) / 255, m.mano = a >> 16 & 0x2000;
   const double x = int16_t(b >> 48) / 32767., y = int16_t(b >> 32) / 32767., r = std::hypot(x, y);
   if (r > .16) {
     const double k = std::min((r - .16) / .8, 1.) / r;
@@ -94,6 +107,9 @@ struct Estado {
   double inclina = 0, ritmo = 0, levanta = 0, sube = 0;   // angulo y lo que cambia por segundo
   double direccion = 0, juego = 0;                        // la del manillar, y la que llevaba el juego en +0xA4
   double sin_stick = 0, fuera = 0;                        // segundos sin tocarlo y en el aire
+  double deriva = 0, cruza = 0, llevaba = 0;              // derrapando: lo que mira hacia dentro de por donde va, lo que cambia por segundo y la rapidez del paso anterior
+  bool abierta = false;                                   // el derrape lo empezo el freno de mano: con gas sigue, y no se queda en lo poco que da el gas solo
+  double cuesta = 0, peralte = 0;                         // lo que sube el suelo hacia delante y hacia la derecha
 } g;
 
 // un muelle amortiguado hacia META, a pasos cortos
@@ -109,7 +125,7 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
   const V3 derecha = Lee(base, c.veh + 0xE0), delante = Lee(base, c.veh + 0xF0), arriba = Lee(base, c.veh + 0x100);
   V3 lineal = Lee(base, c.ctl + 1952), angular = Lee(base, c.ctl + 1968);
   const int suelo = EnElSuelo(base, c.veh);
-  const double v = lineal.por(delante), rapidez = std::abs(v), agarre = std::max(REXCVAR_GET(thecrew_moto_agarre), .3);
+  const double v = lineal.por(delante), rapidez = std::hypot(v, lineal.por(derecha)), agarre = std::max(REXCVAR_GET(thecrew_moto_agarre), .3);
   const Mando m = LeeMando();
   // sin tocar el stick un rato puede que conduzca el juego (al acabar una carrera): entonces manda su direccion
   g.sin_stick = std::abs(m.x) > .02 ? 0 : g.sin_stick + dt;
@@ -121,7 +137,7 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
   // Inclinarse: lo que pide el stick, hasta 43 grados y nunca mas de lo que da un giro de 4 metros de radio
   constexpr double kMaxima = .75, kRadio = 4.;
   double pide = -x * std::min(kMaxima, std::atan(v * v / (agarre * kG * kRadio)));
-  pide *= (1 - .3 * m.freno) * (1 - .65 * std::min(std::abs(g.levanta) / .45, 1.));
+  pide *= (1 - std::clamp(REXCVAR_GET(thecrew_moto_endereza), 0., 1.) * m.freno) * (1 - .65 * std::min(std::abs(g.levanta) / .45, 1.));
   if (!suelo || volcada) pide = 0;
   const double rapida = std::clamp((rapidez - 15) / 45, 0., 1.);
   Muelle(g.inclina, g.ritmo, pide, (std::abs(pide) < std::abs(g.inclina) ? 6.2 : 5.2) - 1.7 * rapida, .92, dt);
@@ -131,22 +147,65 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
   double alza = 0;
   if (suelo && !volcada) {
     if (m.y < -.4 && m.gas > .5 && v > 1.5 && v < 46) alza = .42 + .4 * (-m.y - .4);
-    else if (m.y > .45 && m.freno > .6 && v > 5) alza = -.3 * std::min((v - 5) / 5, 1.);
+    else if (m.y > .75 && m.freno > .7 && v > 6) alza = -REXCVAR_GET(thecrew_moto_invertido) * std::min((v - 6) / 6, 1.);
     else if (m.gas > .85 && v > 2 && v < 14) alza = .045;
   } else {
     alza = g.fuera < 1.5 ? g.levanta - .25 * m.y * dt : 0;
   }
   Muelle(g.levanta, g.sube, alza, std::abs(alza) > std::abs(g.levanta) ? 3.6 : 5.5, 1., dt);
 
-  // El giro que da esa inclinacion, y el manillar que le toca
+  // Derrapar: la moto mira hacia dentro de la curva mas de lo que gira. Con el freno de mano, segun el stick, hasta 40 grados; saliendo con gas a fondo y el stick a tope, unos 12;
+  // y cruzada con el freno de mano, el gas la mantiene en 20. En PC (SlipAngle) la goma aguanta 20 o 30 grados, y con el freno de mano, los que sean
+  const double lado = -x, hacia = lado < 0 ? -1 : 1, derrape = std::max(REXCVAR_GET(thecrew_moto_derrape), 0.);
+  double quiere = 0;
+  if (std::abs(g.deriva) < .06) g.abierta = false;
+  else if (m.mano) g.abierta = true;
+  if (suelo && !volcada && v > 4 && std::abs(g.levanta) < .15) {
+    const double tope = std::min((v - 4) / 5, 1.);
+    if (m.mano && std::abs(lado) > .1) quiere = hacia * (.2 + .5 * std::abs(lado)) * tope;
+    else if (g.abierta && std::abs(g.deriva) > .12 && m.gas > .5 && lado * g.deriva > 0) quiere = hacia * .36 * std::abs(lado) * m.gas * tope;
+    else if (m.gas > .9 && std::abs(m.x) > .85 && v > 7) quiere = hacia * .21 * std::clamp((50 - v) / 15, 0., 1.) * tope;
+  }
+  Muelle(g.deriva, g.cruza, quiere * derrape, std::abs(quiere) > std::abs(g.deriva) ? 5.5 : 3.6, 1., dt);
+  g.deriva = std::clamp(g.deriva, -.85, .85);
+  if (!suelo || volcada) g.deriva = g.cruza = 0;
+
+  // El giro que da esa inclinacion, y el manillar que le toca (derrapando, hacia fuera)
   const double giro = agarre * kG * std::tan(g.inclina) / std::max(rapidez, .8) * (v < -.3 ? -1 : 1);
   const double lleva = std::clamp(giro, -v * v - 1.2, v * v + 1.2);
-  g.direccion += (std::atan2(c.batalla * lleva, std::max(rapidez, 1.)) - g.direccion) * (1 - std::exp(-dt * 12));
+  g.direccion += (std::atan2(c.batalla * lleva, std::max(rapidez, 1.)) - .8 * g.deriva - g.direccion) * (1 - std::exp(-dt * 12));
   if (suelo && !volcada) {
     // la marcha gira con la moto, y lo que resbala de lado se frena con la goma
     lineal = Gira(lineal, arriba, lleva * dt);
-    lineal = lineal - derecha * (lineal.por(derecha) * (1 - std::exp(-dt * 7)));
-    angular = arriba * lleva + derecha * angular.por(derecha) + delante * (angular.por(delante) * std::exp(-dt * 9));
+    const double cruzada = rapidez * std::sin(g.deriva), sobra = (lineal.por(derecha) - cruzada) * (1 - std::exp(-dt * (g.deriva ? 12 : 7)));
+    lineal = lineal - derecha * sobra;
+    if (std::abs(g.deriva) > .05 && m.freno < .1) {
+      // la goma cruzada frena, pero no tanto como la rueda bloqueada de un coche: 5 m/s cada segundo con el freno de mano, y con gas, casi nada
+      const double frena = m.mano ? 5 : 1 + 3 * (1 - m.gas), va = std::hypot(lineal.por(delante), lineal.por(derecha)), minimo = std::min(g.llevaba - frena * dt, 70.);
+      if (va < minimo && va > 3) lineal = lineal + (delante * lineal.por(delante) + derecha * lineal.por(derecha)) * (minimo / va - 1);
+    }
+    double cabecea = angular.por(derecha), rueda = angular.por(delante) * std::exp(-dt * 9);
+    // El suelo que pisa, segun lo que se ha encogido cada rueda (delante a la derecha y a la izquierda, y detras): con un eje en el aire no se sabe, y vale lo ultimo
+    const double morro = std::asin(std::clamp(delante.z, -1., 1.)), ladeo = std::asin(std::clamp(derecha.z, -1., 1.)), sigue = 1 - std::exp(-dt * 12);
+    const uint32_t ruedas = REX_LOAD_U32(c.veh + 0x240);
+    double alto[4];
+    bool pisa[4];
+    for (uint32_t i = 0; i < 4; ++i) alto[i] = Real(base, ruedas + i * kRueda + 0x68), pisa[i] = Real(base, ruedas + i * kRueda + 0x120) > 1.f;
+    const bool largo = (pisa[0] || pisa[1]) && (pisa[2] || pisa[3]), ancho = (pisa[0] || pisa[2]) && (pisa[1] || pisa[3]), cruza = std::abs(g.deriva) > .04;
+    if (largo) g.cuesta += (morro + (alto[0] + alto[1] - alto[2] - alto[3]) / 2 / c.batalla - g.cuesta) * sigue;
+    if (ancho) g.peralte += (ladeo + (alto[0] + alto[2] - alto[1] - alto[3]) / 2 / std::max(c.ancho, .3) - g.peralte) * sigue;
+    // La fisica es la de un coche. Al frenar levantaba las ruedas de atras y el morro bajaba 8 grados: con una batalla de 1,5 m el peso se va delante, pero la moto no
+    // se clava. Y en las curvas y los derrapes las gomas la tumbaban hacia fuera, hasta 10 grados menos de lo que se inclina
+    const double limite = REXCVAR_GET(thecrew_moto_morro) * .01745;
+    if (largo || m.freno >= .1 || m.mano || cruza) {
+      const double baja = g.cuesta - morro;  // lo que le queda por bajar, a lo sumo en una decima
+      cabecea = std::max(cabecea, (baja - limite) * (baja > limite ? 8 : 10));
+    }
+    if (ancho || cruza) {
+      const double sube = ladeo - g.peralte, tope = limite * .7;
+      rueda = std::clamp(rueda, (sube - tope) * (sube > tope ? 8 : 10), (sube + tope) * (sube < -tope ? 8 : 10));
+    }
+    angular = arriba * (lleva + g.cruza) + derecha * cabecea + delante * rueda;
     Escribe(base, c.ctl + 1952, lineal);
     Escribe(base, c.ctl + 1968, angular);
   } else if (!volcada) {
@@ -168,14 +227,15 @@ void Conduce(uint8_t* base, const Vehiculo& c, double dt) {
       Escribe(base, c.ctl + 1968, angular);
     }
   }
+  g.llevaba = std::hypot(lineal.por(delante), lineal.por(derecha));
   Marcha n;
-  n.inclina = g.inclina, n.levanta = g.levanta, n.direccion = g.direccion, n.velocidad = v, n.gas = m.gas, n.freno = m.freno, n.giro = lleva, n.derecha = derecha, n.delante = delante, n.arriba = arriba, n.cuando = moto::Ahora();
+  n.deriva = g.deriva, n.inclina = g.inclina, n.levanta = g.levanta, n.direccion = g.direccion, n.velocidad = v, n.gas = m.gas, n.freno = m.freno, n.giro = lleva, n.derecha = derecha, n.delante = delante, n.arriba = arriba, n.cuando = moto::Ahora();
   {
     std::lock_guard<std::mutex> l(moto::g_cierra);
     moto::g_marcha = n;
   }
   if (static uint32_t k = 0; REXCVAR_GET(thecrew_manejo_notas) && ++k % 15 == 0)
-    REXLOG_INFO("[moto] {:.0f} km/h, stick {:.2f} {:.2f}, inclinada {:.2f} de {:.2f}, gira {:.2f}, levanta {:.2f}, {} ruedas, dt {:.4f}", v * 3.6, m.x, m.y, g.inclina, pide, lleva, g.levanta, suelo, dt);
+    REXLOG_INFO("[moto] {:.0f} km/h, stick {:.2f} {:.2f}, inclinada {:.2f} de {:.2f}, gira {:.2f}, levanta {:.2f}, deriva {:.2f}, {} ruedas, dt {:.4f}", v * 3.6, m.x, m.y, g.inclina, pide, lleva, g.levanta, g.deriva, suelo, dt);
 }
 
 // Lo que va del motor al suelo. El embrague de la 360 pesa como el de un coche (0,5, y la moto entera 0,06): no la deja acelerar. Y la rueda no pasa de lo que
@@ -207,6 +267,9 @@ void Posa(uint8_t* base, const Vehiculo& c) {
 }
 
 #include "pesados.inc"
+#include "gomas.inc"
+#include "drag.inc"
+#include "drift.inc"
 #include "ensayo.inc"
 }  // namespace
 
@@ -214,6 +277,7 @@ void Posa(uint8_t* base, const Vehiculo& c) {
 void MotoMando(const uint8_t* e) {
 #if defined(_WIN32)
   ensayo::Mando(const_cast<uint8_t*>(e));
+  drag::PonMando(const_cast<uint8_t*>(e));
 #endif
   uint64_t a = 0, b = 0;
   for (int i = 0; i < 8; ++i) a = a << 8 | e[i], b = b << 8 | e[8 + i];
@@ -240,15 +304,103 @@ extern "C" REX_FUNC(sub_83499608) {
 #if defined(_WIN32)
   ensayo::Paso(base, Mira(base, ctl), dt);
 #endif
-  if (const Vehiculo c = Mira(base, ctl); c.clase != kCoche && dt > 0 && dt < .5) {
+  if (const Vehiculo c = Mira(base, ctl); c.clase == kCoche && c.ancho > 1 && dt > 0 && dt < .5) {
+    if (EsDrift(base, ctl)) Endereza(base, c, dt);
+  } else if (c.clase != kCoche && dt > 0 && dt < .5) {
     if (c.clase == kMoto) Traccion(base, c);
     if (c.clase == kMoto && REXCVAR_GET(thecrew_moto_fisica)) Conduce(base, c, dt);
-    if (c.clase == kMonster) Inclina(base, c, dt), Saca(base, c, dt);
+    if (c.clase == kMonster) Inclina(base, c, dt), Saca(base, c, dt), Rueda(base, c);
     if (c.clase != kCoche) Posa(base, c);
     if (c.clase == kDrag) Apoya(base, c, dt);
   }
+  if (dt > 0 && dt < .5) drag::Paso(base, ctl, dt);
   __imp__sub_83499608(ctx, base);
 }
+
+// La forma fisica de un vehiculo se monta en 834B8048: los .hkx de sus piezas, en la lista de +3548, y dos cajas a medida. Antes de cada caja pregunta aqui lo que abulta la
+// carroceria, con las piezas ya puestas y la lista aun sin cerrar (lo ultimo que pone es +3540): es cuando se anaden las ruedas de los Monster (gomas.inc)
+extern "C" REX_FUNC(sub_8374AE40);  // cilindro(memoria, extremo, extremo, radio, borde)
+extern "C" REX_FUNC(sub_82915DD8);  // hueco nuevo en una lista
+extern "C" REX_FUNC(__imp__sub_834A7830);
+extern "C" REX_FUNC(sub_834A7830) {
+  const uint32_t yo = ctx.r3.u32;
+  __imp__sub_834A7830(ctx, base);
+  if (REX_LOAD_U32(yo) != kTablaVehiculo || REX_LOAD_U32(yo + 3540) || !REXCVAR_GET(thecrew_monster_ruedas)) return;
+  const uint32_t veh = REX_LOAD_U32(yo + 3544), ruedas = veh ? uint32_t(REX_LOAD_U32(veh + 0x240)) : 0;
+  if (!ruedas) return;
+  uint32_t n = REX_LOAD_U32(yo + 3552) >> 14;
+  for (uint32_t i = 0; i < n; ++i)
+    if (EsGoma(base, REX_LOAD_U32(REX_LOAD_U32(yo + 3548) + 4 * i))) return;
+  // aun no se sabe donde van (Rueda las coloca en el primer paso), pero si lo que miden
+  const float radio = Real(base, ruedas + 0x280), ancho = Real(base, ruedas + 0x1A0);
+  if (!(radio > .6f && radio < 2.f && ancho > .25f && ancho < 1.f)) return;
+  PPCContext x = ctx;
+  const uint32_t pila = x.r1.u32 = (ctx.r1.u32 - 0x200) & ~15u;
+  const auto llama = [&](auto* f) { f(x, base); return x.r3.u32; };
+  for (int i = 0; i < 8; ++i) {
+    const V3 sitio{i / 2 & 1 ? -1.4 : 1.4, i < 4 ? 1.4 : -1.4, -.5};
+    const float grande = radio * (i & 1 ? kGomaMundo : kGomaCoches), borde = .05f;
+    const uint32_t monton = REX_LOAD_U32(REX_LOAD_U32(REX_LOAD_U32(ctx.r13.u32) + 4) + 44);
+    x.r3.u64 = monton, x.r4.u64 = 96;
+    [base, monton](PPCContext& ctx) { REX_CALL_INDIRECT_FUNC(REX_LOAD_U32(REX_LOAD_U32(monton) + 4)); }(x);
+    const uint32_t f = x.r3.u32;
+    if (!f) return;
+    for (int s = 0; s < 2; ++s) Escribe(base, pila + 0x80 + 16 * s, {sitio.x + (s ? -1 : 1) * (ancho - borde), sitio.y, sitio.z}), Pon(base, pila + 0x8C + 16 * s, 0);
+    x.r3.u64 = f, x.r4.u64 = pila + 0x80, x.r5.u64 = pila + 0x90, x.f1.f64 = grande - borde, x.f2.f64 = borde;
+    llama(sub_8374AE40);
+    REX_STORE_U32(f + 12, i & 1 ? kMundo : kCoches);
+    n = REX_LOAD_U32(yo + 3552) >> 14;
+    x.r3.u64 = yo + 3548, x.r4.u64 = REX_LOAD_U32(yo + 3548) + 4 * n, x.r5.u64 = 1;
+    REX_STORE_U32(llama(sub_82915DD8), f);
+  }
+  REXLOG_INFO("[monster] {:08X}: ruedas de {:.2f} m que chocan, {} formas", yo, radio, REX_LOAD_U32(yo + 3552) >> 14);
+}
+
+// Si dos formas chocan entre si. Se llama mucho: lo primero, si el juego ya ha dicho que no
+bool Sobra(uint8_t* base, uint32_t goma, uint32_t otro) {  // otro: el hkpCdBody de lo que toca
+  if (goma != kCoches && goma != kMundo) return false;
+  while (const uint32_t padre = REX_LOAD_U32(otro + 12)) otro = padre;
+  if (REX_LOAD_U8(otro + 24) != 1) return goma == kMundo;
+  const bool fijo = REX_LOAD_U8(otro + int8_t(REX_LOAD_U8(otro + 16)) + 232) == kFijo;
+  return fijo != (goma == kMundo);
+}
+uint32_t Material(uint8_t* base, uint32_t caja, uint32_t clave) {  // de la hija CLAVE de una lista de formas
+  if (!caja || REX_LOAD_U32(caja) != kTablaLista - 32 || clave >= uint32_t(REX_LOAD_U32(caja + 12))) return 0;
+  return REX_LOAD_U32(REX_LOAD_U32(REX_LOAD_U32(caja + 8) + 16 * clave) + 12);
+}
+extern "C" REX_FUNC(__imp__sub_834BE078);
+extern "C" REX_FUNC(sub_834BE078) {
+  const uint32_t sale = ctx.r3.u32, a = ctx.r6.u32, b = ctx.r7.u32, ca = ctx.r8.u32, cb = ctx.r9.u32, ka = ctx.r10.u32, kb = REX_LOAD_U32(ctx.r1.u32 + 84);
+  __imp__sub_834BE078(ctx, base);
+  if (REX_LOAD_U8(sale) && (Sobra(base, Material(base, ca, ka), b) || Sobra(base, Material(base, cb, kb), a))) REX_STORE_U8(sale, 0);
+}
+extern "C" REX_FUNC(__imp__sub_834BE1F0);
+extern "C" REX_FUNC(sub_834BE1F0) {
+  const uint32_t sale = ctx.r3.u32, a = ctx.r6.u32, b = ctx.r7.u32, cb = ctx.r8.u32, kb = ctx.r9.u32;
+  __imp__sub_834BE1F0(ctx, base);
+  if (!REX_LOAD_U8(sale)) return;
+  const uint32_t forma = REX_LOAD_U32(a);
+  if (Sobra(base, Material(base, cb, kb), a) || (EsGoma(base, forma) && Sobra(base, REX_LOAD_U32(forma + 12), b))) REX_STORE_U8(sale, 0);
+}
+
+// Las ordenes que lleva un vehiculo (+84 cambio automatico, +48 marchas que se piden): es lo primero que pide la caja de cambios en cada paso (834D4B70), con
+// el automatico ya copiado en +992
+extern "C" REX_FUNC(__imp__sub_834B6128);
+extern "C" REX_FUNC(sub_834B6128) {
+  const uint64_t m = drag::g_manual.load(std::memory_order_relaxed);
+  const bool toca = m && uint32_t(m) == ctx.r3.u32 && REX_LOAD_U8(uint32_t(m >> 32) + 992);
+  __imp__sub_834B6128(ctx, base);
+  if (!toca) return;
+  REX_STORE_U8(uint32_t(m >> 32) + 992, 0);
+  if (ctx.r3.u32 && drag::g_sube.exchange(false)) REX_STORE_U32(ctx.r3.u32 + 48, 1);
+}
+
+// Para los guiones (retos.cpp)
+double crew_drag_valor(uint32_t que) { return drag::Valor(que); }
+void crew_drag_jugador(uint32_t coche) { std::lock_guard<std::mutex> l(drag::g_llave); drag::d.coche = coche; }
+void crew_drag_empieza() { std::lock_guard<std::mutex> l(drag::g_llave); drag::Empieza(); }
+bool crew_drag_otra() { std::lock_guard<std::mutex> l(drag::g_llave); return std::exchange(drag::d.otra, false); }
+int crew_drag_puntos() { std::lock_guard<std::mutex> l(drag::g_llave); return drag::d.hechas ? int(drag::d.media) : -1; }
 
 // La direccion del juego (+0xA4): la lleva de un paso a otro. A las ruedas de la moto les llega la que le toca a su giro
 extern "C" REX_FUNC(__imp__sub_83499ED0);
@@ -278,3 +430,14 @@ extern "C" REX_FUNC(sub_82461D38) {
   Escribe(base, rueda + 12, sitio + c.second);
   if (x < 0) REX_STORE_U8(rueda + 48, 0), REX_STORE_U8(rueda + 49, 0);
 }
+
+// Mantener B ocho decimas recoloca el vehiculo: pantalla en negro y parado. Tiene que ser a menos de 20 km/h, pero eso solo se mira con la policia en marcha ([app+1568]+4A),
+// y sin conexion casi nunca lo esta: derrapando con el freno de mano, a cualquier velocidad, el juego recolocaba la moto o el coche.
+// si se puede recolocar(f1, los km/h al pulsar; mientras se mantiene, 0). La llaman directamente: va en ENVUELVE (herramientas/engancha.py)
+extern "C" REX_FUNC(__cuerpo__sub_82ABEDB0);
+extern "C" REX_FUNC(__imp__sub_82ABEDB0) {
+  const double tope = REXCVAR_GET(thecrew_encarrila);
+  if (tope > 0 && ctx.f1.f64 > tope) return void(ctx.r3.u64 = 0);
+  __cuerpo__sub_82ABEDB0(ctx, base);
+}
+extern "C" REX_FUNC(sub_82ABEDB0) { __imp__sub_82ABEDB0(ctx, base); }

@@ -46,9 +46,9 @@ def rigido(*a,**k):
     """con 2 metros a cada lado basta casi siempre; las motos largas necesitan 4"""
     try: return _rigido(*a,**k)
     except OverflowError: return _rigido(*a,ESCALA=2*ESCALA,**k)
-def _rigido(d,pos=(0,0,0),giro=(0,0,0,1),escala=1.,rueda=False,ESCALA=ESCALA,agujas=()):
+def _rigido(d,pos=(0,0,0),giro=(0,0,0,1),escala=1.,rueda=False,ESCALA=ESCALA,agujas=(),forma=None):
     """rueda=True: solo mueve los vertices; nodos y objetos quedan como estan (el juego los busca por su nombre).
-    escala=0: malla invisible que conserva sus cajas (el juego coloca y estira los brazos con ellas)"""
+    escala=0: malla invisible que conserva sus cajas (el juego coloca y estira los brazos con ellas). forma(vertices): los cambia antes de llevar la pieza a su sitio"""
     T={t[0]:t for t in tr(d,'>')[0]}; S=skid(d,'>'); G,ns,q=clus(d,'>'); L=lods(d,'>')[0]; pc=struct.unpack_from('>2f',d,T['PCMP'][5]+20); N,reg=nodos(d,T['NODE']); raiz=reg[0][80:84]
     A=matriz(giro); p0=np.array(pos,float); tope=[np.full(3,9.),np.full(3,-9.)]; caja={}; niveles=[]; clases=[[None]*len(g) for g in G]
     def mueve(piel):
@@ -61,7 +61,7 @@ def _rigido(d,pos=(0,0,0),giro=(0,0,0,1),escala=1.,rueda=False,ESCALA=ESCALA,agu
         bufs={}; dibs=[]
         for vb,p,c,i0,vm,of in l['dib']:
             g=G[p][c]; f=g[6]; paso=g[4]; nv=g[5]; o=orden(f); m,t=mueve(p); V=np.frombuffer(d,'u1',nv*paso,l['v'][0]+of).reshape(nv,paso); med=f>>5&1; h=V[:,:8].copy().view('>f2' if med else '>i2').astype(float)   # bit 5: posicion en medias precisiones
-            x=(h[:,:3]*(1 if med else pc[1])+(0 if med else pc[0]))@m.T*escala+t; k=caja.setdefault(p,[np.full(3,9.),np.full(3,-9.)]); k[0]=np.minimum(k[0],x.min(0)); k[1]=np.maximum(k[1],x.max(0))
+            x=h[:,:3]*(1 if med else pc[1])+(0 if med else pc[0]); x=(forma(x@m.T@A+(t-p0)@A)@A.T+p0 if forma else x@m.T*escala+t); k=caja.setdefault(p,[np.full(3,9.),np.full(3,-9.)]); k[0]=np.minimum(k[0],x.min(0)); k[1]=np.maximum(k[1],x.max(0))
             y=x if med else np.round(x/ESCALA)
             if abs(y).max()>=32768: raise OverflowError
             h[:,:3]=y; col=[h.astype('>f2' if med else '>i2').view('u1').reshape(nv,8)]; mal=np.linalg.det(m)<0

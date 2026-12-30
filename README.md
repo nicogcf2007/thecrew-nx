@@ -54,9 +54,21 @@ Done and checked on the PC; on the console only where it says so:
   - Wild Run is not on the 360 discs (but see the next point).
 - **Wild Run, from your own PC copy** ([docs/WILDRUN.md](docs/WILDRUN.md)). The 360 version never got it. The tools convert the vehicles, missions
   and map of a PC copy you own to the 360's formats: 105 vehicles (44 cars, 45 Monster, Drift and Drag versions and 16 motorbikes with their
-  riders), 371 missions and the arenas, ramps and tracks that the expansion put on the map. Seen on the PC build, where one car does not load
-  and 28 missions have been tried; on a console, only the Ducati so far. The game has no physics for two wheels, so the bikes run
-  on those of a very narrow car.
+  riders), 371 missions and the arenas, ramps and tracks that the expansion put on the map. Seen on the PC build, where
+  all of them load and 28 missions have been tried; on a console, the bikes, the monster trucks and several cars. The game has no physics for
+  two wheels, so the bikes run on those of a very narrow car, with their own lean, wheelies, slides and clutch.
+- **A picture much closer to the PC version's**, compared with pairs of photos of the same car, place and time in The Crew Unlimited. New in
+  the renderer: the PC's tone curve and colour of each hour, its automatic exposure (`motor/fh1_dk_exposicion.cpp`), and car paint (solid and metallic), glass, lamps
+  and sky lit as it does (`shaders/pasos/luz_pc.py`, `tono_pc.py`). Wet streets reflect the buildings and the lights
+  (`thecrew_lluvia_reflejo`). From your own PC copy: roads and pavements (`pc_calles.py`), about 700,000 more trees and bushes
+  (`pc_arboles.py`) and the shine of trims and badges (`pc_cromados.py`). Not measured on a console yet; each part can be turned off.
+- **Windscreen wipers and rain on the glass**, as on the PC: the 360 game has neither. The wipers come from the PC cars (`pc_limpia.py`,
+  `limpia.cpp`), and the renderer clears the drops where they pass (`motor/fh1_dk_lluvia.cpp`). Not measured on a console yet.
+- **A garage with its own tabs** for bikes, drift, monster and drag cars; before, all of them were under "stock" (`garaje.cpp`, `pc_hud.py`).
+- **Options that are kept.** Offline, saving any option gave an error and nothing was stored, because they went to a server. Now they are written
+  next to the save (`thecrew_opciones_en_archivo`). The title screen goes straight to the menu (`thecrew_portada_directa`).
+- **Lighter dealers and workshops.** The game simulated the suspension of ten parked cars up to four times per frame. Once is enough: 37 ms of the main
+  thread down to 17-23 on the PC (`thecrew_garaje_pasos`).
 - **Faction missions pay without servers** (`thecrew_misiones_faccion`, on). Their result went to a server that no longer exists: no reward,
   no medal and no way back to free driving. One reached its normal ending, with test jumps to lose the police. The final screen of every mission now shows
   the money and the experience instead of zeros.
@@ -252,24 +264,33 @@ misiones de facción dan su premio sin servidores.
 
 **Wild Run, sacado de tu copia de PC** ([docs/WILDRUN.md](docs/WILDRUN.md)): la versión de 360 nunca lo tuvo. Son 105 vehículos (44 coches, 45
 versiones Monster, Drift y Drag y 16 motos con su piloto), 371 misiones y las arenas, rampas y pistas que la expansión puso en el mapa.
-Comprobado en el PC, donde un coche no carga y se han probado 28 misiones; en la consola, de momento, solo la Ducati. Las motos van
-sobre la física de un coche muy estrecho.
+Comprobado en el PC, donde cargan todos y se han probado 28 misiones; en la consola, las motos, los Monster y varios coches. Las motos van
+sobre la física de un coche muy estrecho, con su propia inclinación, caballitos, derrapes y embrague.
 
-**Lo último, comprobado solo en el PC:** la barra y el panel del stick derecho se abren y se cierran sin tirones, con sus tres pestañas
+**Lo último, comprobado solo en el PC:** la imagen se parece mucho más a la de PC (comparada con parejas de fotos del mismo coche, sitio y hora): color y
+exposición, pintura (lisa y metalizada), cristales, faros y cielo; el suelo mojado refleja la calle; y, sacados de tu copia de PC, el asfalto y las aceras, unos 700.000
+árboles y arbustos más y el brillo de molduras y escudos. Falta medirlo en la consola.
+
+**También comprobado solo en el PC:** limpiaparabrisas y gotas en el cristal cuando llueve, sacados de los coches de PC (la 360 no tiene ni lo uno
+ni lo otro); el garaje móvil, con pestañas para motos, derrape, monstruo y trucados; las opciones, que sin conexión daban error y no se guardaban, van a un
+archivo junto a la partida; la portada va derecha al menú; y el concesionario y los talleres van más sueltos, porque el juego simulaba
+las suspensiones de los coches aparcados hasta cuatro veces por cuadro.
+
+**Un poco antes, comprobado solo en el PC:** la barra y el panel del stick derecho se abren y se cierran sin tirones, con sus tres pestañas
 sin repetir y una foto donde antes solo había un círculo de carga; la primera persona se queda quieta a cualquier velocidad y sube mucho
 menos al acelerar; los coches de la calle ya no chirrían como si derraparan (la IA frena a toquecitos y cada uno sonaba), y la prueba de
 relojes (ZL + ZR + cruceta arriba 2 s), que la primera vez colgó la consola entera, ya no abre conexiones de más.
 
-**Justo antes:** el teléfono se abre sin el segundo de parón (confirmado en la consola); el panel del jugador, sin Uplay, que cerraba el
+**Antes:** el teléfono se abre sin el segundo de parón (confirmado en la consola); el panel del jugador, sin Uplay, que cerraba el
 juego, ni lo que solo servía en línea; la pizarra de coches conserva el zoom al pasar de página, y otro intento con el menú de apagado, que
 a veces se queda trabado al cerrar.
 
-**Un poco antes, visto casi todo en la consola:** los coches ya no pierden piezas ni se quedan en las luces (se tapaban con su propia posición de
+**Antes de eso, visto casi todo en la consola:** los coches ya no pierden piezas ni se quedan en las luces (se tapaban con su propia posición de
 hace unos cuadros); los edificios no desaparecen medio segundo; la vista interior ya no tiembla (es un fallo del juego original, arreglado
 también en los parches de la 360) y los semáforos no salen de golpe; la pizarra de coches de los talleres se abre acercada, para poder
 leerla; fuera los puntos verdes de las habilidades y la clasificación en línea de la pantalla final.
 
-**Antes de eso, visto en la consola:** las misiones ya dan su pieza (se tomaban los puntos por la medalla), y la plata, el oro y el
+**Y antes, visto en la consola:** las misiones ya dan su pieza (se tomaban los puntos por la medalla), y la plata, el oro y el
 platino pagan más; fuera el recuadro azul del grupo, siempre cargando; cierre más ordenado, por lo del menú de apagado, y una compilación
 optimizada con las medidas tomadas en la consola.
 

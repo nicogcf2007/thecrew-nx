@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <utility>
 
 #include <rex/cvar.h>
@@ -262,19 +263,36 @@ extern "C" REX_FUNC(sub_82D62778);          // entidad, a que otra, 0 y con que 
 // En una mision o conduciendo sin mision (libre.cpp)
 void crew_prueba_llega(PPCContext& ctx, uint8_t* base) {
   static uint32_t jugador = 0, meta = 0;
-  static float a[3];  // con tres numeros detras, a ese sitio; y se le vuelve a llevar unas cuantas veces, hasta que el suelo este cargado
+  static float a[3], rumbo[2];  // con tres numeros detras, a ese sitio; y se le vuelve a llevar unas cuantas veces, hasta que el suelo este cargado
   static int leidos = 0, quedan = 0;
+  static uint32_t copia[0xC0];  // "JUGADOR guarda": apunta donde esta y hacia donde mira; "JUGADOR vuelve": lo deja como entonces
   if (FILE* x = std::fopen("llega", "rb")) {
     int veces = 10;
-    leidos = std::min(5, std::fscanf(x, "%x %x %f %f %f %d", &jugador, &meta, a, a + 1, a + 2, &veces));
+    char que[20] = "";
+    if (std::fscanf(x, "%x %19s", &jugador, que) == 2 && (!std::strcmp(que, "guarda") || !std::strcmp(que, "vuelve"))) {
+      std::fclose(x), std::remove("llega");
+      if (que[0] == 'g') for (uint32_t i = 0; i < 0xC0; ++i) copia[i] = REX_LOAD_U32(jugador + 4 * i);
+      if (que[0] == 'v') leidos = 6, quedan = 1;
+      REXLOG_INFO("[piezas] prueba: {} el sitio del jugador {:08X}", que, jugador);
+      if (que[0] == 'g') return;
+    } else {
+    std::rewind(x);
+    rumbo[0] = rumbo[1] = 0;  // y con dos mas detras de las veces, mirando hacia ahi
+    leidos = std::min(5, std::fscanf(x, "%x %x %f %f %f %d %f %f", &jugador, &meta, a, a + 1, a + 2, &veces, rumbo, rumbo + 1));
     std::fclose(x);
     std::remove("llega");
     quedan = leidos == 5 ? veces : leidos >= 2 ? 1 : 0;
     REXLOG_INFO("[piezas] prueba: el jugador {:08X} salta a {:08X} ({:.0f} {:.0f} {:.0f})", jugador, meta, a[0], a[1], a[2]);
+    }
   }
   if (!quedan) return;
   --quedan;
   const PPCContext antes = ctx;
+  if (leidos == 6) {
+    meta = (ctx.r1.u32 - 0x2000) & ~15u;
+    for (uint32_t i = 0; i < 0xC0; ++i) REX_STORE_U32(meta + 4 * i, i >= 0x60 && i < 0x98 ? copia[i] : uint32_t(REX_LOAD_U32(jugador + 4 * i)));
+    ctx.r1.u64 = meta - 0x400;
+  }
   if (leidos == 5) {  // la meta: una copia del jugador, con otro sitio
     meta = (ctx.r1.u32 - 0x2000) & ~15u;
     for (uint32_t o = 0; o < 0x300; o += 4) REX_STORE_U32(meta + o, REX_LOAD_U32(jugador + o));
@@ -285,6 +303,12 @@ void crew_prueba_llega(PPCContext& ctx, uint8_t* base) {
       if (!(std::abs(real(o) - v[0]) < 5) || !(std::abs(real(o + 4) - v[1]) < 5) || !(std::abs(real(o + 8) - v[2]) < 5)) continue;
       for (int i = 0; i < 3; ++i) REX_STORE_U32(o + 4 * i, std::bit_cast<uint32_t>(a[i]));
       ++sitios, o += 8;
+    }
+    if (const float n = std::hypot(rumbo[0], rumbo[1]); n > 0.1f) {
+      const float x = rumbo[0] / n, y = rumbo[1] / n, g = std::atan2(-x, y) / 2;
+      const float ejes[12] = {y, -x, 0, 0, x, y, 0, 0, 0, 0, 1, 0}, giro[4] = {0, 0, std::sin(g), std::cos(g)};
+      for (int i = 0; i < 12; ++i) REX_STORE_U32(meta + 0x180 + 4 * i, std::bit_cast<uint32_t>(ejes[i]));
+      for (int i = 0; i < 4; ++i) REX_STORE_U32(meta + 0x1E0 + 4 * i, std::bit_cast<uint32_t>(giro[i]));
     }
     REXLOG_INFO("[piezas] prueba: de {:.0f} {:.0f} {:.0f}, {} sitios", v[0], v[1], v[2], sitios);
     ctx.r1.u64 = meta - 0x400;

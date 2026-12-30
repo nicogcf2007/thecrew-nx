@@ -44,6 +44,10 @@
 
 // Settings of the renderer that the game hooks also read (fh1_nativo_ganchos.cpp). The Vulkan build defines them
 // in fh1_nativo_dibujos.cpp, which this build leaves out: same names, types and defaults.
+REXCVAR_DEFINE_INT32(thecrew_reflejos_escala, 2, "FH1",
+                     "Times the game's size (1 to 4) of the picture of the surroundings the cars reflect: 128x128 in the game")
+    .range(1, 4)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(fh1_nativo_ps_solo_alfa, true, "FH1",
                     "Renderizador nativo: en las pasadas sin destino de color, el pixel shader sin las escrituras "
                     "de color (queda la prueba de alfa)");
@@ -3275,6 +3279,7 @@ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch
   // at exact 1280x720 saves ~45% VRAM per target and allows zero-copy image swaps with 1280x720 resolved textures.
   const uint32_t alto = (muestras > 1 || pitch == 1280u || pitch == kAnchoEscena)
                             ? (pitch == kAnchoEscena ? kAltoEscena : 720u)
+                            : (pitch == kAnchoReflejos && EscalaDeClase(pitch, muestras, base) != 1.0f) ? 320u
                             : std::min(kAltoMaximoDestino, std::max<uint32_t>(720, (pitch + 15) & ~15u));
   ImagenDk imagen;
   uint32_t flags = DkImageFlags_UsageRender | (muestras > 1 ? 0u : DkImageFlags_Usage2DEngine);
@@ -3286,7 +3291,7 @@ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch
     Rechazar(200 + formato, "color target format not supported yet");
     return nullptr;
   }
-  const float escala_dr = de_hud ? kEscalaHud : EscalaDeClase(pitch, muestras);
+  const float escala_dr = de_hud ? kEscalaHud : EscalaDeClase(pitch, muestras, base);
   // Port 593 (renut_dynamic_keep_sets): reuse a parked target matching this key & scale before allocating.
   for (auto [it, fin] = destinos_aparcados_.equal_range(clave); it != fin; ++it) {
     if (it->second.escala == escala_dr && it->second.formato == formato_host) {
@@ -3331,13 +3336,14 @@ ImagenDk* RenderDk::DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t
   const uint32_t ancho_img = (pitch == 1040u) ? 1024u : pitch;
   const uint32_t alto = (muestras > 1 || pitch == 1280u || pitch == kAnchoEscena)
                             ? (pitch == kAnchoEscena ? kAltoEscena : 720u)
+                            : (pitch == kAnchoReflejos && EscalaDeClase(pitch, muestras, base) != 1.0f) ? 320u
                             : (pitch == 1040u) ? 1024u
                                                : std::min(kAltoMaximoDestino, std::max<uint32_t>(720, (pitch + 15) & ~15u));
   ImagenDk imagen;
   // Both guest depth formats (24-bit fixed and float) as D24S8, as the Vulkan path does on the console. No
   // compression: untested on deko3d, and copies broke it on nouveau (HowToDeko3d.md, section 5.10).
   const uint32_t flags_z = FlagsZ(ancho_img, muestras);
-  const float escala_dr = de_hud ? kEscalaHud : EscalaDeClase(pitch, muestras);
+  const float escala_dr = de_hud ? kEscalaHud : EscalaDeClase(pitch, muestras, base);
   // Port 593 (renut_dynamic_keep_sets): reuse a parked depth target matching this key & scale before allocating.
   for (auto [it, fin] = profundidades_aparcadas_.equal_range(clave); it != fin; ++it) {
     if (it->second.escala == escala_dr) {
@@ -3926,6 +3932,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
   }
   EmitirCieloPendiente();  // a resolve reads the pass's target: the deferred sky goes in first
   if (lluvia_tono_) {
+    MedirExposicion(reg);
     PintarLluvia(reg);  // the-crew-nx: the rain's drops, over the frame the tone mapping has just drawn
   }
   LluviaTrasCopia(reg.rb_copy_control, reg.rb_copy_dest_base, reg.rb_copy_dest_info, reg.rb_surface_info);
@@ -4072,7 +4079,8 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
       // Dynamic resolution (fh1_dk_dr.h, EscalaDelDestino): the bloom and luminance chain's small resolves stay at the game's size,
       // filled by the stretching copy: scaled with the scene, the exposure and bloom taps that assume those sizes read
       // differently at each scale and the exposure swung at every change (the black flash and brighter edges, 2026-11-19).
-      float escala_destino = fh1::dr::EscalaDelDestino(destino_render->escala, x1 - x0, fs_copia_estirada_valido_);
+      float escala_destino = pitch == kAnchoReflejos && (info_color & 0xFFF) != kBaseResplandor ? destino_render->escala
+                                                      : fh1::dr::EscalaDelDestino(destino_render->escala, x1 - x0, fs_copia_estirada_valido_);
 #ifndef FH1_REPLAY
       if (fmt_destino == DkImageFormat_RGBA8_Unorm || fmt_destino == DkImageFormat_RGB10A2_Unorm) {
         const uint32_t bytes_resuelta = pitch_destino * alto_destino * 4u;
@@ -4112,7 +4120,11 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
       // Untiled tiling: this tile's rows of the full-height target are its EDRAM rows plus its band.
       const int32_t fx0 = x0 * kms, fy0 = (y0 + banda) * kms, fy1 = (y1 + banda) * kms;
       static const int32_t volcar = REXCVAR_GET(fh1_dk_volcar_copia);
-      if (volcar >= 0 && fotograma_ <= 1) {
+      bool anota_copia = volcar >= 0 && fotograma_ <= 1;
+#if defined(_WIN32)
+      anota_copia |= uint64_t(fotograma_) == lista_fotograma_;
+#endif
+      if (anota_copia) {
         REXLOG_INFO("[deko3d] copy {}: target base {:03X} format {} {}x{}, rows {}..{} (band {}) -> texture {:08X} "
                     "{}x{} at {},{} (destination base {:08X})",
                     numero_copia, info_color & 0xFFF, formato_color, destino_render->ancho, destino_render->alto, fy0,
@@ -6085,9 +6097,15 @@ void RenderDk::SoltarGemelos1x() {
 
 // ---- Dynamic resolution (fh1_dk_dr)
 
-float RenderDk::EscalaDeClase(uint32_t pitch, uint32_t muestras) const {
+float RenderDk::EscalaDeClase(uint32_t pitch, uint32_t muestras, uint32_t base) const {
   // Only the screen-sized single-sample targets (pitch 1280: the scene, the post chain, the final image and its HUD); the
   // shadow maps (1040), reflections (640) and the small chain keep the game's size.
+  // the-crew-nx: the surroundings the cars reflect, larger for a paint like PC's. The bloom chain shares the pitch,
+  // on a base of its own, and stays at the game's size.
+  if (pitch == kAnchoReflejos && muestras <= 1 && base != kBaseResplandor) {
+    static const float reflejos = float(std::clamp(int32_t(REXCVAR_GET(thecrew_reflejos_escala)), 1, 4));
+    return reflejos;
+  }
   return (escala_dr_ != 1.0f && muestras <= 1 && pitch >= 1280 && pitch < 1600) ? escala_dr_ : 1.0f;
 }
 
@@ -6103,10 +6121,10 @@ void RenderDk::SoltarDestinosEscalados() {
   const bool conservar_previa =
       dr_escala_previa_ != 1.0f && dr_escala_previa_ != escala_dr_ &&
       nucleo_.HolguraImagenes() >= (uint64_t(128) << 20);
-  const auto mover_o_soltar = [&](auto& mapa, auto& parque) {
+  const auto mover_o_soltar = [&](auto& mapa, auto& parque, uint32_t bits_base) {
     for (auto it = mapa.begin(); it != mapa.end();) {
       ImagenDk& imagen = it->second;
-      if (imagen.escala != EscalaDeClase(uint32_t(it->first & 0x3FFF), imagen.muestras)) {
+      if (imagen.escala != EscalaDeClase(uint32_t(it->first & 0x3FFF), imagen.muestras, uint32_t(it->first >> bits_base) & 0xFFF)) {
         AntesDeCambiarDestino(&imagen);
         OlvidarBandasDe(&imagen);
         if (conservar_previa && imagen.escala == dr_escala_previa_) {
@@ -6132,8 +6150,8 @@ void RenderDk::SoltarDestinosEscalados() {
       }
     }
   };
-  mover_o_soltar(destinos_, destinos_aparcados_);
-  mover_o_soltar(profundidades_, profundidades_aparcadas_);
+  mover_o_soltar(destinos_, destinos_aparcados_, 32);
+  mover_o_soltar(profundidades_, profundidades_aparcadas_, 20);
   for (auto it = resueltas_aparcadas_.begin(); it != resueltas_aparcadas_.end();) {
     const float e = it->second.imagen.escala;
     if (e != 1.0f && e != escala_dr_ && (!conservar_previa || e != dr_escala_previa_)) {

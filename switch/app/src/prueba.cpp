@@ -76,6 +76,9 @@ REXCVAR_DEFINE_INT32(thecrew_tirones_ms, 250, "The Crew",
                      "logs/rex/rex_profile.log (during the hitches). 0: no")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 #endif
+#if defined(_WIN32) && !defined(__SWITCH__)
+extern std::atomic<uint32_t> crew_muestra_cuadro;  // muestra.cpp
+#endif
 std::atomic<bool> crew_sin_dibujar{false};  // lo mira el motor en cada dibujo
 
 REXCVAR_DEFINE_INT32(thecrew_captura_s, 0, "The Crew",
@@ -113,11 +116,22 @@ const uint8_t* base_juego = nullptr;
 Reloj::time_point inicio;
 std::thread hilo;
 
+// Preguntar al sistema por una pagina no es gratis (en Windows, cerca de 1 ms): la que ya se vio vale medio segundo
+bool Existe(uint32_t a) {
+  struct Vista { uint32_t pagina = 0; Reloj::time_point hasta{}; };
+  thread_local Vista vistas[64];
+  const uint32_t pagina = a >> 12;
+  Vista& v = vistas[(pagina ^ pagina >> 6) & 63];
+  const auto ya = Reloj::now();
+  if (v.pagina == pagina && ya < v.hasta) return true;
+  if (!rex::memory::IsHostReadable(base_juego + a)) return false;
+  v = {pagina, ya + std::chrono::milliseconds(500)};
+  return true;
+}
 // Lectura segura de la memoria del juego: 0 si la pagina no existe
 uint32_t U(uint32_t a) {
-  if (a < 0x10000 || (a & 3)) return 0;
+  if (a < 0x10000 || (a & 3) || !Existe(a)) return 0;
   const uint8_t* p = base_juego + a;
-  if (!rex::memory::IsHostReadable(p)) return 0;
   uint32_t v;
   __builtin_memcpy(&v, p, 4);
   return __builtin_bswap32(v);
@@ -442,7 +456,14 @@ void Bucle(std::filesystem::path carpeta, int minutos, bool cede, std::function<
 }  // namespace
 
 namespace thecrew {
-bool EnEstado(const char* texto) { return Ruta().find(texto) != std::string::npos; }
+// Recorrer la maquina de estados son unas cien lecturas comprobadas, y cada una pregunta al sistema por la pagina: varios ms. Quien pregunta en cada
+// cuadro (garaje.cpp) recibe la ruta de hace 100 ms como mucho
+bool EnEstado(const char* texto) {
+  thread_local std::string ruta;
+  thread_local Reloj::time_point mirada{};
+  if (const auto ya = Reloj::now(); mirada == Reloj::time_point{} || ya - mirada > std::chrono::milliseconds(100)) ruta = Ruta(), mirada = Reloj::now();
+  return ruta.find(texto) != std::string::npos;
+}
 
 void Avisa(const std::string& t) {
   const std::lock_guard<std::mutex> g(avisos_m);
@@ -473,6 +494,9 @@ void thecrew::OlvidaTirones() {
 // Presentacion de cada cuadro
 extern "C" REX_FUNC(sub_83164230) {
   cuadros.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32) && !defined(__SWITCH__)
+  crew_muestra_cuadro.fetch_add(1, std::memory_order_relaxed);
+#endif
 #if defined(__SWITCH__)
   static const unsigned largo = unsigned(std::max(REXCVAR_GET(thecrew_tirones_ms), 0));
   if (largo && !cerrando.load(std::memory_order_relaxed)) {

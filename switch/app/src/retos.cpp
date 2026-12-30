@@ -21,6 +21,13 @@
 REXCVAR_DEFINE_BOOL(thecrew_retos_coge, true, "The Crew", "Pruebas: que las fichas de las arenas se cojan al pasar (sin ello se pueden mirar de cerca)");
 REXCVAR_DEFINE_BOOL(thecrew_retos_notas, false, "The Crew", "Pruebas: anotar los puntos de derrape y de salto");
 
+double crew_drag_valor(uint32_t que);  // manejo.cpp
+void crew_drag_jugador(uint32_t coche);
+void crew_drag_empieza();
+bool crew_drag_otra();
+int crew_drag_puntos();
+
+extern "C" REX_FUNC(sub_82345DC8);  // la mision en marcha, otra vez desde la salida
 extern "C" REX_FUNC(sub_8266BB30);  // busca una entidad por su numero
 extern "C" REX_FUNC(sub_82DD9B50);
 extern "C" REX_FUNC(sub_82360FF0);
@@ -28,6 +35,8 @@ extern "C" REX_FUNC(sub_835933B0);  // en que vistas sale un objeto dibujado (r4
 
 namespace {
 constexpr uint32_t kDerrape = 0x7D01, kAire = 0x7D02;  // PUNTOS en pc_guiones.py
+constexpr uint32_t kDrag = 0x7D10, kDragFin = 0x7D1D;  // ACELERON en pc_guiones.py: lo lleva drag.inc
+double g_drag = -99;  // cuando pregunto por ultima vez
 struct Reto {
   uint32_t que = 0;          // 0: ninguno en marcha
   double puntos = 0, visto = -99, cuadro = 0, vuelo = 0;
@@ -205,6 +214,16 @@ void crew_retos_cuadro(PPCContext& ctx, uint8_t* base) {
 #endif
   Sectores(ctx, base);
   const double t = Ahora();
+  if (t - g_drag < 3) {
+    const uint32_t nodo = Vehiculo(ctx, base).second, f = nodo ? uint32_t(REX_LOAD_U32(nodo + 0x84)) : 0;
+    if (f) crew_drag_jugador(REX_LOAD_U32(f + 0xB8));
+    if (crew_drag_otra()) {  // la ronda siguiente: los bloques del guion recuerdan por donde iban, asi que empieza como con Reintentar
+      PPCContext x = ctx;
+      x.r1.u64 = (ctx.r1.u32 - 0x200) & ~15u;
+      x.r3.u64 = REX_LOAD_U32(0x83AFE088);
+      sub_82345DC8(x, base);
+    }
+  }
   if (!g.que || t - g.visto > 5) return void(g.que = 0);
   const auto [v, nodo] = Vehiculo(ctx, base);
   const uint32_t f = v && nodo ? uint32_t(REX_LOAD_U32(nodo + 0x84)) : 0;
@@ -252,6 +271,7 @@ int crew_retos_puntos() { return g.que ? int(g.puntos) : -1; }
 extern "C" REX_FUNC(__imp__sub_82EDF8C0);
 extern "C" REX_FUNC(sub_82EDF8C0) {
   const uint32_t que = REX_LOAD_U32(ctx.r3.u32 + 0x14);
+  if (que >= kDrag && que < kDragFin) return void((g_drag = Ahora(), ctx.f1.f64 = crew_drag_valor(que)));
   if (que != kDerrape && que != kAire) return __imp__sub_82EDF8C0(ctx, base);
   if (g.que != que) Empieza(que);
   g.visto = Ahora();
@@ -264,6 +284,7 @@ extern "C" REX_FUNC(sub_82EC6AC0) {
   __imp__sub_82EC6AC0(ctx, base);
   if (REXCVAR_GET(thecrew_retos_notas)) REXLOG_INFO("[retos] la mision da {} puntos, la prueba {}", ctx.f1.f64, crew_retos_puntos());
   if (g.que) ctx.f1.f64 = std::floor(g.puntos);
+  else if (const int media = crew_drag_puntos(); media >= 0) ctx.f1.f64 = media;  // Drag: la media de la mejor ronda, en km/h
 }
 
 // Por donde va un guion: con las notas puestas queda escrito cada bloque que empieza o acaba (numero en +8)
@@ -278,6 +299,7 @@ extern "C" REX_FUNC(__imp__sub_82EF04D0);
 extern "C" REX_FUNC(sub_82EF04D0) {  // el bloque Start
   if (REXCVAR_GET(thecrew_retos_notas)) Vuelca(base, "empieza", ctx.r3.u32);
   g.que = 0;  // otra mision, o la misma otra vez: a contar de cero
+  crew_drag_empieza();
   __imp__sub_82EF04D0(ctx, base);
 }
 extern "C" REX_FUNC(__imp__sub_82CBB7D8);

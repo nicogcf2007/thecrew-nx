@@ -6,6 +6,9 @@
 // thread reads them and the renderer swaps in an image with the extra levels on top of the game's own. The game's
 // memory, its loading and its files do not change; without the file, nothing happens.
 //
+// The PC remade some textures (roads, pavements, trunks): for those the package brings every level (kEntera), and the
+// image takes none from the game. They come in a second, small package (texturas_calles.bin, herramientas/pc_calles.py).
+//
 // File: "CTPC", version 1, count, 0; then `count` sorted Entrada; then the data (one zstd frame each).
 
 #pragma once
@@ -17,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -40,8 +44,10 @@ class TexturasPc {
     uint32_t bytes = 0;        // decompressed: the extra levels, largest first, tightly packed blocks
     uint8_t extra = 0;         // levels added: 1 = twice the width and height, 2 = four times
     uint8_t formato = 0;       // guest format (18 DXT1, 20 DXT4_5)
-    uint16_t reservado = 0;
+    uint8_t clase = 0;         // kEntera, or 0
+    uint8_t paquete = 0;       // which file it is in: set when opening
   };
+  static constexpr uint8_t kEntera = 1;  // the levels go down to 1x1: they also replace the game's
   static_assert(sizeof(Entrada) == 24);
 
   // One texture asked for: the game's own levels (already untiled, in host byte order) wait here for the extra ones.
@@ -59,31 +65,44 @@ class TexturasPc {
 
   ~TexturasPc() { Parar(); }
 
-  // false (and a reason) without a valid file.
+  // Before Empezar(); false (and a reason) without a valid file. A later one wins over the ones before.
   bool Abrir(const std::string& ruta, std::string& motivo) {
-    archivo_ = std::fopen(ruta.c_str(), "rb");
-    if (!archivo_) {
+    std::FILE* f = archivos_.size() < 255 ? std::fopen(ruta.c_str(), "rb") : nullptr;
+    if (!f) {
       motivo = "no file";
       return false;
     }
     uint32_t c[4] = {};
-    if (std::fread(c, sizeof(c), 1, archivo_) != 1 || std::memcmp(c, "CTPC", 4) != 0 || c[1] != 1 || c[2] > 200000) {
+    std::vector<Entrada> suyas;
+    if (std::fread(c, sizeof(c), 1, f) != 1 || std::memcmp(c, "CTPC", 4) != 0 || c[1] != 1 || c[2] > 200000) {
       motivo = "not a texture package this program reads";
+      std::fclose(f);
       return false;
     }
-    indice_.resize(c[2]);
-    if (c[2] && std::fread(indice_.data(), sizeof(Entrada), indice_.size(), archivo_) != indice_.size()) {
-      indice_.clear();
-      motivo = "cut short";
+    suyas.resize(c[2]);
+    bool bien = !c[2] || std::fread(suyas.data(), sizeof(Entrada), suyas.size(), f) == suyas.size();
+    for (size_t i = 0; bien && i < suyas.size(); ++i) {
+      bien = i == 0 || suyas[i - 1].clave < suyas[i].clave;
+      suyas[i].paquete = uint8_t(archivos_.size());
+    }
+    if (!bien) {
+      motivo = "its index is cut short or out of order";
+      std::fclose(f);
       return false;
     }
-    for (size_t i = 1; i < indice_.size(); ++i) {
-      if (indice_[i - 1].clave >= indice_[i].clave) {
-        indice_.clear();
-        motivo = "index out of order";
-        return false;
-      }
-    }
+    archivos_.push_back(f);
+    std::vector<Entrada> todas;
+    todas.reserve(indice_.size() + suyas.size());
+    std::merge(suyas.begin(), suyas.end(), indice_.begin(), indice_.end(), std::back_inserter(todas),
+               [](const Entrada& a, const Entrada& b) { return a.clave < b.clave; });
+    todas.erase(std::unique(todas.begin(), todas.end(),
+                            [](const Entrada& a, const Entrada& b) { return a.clave == b.clave; }),
+                todas.end());
+    indice_ = std::move(todas);
+    return true;
+  }
+
+  bool Empezar(std::string& motivo) {
 #ifdef __SWITCH__
     // Below every other thread of the game (the idle one is 0x3F); 256 KB of stack are plenty for zstd.
     if (R_FAILED(threadCreate(&hilo_, [](void* yo) { static_cast<TexturasPc*>(yo)->Trabajar(); }, this, nullptr,
@@ -115,10 +134,15 @@ class TexturasPc {
   bool Pedir(Pedido&& p) {
     {
       std::lock_guard<std::mutex> cerrojo(candado_);
-      if (cola_.size() + hechos_.size() >= kEnEspera) {
+      const bool entera = p.entrada->clase & kEntera;  // these first: another picture, not the same with more detail
+      if (!entera && cola_.size() + hechos_.size() >= kEnEspera) {
         return false;
       }
-      cola_.push_back(std::move(p));
+      if (entera) {
+        cola_.push_front(std::move(p));
+      } else {
+        cola_.push_back(std::move(p));
+      }
     }
     hay_.notify_one();
     return true;
@@ -152,10 +176,10 @@ class TexturasPc {
 #endif
       vivo_ = false;
     }
-    if (archivo_) {
-      std::fclose(archivo_);
-      archivo_ = nullptr;
+    for (std::FILE* f : archivos_) {
+      std::fclose(f);
     }
+    archivos_.clear();
   }
 
  private:
@@ -193,18 +217,19 @@ class TexturasPc {
       leido.resize(e.comprimido);
       p.niveles_pc.resize(e.bytes);
       suelto.resize(e.bytes);
+      std::FILE* const archivo = archivos_[e.paquete];
 #ifdef _WIN32
-      const bool en_su_sitio = _fseeki64(archivo_, int64_t(e.posicion) * 16, SEEK_SET) == 0;
+      const bool en_su_sitio = _fseeki64(archivo, int64_t(e.posicion) * 16, SEEK_SET) == 0;
 #else
-      const bool en_su_sitio = fseeko(archivo_, off_t(e.posicion) * 16, SEEK_SET) == 0;
+      const bool en_su_sitio = fseeko(archivo, off_t(e.posicion) * 16, SEEK_SET) == 0;
 #endif
-      const bool bien = contexto && en_su_sitio && std::fread(leido.data(), 1, leido.size(), archivo_) == leido.size() &&
+      const bool bien = contexto && en_su_sitio && std::fread(leido.data(), 1, leido.size(), archivo) == leido.size() &&
                         ZSTD_decompressDCtx(contexto, suelto.data(), suelto.size(), leido.data(), leido.size()) ==
                             e.bytes;
       if (!bien) {
         p.niveles_pc.clear();
       } else {
-        const size_t mayor = e.extra == 2 ? size_t(e.bytes) / 5 * 4 : e.bytes;  // four times the area of the next one
+        const size_t mayor = e.clase & kEntera ? e.bytes : e.extra == 2 ? size_t(e.bytes) / 5 * 4 : e.bytes;  // four times the area of the next one
         const uint32_t bloque = e.formato == 18 ? 8 : 16;
         JuntarBloques(suelto.data(), p.niveles_pc.data(), mayor, bloque);
         JuntarBloques(suelto.data() + mayor, p.niveles_pc.data() + mayor, e.bytes - mayor, bloque);
@@ -221,7 +246,7 @@ class TexturasPc {
     ZSTD_freeDCtx(contexto);
   }
 
-  std::FILE* archivo_ = nullptr;
+  std::vector<std::FILE*> archivos_;
   std::vector<Entrada> indice_;
   std::mutex candado_;
   std::condition_variable hay_;

@@ -213,7 +213,7 @@ def monta(origen,destino,cuales,diga=print):
         if i in ya: diga(nombre(x),'ya esta'); continue
         b=lee(FPC,clave_zona(q))
         if not b: diga(nombre(x),q,'sin guion'); continue
-        r=sin_listas(Fcb(b).raiz); f={('%08X'%k) for k in bloques(r) if k not in C}
+        r=sin_listas(Fcb(b).raiz); pc_guiones.llegada(r); f={('%08X'%k) for k in bloques(r) if k not in C}
         if f: diga(nombre(x),'usa bloques que la 360 no tiene:',f); continue
         fi=fichas_de_arena(r,P)
         if fi: diga(nombre(x),fi,'fichas'); tr.d64.update({N.clave(m):m for m in ADORNOS})
@@ -282,6 +282,9 @@ def decorado(q,otros,destino,diga=print):
 def numeros(r):
     """los numeros de 32 bits de un arbol que pueden ser textos nuevos"""
     return {U(d) for o in anda(r) for _,d in o[1] if len(d)==4 and 0x934B<U(d)<0xA000}
+def sin_color(i,b):
+    """los avisos del Drag van en un cartel que no entiende las etiquetas de color y las ensena escritas"""
+    return re.sub('<[^>]*>','',b.decode('utf-16-le')).encode('utf-16-le') if 38593<=i<=38595 or 39015<=i<=39020 else b
 def textos(origen,destino,ids,diga=print):
     """los textos que usan las misiones, en todos los idiomas y en orden de numero"""
     from pc_coches import lee as uno; from pc_monta import indice; import pc_textos as Tx; from lzo1x import comprime
@@ -292,7 +295,7 @@ def textos(origen,destino,ids,diga=print):
         if b[:4]!=b'nbCF': continue
         try: ya=Tx.textos(b); a={i:v for p in('','_1') for i,v in Tx.textos(uno(W+'pc_ww/localization_patch%s.fat'%p,int(h,16))).items()}
         except (KeyError,TypeError): continue
-        m={i:a[i] for i in ids if i in a and i not in ya}
+        m={i:sin_color(i,a[i]) for i in ids if i in a and i not in ya}
         if not m: continue
         cuantos.append(len(m)); r=Fcb(b).raiz; t=r[2][0][0]; q=sorted({**ya,**m}.items()); n[h]=escribe((r[0],r[1],[(t,[(Tx.TX,v),(Tx.NU,struct.pack('<I',i))],[]) for i,v in q])); assert Tx.textos(n[h])=={**ya,**m}
     if n:

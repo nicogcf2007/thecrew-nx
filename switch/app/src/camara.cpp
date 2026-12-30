@@ -74,6 +74,7 @@ void Pon(uint8_t* base, uint32_t d, float f) {
 REXCVAR_DEFINE_DOUBLE(thecrew_interior_atras, -0.05, "The Crew", "Vista interior: metros que se echa atras la cabeza (negativo: hacia el volante; 0: como el juego parado)");
 REXCVAR_DEFINE_DOUBLE(thecrew_interior_abajo, 0.055, "The Crew", "Vista interior: metros que baja la cabeza en el Mustang GT 2011 y el Shelby GT500 2013 (los demas coches, como el juego)");
 REXCVAR_DEFINE_DOUBLE(thecrew_interior_velocidad, 0.0, "The Crew", "Vista interior: cuanto se acerca al volante con la velocidad (0: nada; 1: como el juego)");
+REXCVAR_DEFINE_BOOL(thecrew_nitro_wildrun, true, "The Crew", "Las motos y las preparaciones Monster, Drift y Drag tienen nitro");
 REXCVAR_DEFINE_DOUBLE(thecrew_interior_tirones, 0.25, "The Crew", "Vista interior: cuanto se levanta al acelerar, al frenar y con el nitro (0: nada; 1: como el juego)");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_alabeo, 0.72, "The Crew", "Vista desde la moto: cuanto se inclina la cabeza con ella (0: nada; 1: lo mismo)");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_cabeceo, 0.8, "The Crew", "Vista desde la moto: cuanto se levanta la cabeza en un caballito (0: nada; 1: lo mismo)");
@@ -182,13 +183,28 @@ extern "C" REX_FUNC(sub_8270FD10) {
 // (herramientas/pc_moto.py) llevan la del coche del que salieron: se cambia al montarlo.
 extern "C" REX_FUNC(__imp__sub_828114A0);
 extern "C" REX_FUNC(sub_828114A0) {
-  static constexpr uint32_t kMotos[] = {0x7937FEF, 0x7937FF0, 0x7938586, 0x793AA4F, 0x793E2FE, 0x793EC06, 0x79411E2, 0x79422AC,
-                                        0x7942447, 0x7942C5E, 0x79437A7, 0x7943A46, 0x7943D39, 0x794A4F3, 0x794B0C1, 0x794BE8C};  // en el orden de MOTOS
   const uint32_t e = ctx.r3.u32;
   if (uint32_t(REX_LOAD_U32(e + 0x2FC)) == 0x7903606 && !uint32_t(REX_LOAD_U32(e + 0x2F8)))
-    for (uint32_t i = 0; i < std::size(kMotos); ++i)
-      if (uint32_t(REX_LOAD_U32(e + 0x2EC)) == kMotos[i]) REX_STORE_U32(e + 0x2FC, 0x7E10070 + 0x100 * i);
+    if (const int i = moto::Cual(REX_LOAD_U32(e + 0x2EC)); i >= 0) REX_STORE_U32(e + 0x2FC, 0x7E10070 + 0x100 * i);
   __imp__sub_828114A0(ctx, base);
+}
+
+// El juego deja sin nitro a los coches «de serie» (node+0x9A9 a cero al montar el coche, y el indicador del velocimetro apagado). En PC estas
+// preparaciones no lo son, y las motos lo llevan con sus kits, que aqui no se pueden comprar
+extern "C" REX_FUNC(__imp__sub_8279A148);
+extern "C" REX_FUNC(sub_82842038);  // avisa(quien escucha, aparato del nitro, si o no)
+extern "C" REX_FUNC(sub_8279A148) {
+  const uint32_t nodo = ctx.r3.u32;
+  __imp__sub_8279A148(ctx, base);
+  const uint32_t w = REX_LOAD_U32(nodo + 0xF98), c = w ? uint32_t(REX_LOAD_U32(w + 0x4F4)) : 0;  // +0x218 el modelo, +0x228 la especialidad
+  if (!REXCVAR_GET(thecrew_nitro_wildrun) || !c || REX_LOAD_U8(nodo + 0x9A9) || uint64_t(REX_LOAD_U64(c + 0x228)) != 0x37568E) return;
+  const uint64_t m = REX_LOAD_U64(c + 0x218);
+  if (m - 0x7E20000 >= 45 * 16 && moto::Cual(m) < 0) return;  // garaje.cpp: kFamilias
+  REX_STORE_U8(nodo + 0x9A9, 1);
+  PPCContext x = ctx;
+  x.r1.u64 = (ctx.r1.u32 - 0x200) & ~15u;
+  x.r3.u64 = uint32_t(REX_LOAD_U32(0x83AFE088)) + 0x28A0, x.r4.u64 = nodo + 0xC10, x.r5.u64 = 1;
+  sub_82842038(x, base);
 }
 
 // Su campo de vision: en el modo 1 vuelve al de base, mas estrecho; con el giro no hace falta
@@ -234,12 +250,12 @@ extern "C" REX_FUNC(__imp__sub_82718F70) {
   const moto::Marcha m = moto::LeeMarcha();
   if (!m.cuando || moto::Ahora() - m.cuando > 200 || REX_LOAD_U32(c + 0x10C) == 1) return;
   using moto::V3;
-  constexpr double kSuelo = -.215, kEje = .75;
-  const V3 ojos{Real(base, c + 0x344), Real(base, c + 0x348), Real(base, c + 0x34C)}, pie{0, m.levanta >= 0 ? -kEje : kEje, kSuelo}, linea{0, 0, kSuelo};
-  V3 q = pie + moto::Gira(ojos - pie, {1, 0, 0}, m.levanta);
-  q = linea + moto::Gira(q - linea, {0, 1, 0}, -m.inclina) - ojos;
+  moto::Dibujo d = moto::LeeDibujo();
+  d.levanta = m.levanta, d.inclina = m.inclina;
+  const V3 ojos{Real(base, c + 0x344), Real(base, c + 0x348), Real(base, c + 0x34C)};
+  V3 q = d.Punto(ojos) - ojos;
   q = m.derecha * q.x + m.delante * q.y + m.arriba * q.z;  // el sitio va en los ejes del mundo
-  const double mueve[3] = {q.x, q.y, q.z}, gira[2] = {m.levanta * REXCVAR_GET(thecrew_moto_cabeceo), -m.inclina * REXCVAR_GET(thecrew_moto_alabeo)};
+  const double mueve[3] = {q.x, q.y, q.z}, gira[2] = {d.cabeceo + m.levanta * REXCVAR_GET(thecrew_moto_cabeceo), -m.inclina * REXCVAR_GET(thecrew_moto_alabeo)};
   for (uint32_t i = 0; i < 3; ++i) Pon(base, sitio + 4 * i, float(Real(base, sitio + 4 * i) + mueve[i]));
   for (int i = 0; i < 2; ++i) Pon(base, giros[i], float(Real(base, giros[i]) + gira[i]));
 }

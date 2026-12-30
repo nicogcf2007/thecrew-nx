@@ -8,8 +8,15 @@ import sys,os,struct; sys.path.insert(0,'herramientas')
 from pc_fichas import dec
 from pc_biblios import dato
 # los metalizados de la 360 por lo claro del canal mas alto (los de sus 480 colores): 01 muy oscuro ... 05 muy claro
-MATERIAL=((.205,0x6f0be23),(.29,0x6f0be24),(.37,0x6f0be22),(.43,0x6f0be20),(9,0x6f0be21))
-DE_PC={0x57df776,0x79387c9,0x57df774}      # metalizado y liso de PC (el cromado, el mate... son los mismos en las dos)
+MATERIAL=((.205,0x6f0be23),(.29,0x6f0be24),(.37,0x6f0be22),(9,0x6f0be20))
+DE_PC={0x57df776}      # el metalizado de PC (el cromado, el mate... son los mismos en las dos)
+MATE=0x57df774
+LISA=0x79387c9         # la pintura lisa de PC, que la 360 no tiene: alli son metalizados, y en sombra los rojos se van a negro
+# el juego no carga una ficha de material que no conozca (queda el de fabrica, sin barniz): la lisa ocupa el quinto metalizado, y los que lo usaban pasan al cuarto (con la luz de PC los
+# cinco se ven igual). SITIO: su numero para la luz (OverburnID). El 15 es el de las ventanas de los edificios: brillo pequeno y fuerte. luz_pc.py lo conoce
+QUINTO,CUARTO,SITIO=0x6f0be21,0x6f0be20,15
+LISO=[float(x) for x in os.environ.get('LISO','.52 1').split()]      # su color: ganancia y exponente
+PC='pc-origen/ext/global_db_patch_1/734E9B272C67528F.bin'
 TELAS={'Color_SeatInner','Color_SeatBorder','Color_Dashboard01','Color_Dashboard02'}
 # (medida con la barra a 0, medida con la barra llena): en la 360 y en PC, sacadas de los 428 coches que estan en las dos, exactas
 BARRAS={('SpecRoadValue','SpecAccel'):((19.02,8.408),(16.98,6.464)),('SpecRoadValue','SpecBraking'):((64.64,15.3),(53.22,15.64)),
@@ -76,9 +83,9 @@ def pinturas(B,F,suyas,diga=print):
         e=B.elem(F[k])[0]; c=campo(e,'hid_DTCTH_ClassName')
         if c and c[1]=='CItemUserDatasPartCarColor':
             q=campo(e,'RampColor1')
-            if not q or vec(*q) is None or material(k) not in DE_PC: continue
+            if not q or vec(*q) is None or material(k) not in DE_PC|{MATE}: continue
             a=vec(*q); b=color(a); e=cambia_campos(e,lambda n,c:color(c) if n in('RampColor1','RampColor2') else None)
-            r[k]=pon_material(e,ent(next(i for x,i in MATERIAL if max(b[:3])<x))); n+=1
+            r[k]=e if material(k)==MATE else pon_material(e,ent(next(i for x,i in MATERIAL if max(b[:3])<x))); n+=1
         elif any(campo(e,x) for x in TELAS):
             x=cambia_campos(e,lambda n,c:tela(c) if n in TELAS else None)
             if x!=e: r[k]=x; t+=1
@@ -86,7 +93,37 @@ def pinturas(B,F,suyas,diga=print):
             x=barras(e)
             if x!=e: r[k]=x; s+=1
     diga('pinturas:',n,'tapicerias:',t,'barras:',s); return r
+def lisas(B,F,P,hechas={},diga=print):
+    """-> las pinturas lisas de PC, tambien las de los coches de la 360, con el color de PC. P: las fichas de PC; hechas: las que ya cambio pinturas()"""
+    from pc_fichas import ent,h32
+    r={}; M,C=h32('MaterialID'),h32('RampColor1'); n=c=d=0; h=[]; E=lambda k:hechas.get(k) or B.elem(F[k])[0]
+    def busca(o,k):
+        return next((v for a,v in o[1] if a==k),None) or next((x for x in (busca(c,k) for c in o[2]) if x),None)
+    def material(i):
+        for _ in range(12):
+            if i not in F: return None
+            e=E(i); m=campo(e,'MaterialID')
+            if m: return int.from_bytes(m[1],'big') if m[1] else None
+            i=dato(e,'FatherArchetypeID')
+    for k in F:
+        e=E(k); q=campo(e,'hid_DTCTH_ClassName')
+        if not q or q[1]!='CItemUserDatasPartCarColor' or not campo(e,'RampColor1'): continue
+        m,a=(busca(P[k],x) for x in (M,C)) if k in P else (None,None)
+        if m and a and int.from_bytes(m[:4],'little')==LISA:
+            a=struct.unpack('<%df'%(len(a)//4),a); a=tuple(min(1.,LISO[0]*x**LISO[1]) for x in a[:3])+a[3:]
+            r[k]=pon_material(cambia_campos(e,lambda n,c:a[:len(c)] if n=='RampColor1' else None),ent(QUINTO)); n+=1
+        elif material(k)==QUINTO: r[k]=pon_material(e,ent(CUARTO)); c+=1
+        elif not campo(e,'MaterialID') and material(k): h.append((k,e,material(k)))
+    for k,e,m in h:      # los que heredan el material de uno que ha cambiado: el suyo de antes, escrito
+        i=dato(e,'FatherArchetypeID')
+        for _ in range(12):
+            if i in r and campo(r[i],'MaterialID'): r[k]=pon_material(e,ent(m)); d+=1; break
+            if i not in F or campo(E(i),'MaterialID'): break
+            i=dato(E(i),'FatherArchetypeID')
+    e=B.elem(F[QUINTO])[0]; r[QUINTO]=e[0],[x for x in e[1] if x[0]!='OverburnID']+[('OverburnID',26,bytes([SITIO]))],e[2]
+    diga('lisas:',n,'del quinto metalizado al cuarto:',c,'escritos:',d); return r
 if __name__=='__main__':
     import pc_coches as c, pc_monta as Mo; from fat_cambia import cambia; from lzo1x import comprime; from r2up import Biblio
     o,d=sys.argv[1:3]; R=Mo.R2[:16]; B=Biblio(c.lee(o,int(R,16))); de=Biblio(open('juego/ext/global_db/'+R+'.bin','rb').read()).fichas(); r=pinturas(B,B.fichas(),lambda i:i not in de)
+    from pc_fichas import fichas,Fcb; r.update(lisas(B,B.fichas(),fichas(Fcb(open(PC,'rb').read())),r))
     os.makedirs(os.path.dirname(os.path.abspath(d)),exist_ok=True); cambia(o,d,{R:B.cambia(r,[])},comprime=comprime); print('->',d)

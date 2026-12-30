@@ -382,7 +382,7 @@ class RenderDk final : public DestinosNativos {
   // Dynamic resolution (fh1_dk_destinos.cpp, "Dynamic resolution"): the scale a render target of this pitch and sample
   // count is made at now (1 for everything but the screen-sized targets), the governor at each Swap, and the targets
   // dropped when the scale changes.
-  float EscalaDeClase(uint32_t pitch, uint32_t muestras) const;
+  float EscalaDeClase(uint32_t pitch, uint32_t muestras, uint32_t base) const;
   void GobernarResolucion();
   void SoltarDestinosEscalados();
   void DestruirImagen(ImagenDk& imagen);
@@ -643,6 +643,8 @@ class RenderDk final : public DestinosNativos {
   // its Swap, the scene's final target and its depth are images of kAnchoHud x kAltoHud (kClaveHud in the keys).
   bool ActivarHud(uint32_t info_z);
   static constexpr uint64_t kClaveHud = uint64_t(1) << 48;
+  static constexpr uint32_t kBaseResplandor = 0x222;  // EDRAM base of the bloom chain, which shares that pitch
+  static constexpr uint32_t kAnchoReflejos = 160;  // pitch of the pass of the surroundings the cars reflect (128x128)
   bool hud_activo_ = false;
   bool hud_escena_ = false;  // this frame has drawn a scene
   bool hud_luz_ = false;     // then lit it (7e3 floats at base 0)
@@ -693,9 +695,12 @@ class RenderDk final : public DestinosNativos {
   bool CrearRuidoLluvia();
   void MojarSuelo(const uint32_t* r);
   void PintarLluvia(const RegistrosCopia& reg);
-  void PasadaLluvia(const std::array<const ImagenDk*, 3>& destinos, uint32_t n, const DkBlendState* mezclas,
+  float Exposicion();  // fh1_dk_exposicion.cpp
+  void MedirExposicion(const RegistrosCopia& reg);
+  void PasadaLluvia(const std::array<const ImagenDk*, 4>& destinos, uint32_t n, const DkBlendState* mezclas,
                     uint32_t mascaras, const DkShader* vs, const DkShader* fs,
-                    const std::array<const ImagenDk*, 3>& texturas, DkGpuAddr datos, uint32_t vertices);
+                    const std::array<const ImagenDk*, 3>& texturas, DkGpuAddr datos, uint32_t vertices,
+                    DkGpuAddr bufer = 0, uint32_t bytes = 0);
   void GuardarCacheSiHaceFalta(bool ya);
   void InformePeriodico();
 
@@ -724,6 +729,9 @@ class RenderDk final : public DestinosNativos {
   // FH1-nx: a game shader's GLSL (from the package, by the container's hash), the constants it declares and what it
   // binds. `listo` once read; `glsl` empty if the package does not have it.
   struct InfoShader {
+#if defined(_WIN32)
+    uint32_t recarga = 0;
+#endif
     struct TexturaPre {
       uint16_t tipo = 0;             // 0 = kSinPalabra (empty), else 12/13/14
       uint8_t registro = 0;          // 0..31
@@ -1607,7 +1615,23 @@ class RenderDk final : public DestinosNativos {
   // FH1-nx: shader constants written and not yet compared (PeticionDibujo::constantes_sucias, EmpujarSucias).
   std::array<uint64_t, 8> constantes_pendientes_{};
   void PonerColorPc(uint32_t* constantes);  // the-crew-nx: thecrew_color_pc
-  std::array<float, 4> color_pc_juego_{}, color_pc_puesto_{};
+#if defined(_WIN32)
+  void RecargarParche(const EntradaShader& entrada, InfoShader& info);
+  uint64_t lista_fotograma_ = 0;  // the-crew-nx: PC tests, the frame whose passes and resolves are logged
+  void AjustarPruebas(uint32_t* constantes, uint64_t huella);  // the-crew-nx: ajuste.txt
+#endif
+  void DevolverColorPc(uint32_t* constantes);
+  static constexpr uint32_t kColorPcPalabra = 70 * 4;
+  std::array<uint32_t, 12> color_pc_juego_{}, color_pc_puesto_{};
+  bool color_pc_prestado_ = false;
+  // the-crew-nx: the automatic exposure. exposicion_estado_: 1 ready, 2 off; exposicion_cuadro_: the frame being measured, 0 none.
+  int32_t exposicion_estado_ = 0;
+  uint64_t exposicion_cuadro_ = 0, exposicion_ns_ = 0;
+  float exposicion_ = 1.0f, exposicion_meta_ = 1.0f, exposicion_con_ = 1.0f;
+  DkMemBlock exposicion_bloque_ = nullptr;
+  const uint8_t* exposicion_cpu_ = nullptr;
+  DkShader fs_exposicion_{};
+  ImagenDk exposicion_imagen_;
   // the-crew-nx: the rain. lluvia_paso_: 1 the frame's G-buffer is resolved, 2 its linear depth too, 0 nothing to wet.
   uint32_t lluvia_paso_ = 0;
   int32_t lluvia_shaders_ = 0;  // 1 compiled, 2 failed
@@ -1615,9 +1639,10 @@ class RenderDk final : public DestinosNativos {
   std::array<uint32_t, 3> lluvia_vista_{};
   std::array<uint32_t, 4> lluvia_base_{};  // colour, normals, material, linear depth
   std::array<float, 16> lluvia_camara_{};
-  DkShader fs_lluvia_suelo_{}, vs_lluvia_{}, fs_lluvia_{};
+  DkShader fs_lluvia_suelo_{}, fs_lluvia_reflejo_{}, vs_lluvia_{}, fs_lluvia_{}, vs_limpia_{}, fs_limpia_{};
   ImagenDk lluvia_ruido_;  // the puddles' noise, 256x256
-  uint32_t color_pc_anotado_ = ~0u;
+  ImagenDk lluvia_moja_;   // how wet each pixel of the ground is, for its reflections
+  bool lluvia_moja_lista_ = false;
   // Shader literal overlay state in sombra_vs_/sombra_ps_ (avoids register_file mutate+restore double-dirtying).
   const EntradaShader* lit_vs_actual_ = nullptr;
   const EntradaShader* lit_ps_actual_ = nullptr;
