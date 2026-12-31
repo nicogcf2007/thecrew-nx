@@ -16,12 +16,14 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
+#include <rex/kernel/xboxkrnl/video.h>
 #include "limpia.h"
 #include "thecrew_init.h"
 
 REXCVAR_DEFINE_BOOL(thecrew_limpiaparabrisas, true, "The Crew", "Limpiaparabrisas de la version de PC cuando llueve (datos/limpia.bin)");
 
 std::atomic<uint64_t> crew_limpia_filtro[64];
+extern std::atomic<uint32_t> crew_interior_cuadro;  // camara.cpp
 
 namespace {
 struct Pieza {
@@ -44,6 +46,62 @@ crew::VistaLimpia g_vistas[8];
 crew::VistaLimpia g_ultima;
 uint32_t g_falta = 0, g_faltas = 0, g_camaras = 0;
 constexpr uint32_t kAguanta = 12;  // cuadros
+
+// Desde dentro la camara va fija al coche. Pero la pieza que llega con ella puede ser de un cuadro antes o despues: a 100 km/h, un metro, y los limpiaparabrisas
+// saltaban hacia arriba o se metian en el cristal (prueba 21). Se guarda donde va la camara en el coche, y a cada sitio nuevo se le quita el paso de mas o de menos
+struct Dentro {
+  bool hay = false;
+  uint32_t cual = 0, malos = 0;
+  double sitio[3] = {};                 // de la camara a la pieza, en los ejes del coche
+  double antes[3] = {}, pasos[3][3] = {};  // donde estaba el coche, y lo que ha andado en los ultimos cuadros (en el mundo)
+} g_dentro;
+
+double Largo(const double* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+
+// d: de la camara a la pieza, en el mundo. Lo corrige; false si no puede ser el coche en el que se va
+bool Asienta(const Pieza& p, double (&d)[3]) {
+  Dentro& g = g_dentro;
+  double s[3], paso[3];
+  const auto Al = [&p](const double* v, double* sale) {
+    for (uint32_t i = 0; i < 3; ++i) sale[i] = v[0] * p.r[i][0] + v[1] * p.r[i][1] + v[2] * p.r[i][2];
+  };
+  Al(d, s);
+  for (uint32_t k = 0; k < 3; ++k) paso[k] = p.p[0][k] + p.p[1][k] - g.antes[k];
+  if (!g.hay || g.cual != p.cual || g.malos > 45 || Largo(paso) > 60) {
+    if (Largo(s) > 4) return false;  // otro coche
+    g = {}, g.hay = true, g.cual = p.cual;
+    std::copy_n(s, 3, g.sitio);
+    for (uint32_t k = 0; k < 3; ++k) g.antes[k] = p.p[0][k] + p.p[1][k];
+    return true;
+  }
+  double mejor[3], menos = 1e9;
+  const auto Prueba = [&](const double* mundo, double signo) {
+    double q[3], falta = 0;
+    Al(mundo, q);
+    for (uint32_t i = 0; i < 3; ++i) q[i] = s[i] + signo * q[i], falta += (q[i] - g.sitio[i]) * (q[i] - g.sitio[i]);
+    if (falta < menos) menos = falta, std::copy_n(q, 3, mejor);
+  };
+  Prueba(paso, 0);
+  const double dos[3] = {paso[0] + g.pasos[0][0], paso[1] + g.pasos[0][1], paso[2] + g.pasos[0][2]};
+  for (const double signo : {-1., 1.}) {
+    Prueba(paso, signo), Prueba(dos, signo);
+    for (const auto& a : g.pasos) Prueba(a, signo);
+  }
+  menos = std::sqrt(menos);
+  if (Largo(s) > 8 && menos > 1.5) return false;
+  std::copy_n(g.pasos[1], 3, g.pasos[2]), std::copy_n(g.pasos[0], 3, g.pasos[1]), std::copy_n(paso, 3, g.pasos[0]);
+  for (uint32_t k = 0; k < 3; ++k) g.antes[k] = p.p[0][k] + p.p[1][k];
+  // Lo que queda es el cabeceo de la camara (unos centimetros) o, si es mas, un dato malo: no se le hace caso, salvo que se repita (otra vista)
+  if (menos > .25) ++g.malos;
+  else {
+    g.malos = 0;
+    // parado no hay cuadro que valga: es el bueno
+    const double parte = Largo(paso) < .02 ? 1 : .3;
+    for (uint32_t i = 0; i < 3; ++i) g.sitio[i] += (mejor[i] - g.sitio[i]) * parte;
+  }
+  for (uint32_t k = 0; k < 3; ++k) d[k] = g.sitio[0] * p.r[0][k] + g.sitio[1] * p.r[1][k] + g.sitio[2] * p.r[2][k];
+  return true;
+}
 
 float Real(const uint8_t* p) {
   uint32_t u;
@@ -131,6 +189,12 @@ void crew_limpia_camara(const uint8_t* datos) {
     const double lejos = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
     if (lejos < cerca) cerca = lejos, mejor = &g_piezas[i], std::copy_n(q, 3, d);
   }
+  static uint32_t s_corregidos = 0;
+  if (const uint32_t en = crew_interior_cuadro.load(); en && uint32_t(rex::kernel::xboxkrnl::VdSwapCount()) + 1 - en <= 3) {
+    const double era[3] = {d[0], d[1], d[2]};
+    if (mejor && !Asienta(*mejor, d)) mejor = nullptr;
+    if (mejor && std::hypot(era[0] - d[0], era[1] - d[1], era[2] - d[2]) > .1) ++s_corregidos;
+  } else g_dentro.hay = false;
   g_cuantas = 0;
   crew::VistaLimpia& v = g_vistas[g_vista++ % std::size(g_vistas)];
   v.hay = mejor != nullptr, v.vez = g_vista;
@@ -138,7 +202,7 @@ void crew_limpia_camara(const uint8_t* datos) {
     v.camara[i] = float(c[i]);
     for (uint32_t k = 0; k < 3; ++k) v.ejes[3 * i + k] = float(e[i][k]);
   }
-  if (++g_camaras % 3000 == 0) REXLOG_INFO("[limpia] {} de {} cuadros sin la pieza colocada a tiempo", g_faltas, g_camaras);
+  if (++g_camaras % 3000 == 0) REXLOG_INFO("[limpia] {} de {} cuadros sin la pieza colocada a tiempo; {} corregidos desde dentro", g_faltas, g_camaras, s_corregidos);
   if (!mejor) {
     if (!g_ultima.hay || ++g_falta > kAguanta) return;
     ++g_faltas;

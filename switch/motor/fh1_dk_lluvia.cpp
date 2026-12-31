@@ -251,7 +251,8 @@ void main() {
     vec3 a = sitio(q);
     techo += a.z > -60.0 && a.z < (u.vista.x > 0.5 ? -2.5 : 0.0) && mira(q, a) < -0.6 ? 1.0 : 0.0;
   }
-  float cae = u.cantidad.z * clamp(2.5 - 0.5 * techo, 0.0, 1.0);
+  // What is already on the glass stays there: the leaves over the road looked like a roof for a frame and all of it blinked (test 21).
+  float cae = u.cantidad.z * (u.vista.x > 0.5 && i >= GOTAS + SALPICA ? 1.0 : clamp(2.5 - 0.5 * techo, 0.0, 1.0));
   if (cae <= 0.0) return;
   vec3 h = azar3(float(i) + 1.0);
   if (i < GOTAS) {

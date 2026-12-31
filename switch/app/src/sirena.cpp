@@ -1,7 +1,8 @@
 // La sirena y las luces de los coches de policia que conduce el jugador (los de Calling All Units, de la version de PC). El juego de la 360 ya sabe hacerlo con sus
 // patrullas: un byte del coche enciende el sonido (+0x358, condicion 12 de los sonidos), un mensaje a sus piezas enciende las luces animadas (82790890) y una luz
 // que cuelga del coche va cambiando de color (82387C78 y 8278A830). A los del jugador no se lo ponia nadie.
-// Se enciende y se apaga pulsando la palanca izquierda: en esta version del juego el jugador no tiene claxon (el byte +0x357 solo lo ponen los demas coches).
+// Se enciende y se apaga pulsando la palanca izquierda. En los demas coches la palanca es el claxon, mientras se mantiene: el byte +0x357 (condicion 11 de los
+// sonidos), que en esta version del juego solo lo ponen los demas coches.
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -38,7 +39,8 @@ constexpr float kColores[][4] = {{0.f, .788f, .204f, .204f},   {.128f, .788f, .2
 
 uint32_t g_coche = 0, g_ref = 0;  // el coche con la sirena; y la referencia a su luz
 bool g_puesta = false;
-std::atomic<bool> g_pide{false};
+std::atomic<bool> g_pide{false}, g_pulsada{false};
+bool g_policia = false;
 
 void Pon(uint8_t* base, uint32_t d, float f) { REX_STORE_U32(d, std::bit_cast<uint32_t>(f)); }
 
@@ -103,15 +105,13 @@ void Enciende(const PPCContext& ctx, uint8_t* base, uint32_t coche, bool si) {
 }
 }  // namespace
 
-// Lo que se lee del mando (prueba.cpp): cuenta al soltar la palanca, y no si a la vez se pulso la otra (camara libre)
+// Lo que se lee del mando (prueba.cpp): cuenta nada mas pulsar la palanca (al soltarla parecia tardar un segundo, prueba 21), y no si ya estaba pulsada la otra (camara libre)
 void crew_sirena_mando(const uint8_t* e) {
-  static bool baja = false, otra = false;
+  static bool baja = false;
   const bool izq = e[5] & 0x40, der = e[5] & 0x80;
-  if (izq) baja = true, otra = otra || der;
-  else if (baja) {
-    if (!otra) g_pide.store(true);
-    baja = otra = false;
-  }
+  if (izq && !baja && !der) g_pide.store(true);
+  baja = izq;
+  g_pulsada.store(izq && !der);
 }
 // Cada cuadro, en el hilo principal (libre.cpp, 827234E0: solo conduciendo)
 void crew_sirena_cuadro(const PPCContext& ctx, uint8_t* base) {
@@ -123,7 +123,8 @@ void crew_sirena_cuadro(const PPCContext& ctx, uint8_t* base) {
   if (coche != g_coche) g_coche = coche, g_puesta = false, g_ref = 0;  // otro coche (o ninguno): la luz del de antes se va con el
   if (!piezas) return;
   const uint64_t modelo = REX_LOAD_U64(piezas + 0x218);
-  if (std::find(std::begin(kModelos), std::end(kModelos), modelo) == std::end(kModelos)) return;
+  g_policia = std::find(std::begin(kModelos), std::end(kModelos), modelo) != std::end(kModelos);
+  if (!g_policia) return;
   if (pide) Enciende(ctx, base, coche, !g_puesta);
   else if (static uint32_t s_vez = 0; ++s_vez % 16 == 0) Luces(ctx, base, coche, g_puesta);  // las piezas llegan mas tarde que el coche, y cambian al tunearlo
   if (!g_puesta) return;
@@ -143,6 +144,15 @@ extern "C" REX_FUNC(__imp__sub_82E54C90);
 extern "C" REX_FUNC(sub_82E54C90) {
   if (g_puesta && REX_LOAD_U32(ctx.r3.u32 + 0x1B0) == 12 && REX_LOAD_U32(ctx.r3.u32 + 0x208) == g_coche) {
     REX_STORE_U8(ctx.r3.u32 + 0x180, 1);
+    return;
+  }
+  if (!g_policia && REX_LOAD_U32(ctx.r3.u32 + 0x1B0) == 11 && g_coche && REX_LOAD_U32(ctx.r3.u32 + 0x208) == g_coche && REXCVAR_GET(thecrew_sirena)) {
+    const bool suena = g_pulsada.load();
+    if (static bool s_antes = false; s_antes != suena) {
+      s_antes = suena;
+      REXLOG_INFO("[claxon] {}", suena ? "suena" : "calla");
+    }
+    REX_STORE_U8(ctx.r3.u32 + 0x180, suena);
     return;
   }
   __imp__sub_82E54C90(ctx, base);

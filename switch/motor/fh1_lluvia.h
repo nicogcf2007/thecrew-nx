@@ -1,7 +1,8 @@
 // the-crew-nx: when it rains, and how much of each thing there is meanwhile (fh1_dk_lluvia.cpp draws it).
 //
 // The times of the transitions are the PC version's (CITEntityWeatherSettings, BadWeatherTransition); how often it rains
-// is not in its data, so it is a choice: every 8 to 16 minutes, for 3 to 6.
+// is not in its data, so it is a choice: every 8 to 16 minutes, for 7 to 12. The puddles take some two minutes to
+// form and four to dry (test 21: the PC's times, 25 and 60 s, looked abrupt).
 #pragma once
 
 #include <algorithm>
@@ -25,7 +26,7 @@ class Lluvia {
     if (ahora >= cambia_) {
       llueve_ = !llueve_;
       desde_ = ahora;
-      cambia_ = ahora + (llueve_ ? Azar(180.0, 360.0) : Azar(480.0, 960.0));
+      cambia_ = ahora + (llueve_ ? Azar(420.0, 720.0) : Azar(480.0, 960.0));
     }
     const bool quiere = modo == 2 || (modo == 1 && llueve_);
     if (quiere != queria_) {
@@ -40,10 +41,10 @@ class Lluvia {
       Hacia(nube_, quiere ? 1.0f : 0.0f, paso / 20.0f);
       Hacia(gotas_, quiere && nube_ > 0.6f ? 1.0f : 0.0f, paso / (quiere ? 6.0f : 3.0f));
       if (!quiere || gotas_ > 0.2f) {
-        Hacia(mojado_, quiere ? 1.0f : 0.0f, quiere ? paso / 12.0f : va > 4.0 ? paso / 45.0f : 0.0f);
+        Hacia(mojado_, quiere ? 1.0f : 0.0f, quiere ? paso / 35.0f : va > 20.0 ? paso / 240.0f : 0.0f);
       }
-      if (!quiere || mojado_ > 0.7f) {
-        Hacia(charcos_, quiere ? 1.0f : 0.0f, quiere ? paso / 25.0f : va > 12.0 ? paso / 60.0f : 0.0f);
+      if (!quiere || mojado_ > 0.6f) {
+        Hacia(charcos_, quiere ? 1.0f : 0.0f, quiere ? paso / 120.0f : va > 30.0 ? paso / 200.0f : 0.0f);
       }
     }
     crew_lluvia_nube.store(nube_, std::memory_order_relaxed);
