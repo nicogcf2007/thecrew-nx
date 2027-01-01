@@ -20,8 +20,10 @@
 #include <rex/logging.h>
 
 #include "moto.h"
+#include "rociada.h"
 #include "thecrew_init.h"
 
+REXCVAR_DEFINE_DOUBLE(thecrew_monster_eje, 1.6, "The Crew", "Lo deprisa que suben y bajan, como mucho, las ruedas y los ejes de los Monster Truck respecto al coche, en m/s (0: como los deja el juego)");
 REXCVAR_DEFINE_BOOL(thecrew_moto_fisica, true, "The Crew", "Las motos se conducen como motos: gira la inclinacion, no las ruedas");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_agarre, 1.75, "The Crew", "Motos: cuanto gira cada grado de inclinacion (1: como una de verdad)");
 REXCVAR_DEFINE_DOUBLE(thecrew_moto_derrape, 1.0, "The Crew", "Motos: cuanto derrapan con el freno de mano, o con gas a fondo y el stick a tope (0: nada; 1: hasta unos 40 grados)");
@@ -497,6 +499,14 @@ extern "C" REX_FUNC(sub_83499ED0) {
   if (moto) g.juego = Real(base, c.veh + 0xA4), Pon(base, c.veh + 0xA4, std::clamp(g.direccion / .55, -1., 1.));
 }
 
+// Donde se dibuja una rueda, 83414990(donde lo deja, el vehiculo, su goma, la rueda): a la altura de +0x68. La fisica llama al original
+extern "C" REX_FUNC(__imp__sub_83414990);
+extern "C" REX_FUNC(sub_83414990) {
+  const uint32_t goma = ctx.r5.u32, rueda = ctx.r6.u32;
+  __imp__sub_83414990(ctx, base);
+  if (rueda && Real(base, goma + 0x3D8) > .6f) Alisa(base, rueda, ctx.r3.u32 + 8);
+}
+
 // Las huellas y el polvo de cada rueda, 82461D38(r4 el estado de la rueda: +12 donde pisa, +48 y +49 si marca; r6 la matriz del coche): el juego deja dos
 // rodadas a 18 cm de la moto. Se pasan las dos al centro y solo marca una
 extern "C" REX_FUNC(__imp__sub_82461D38);
@@ -504,6 +514,8 @@ extern "C" REX_FUNC(sub_82461D38) {
   const uint32_t rueda = ctx.r4.u32, matriz = ctx.r6.u32;
   static std::array<std::pair<uint32_t, V3>, 8> corrida;  // lo que se movio la vez anterior: el juego mira cuanto avanza
   auto& c = corrida[rueda / 176 % corrida.size()];
+  const float pisa[3] = {Real(base, rueda + 12), Real(base, rueda + 16), Real(base, rueda + 20)};
+  crew_rociada_rueda(rueda, pisa);
   if (c.first == rueda) Escribe(base, rueda + 12, Lee(base, rueda + 12) - c.second);
   __imp__sub_82461D38(ctx, base);
   c.first = 0;

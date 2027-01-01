@@ -10,6 +10,29 @@ Llanta LeeLlanta(uint8_t* base, uint32_t veh, uint32_t i) {
   const uint32_t rueda = REX_LOAD_U32(veh + 0x240) + i * kRueda, gomas = REX_LOAD_U32(veh + 0x23C), goma = gomas ? uint32_t(REX_LOAD_U32(gomas + 0xE0 * i + 0xCC)) : 0;
   return {Lee(base, rueda + 0x60), goma ? Real(base, goma + 0x3D8) : 0.f, Real(base, rueda + 0x1A0)};
 }
+// Para el juego la rueda es un rayo: al pasar por un bordillo sube entera de un cuadro a otro (12 cm en 33 ms) y la barra que une las dos pegaba un tiron (prueba 21). Una goma
+// de metro y medio lo rodea: su altura se alisa y no va mas deprisa que thecrew_monster_eje
+void Alisa(uint8_t* base, uint32_t rueda, uint32_t sale) {
+  const double tope = REXCVAR_GET(thecrew_monster_eje), z = Real(base, rueda + 0x68);
+  if (tope <= 0) return;
+  using Reloj = std::chrono::steady_clock;
+  static struct { uint32_t rueda = 0; double z = 0; Reloj::time_point cuando{}; } todas[32];
+  static std::mutex cierra;
+  const auto ahora = Reloj::now();
+  std::lock_guard<std::mutex> l(cierra);
+  auto* m = todas;
+  for (auto& t : todas) {
+    if (t.rueda == rueda) { m = &t; break; }
+    if (t.cuando < m->cuando) m = &t;
+  }
+  const double pasa = std::chrono::duration<double>(ahora - m->cuando).count(), dt = std::min(pasa, .045);
+  if (m->rueda != rueda || pasa > 1.5 || std::abs(z - m->z) > .6) m->z = z;
+  else if (dt < .004) ;  // otra vez en el mismo cuadro: lo mismo
+  else m->z += std::clamp((z - m->z) * (1 - std::exp(-dt / .05)), -tope * dt, tope * dt);
+  if (m->rueda != rueda || pasa >= .004) m->cuando = ahora;
+  m->rueda = rueda;
+  Pon(base, sale, Real(base, sale) + m->z - z);
+}
 // Los cilindros siguen a la suspension, y la caja de la lista los abarca
 void Rueda(uint8_t* base, const Vehiculo& c) {
   const uint32_t cuerpo = REX_LOAD_U32(c.ctl + 0x18), lista = cuerpo ? uint32_t(REX_LOAD_U32(cuerpo + 0x10)) : 0;

@@ -18,6 +18,7 @@
 
 #include <rex/kernel/xboxkrnl/video.h>
 #include "limpia.h"
+#include "rociada.h"
 #include "thecrew_init.h"
 
 REXCVAR_DEFINE_BOOL(thecrew_limpiaparabrisas, true, "The Crew", "Limpiaparabrisas de la version de PC cuando llueve (datos/limpia.bin)");
@@ -175,6 +176,8 @@ void crew_limpia_pieza(uint32_t ficha, const uint8_t* giro, const uint8_t* sitio
 
 // La camara del cuadro, con las piezas ya puestas (oclusion.cpp). datos: derecha, arriba y detras (cuatro reales cada uno), y en +0x48 su sitio
 void crew_limpia_camara(const uint8_t* datos) {
+  const float aqui[3] = {Real(datos + 0x48), Real(datos + 0x4C), Real(datos + 0x50)};
+  crew_rociada_camara(aqui);
   std::lock_guard<std::mutex> l(g_cierra);
   if (!g_archivo.load(std::memory_order_relaxed)) return;
   double e[3][3], c[3], d[3] = {}, cerca = 15;

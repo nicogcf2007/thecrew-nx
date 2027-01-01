@@ -297,6 +297,11 @@ extern "C" REX_FUNC(__imp__sub_827F1980) {
       for (V3& e : suyo) e = Gira(e, {1, 0, 0}, moto.basculante);
     }
     if (tablero) q = q + V3{0, -.7071, .7071} * REXCVAR_GET(thecrew_moto_tablero);
+    // La pantalla de la S1000RR (y la de policia) llega hasta debajo de la esfera de las vueltas, y por delante la tapaba (prueba 21): solo lo que asoma a su derecha
+    if (tablero && (cual == 4 || cual == 15)) {
+      q.x += .019;
+      for (V3& e : suyo) e.x *= .66;
+    }
     if (tablero || bastidor || !puesta) {
       q = moto.dibujo.Punto(q);
       for (V3& e : suyo) e = moto.dibujo.Eje(e);

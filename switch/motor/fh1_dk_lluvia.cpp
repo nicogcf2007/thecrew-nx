@@ -29,6 +29,7 @@
 #include "fh1_lluvia.h"
 #include "fh1_nativo_xenos.h"
 #include "limpia.h"
+#include "rociada.h"
 
 REXCVAR_DEFINE_INT32(thecrew_lluvia, 1, "The Crew",
                      "Lluvia de la version de PC: 0 = nunca (como en la 360), 1 = de vez en cuando, 2 = siempre");
@@ -47,6 +48,7 @@ std::atomic<float> crew_lluvia_nube{0.0f}, crew_lluvia_gotas{0.0f}, crew_lluvia_
 extern std::atomic<float> crew_hora_juego;  // fh1_dk_dibujos.cpp
 extern std::atomic<uint32_t> crew_interior_cuadro;  // camara.cpp: the last frame seen from inside the car
 
+REXCVAR_DECLARE(int32_t, thecrew_rociada);  // rociada.cpp
 REXCVAR_DECLARE(int32_t, thecrew_rayos);  // fh1_dk_rayos.cpp
 bool crew_rayos_hay();
 
@@ -343,6 +345,79 @@ void main() {
 }
 )";
 
+// The water the wheels throw with the ground wet: each wheel's drops are born where it was a moment ago and keep part of its speed. Most are mist, soft and
+// growing; one in four, a drop that leaves a streak. 6 vertices each, kRocio for every wheel.
+constexpr uint32_t kRocio = 44;
+constexpr const char* kVsRociada = R"(
+struct Rueda { vec4 sitio, marcha; };
+layout(std430, binding = 0) readonly buffer Ruedas { Rueda r[]; };
+layout(binding = 1) uniform sampler2D t_fondo;
+layout(location = 0) out vec4 v_dato;  // across, along, strength, distance
+layout(location = 1) flat out float v_gota;
+vec3 azar3(float n) {
+  vec3 q = fract(vec3(n) * vec3(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.xxy + q.yzz) * q.zyx);
+}
+vec3 aojo(vec3 m) { return u.este.xyz * m.x + u.norte.xyz * m.y + u.arriba.xyz * m.z; }
+void main() {
+  int k = gl_VertexID % 6, i = gl_VertexID / 6, n = i % ROCIO;
+  vec2 e = vec2((k == 1 || k == 2 || k == 4) ? 1.0 : -1.0, (k == 2 || k == 4 || k == 5) ? 1.0 : -1.0);
+  Rueda w = r[i / ROCIO];
+  gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+  v_dato = vec4(0.0);
+  bool gota = (n & 3) == 3;
+  v_gota = gota ? 1.0 : 0.0;
+  // What it lasts: until it is some 8 m behind (a drop, 5). In steps, so that the clock of each one does not jump with the speed.
+  float v = length(w.marcha.xy), semilla = w.marcha.w * 211.0 + float(n);
+  float dura = clamp((gota ? 9.0 : 14.0) / max(v, 1.0), 0.16, gota ? 0.45 : 0.80);
+  dura = exp2(floor(log2(dura) * 2.0 + 0.5) * 0.5);
+  float reloj = u.proyeccion.w / dura + azar3(semilla + 1.0).x, vez = floor(reloj), t = (reloj - vez) * dura;
+  vec3 h = azar3(semilla * 3.0 + mod(vez, 977.0) * 59.0), g = azar3(semilla + mod(vez, 991.0) * 83.0 + 7.0);
+  float fuerza = w.sitio.w;
+  if (h.x > 0.25 + 0.75 * fuerza) return;
+  vec2 ad = w.marcha.xy / max(v, 0.1), la = vec2(-ad.y, ad.x);
+  // Part of the speed stays with it, and the air takes it away.
+  float sube = (gota ? 1.6 + 2.6 * g.x : 0.7 + 1.5 * g.x) * (0.4 + 0.8 * fuerza), lado = (g.y * 2.0 - 1.0) * (gota ? 1.9 : 1.1);
+  vec3 sale = vec3(ad * v * (gota ? 0.50 : 0.45) * (0.6 + 0.8 * g.z) + la * lado, sube);
+  float frena = (1.0 - exp(-2.2 * t)) / 2.2;
+  vec3 x = w.sitio.xyz - w.marcha.xyz * t + sale * frena - vec3(0.0, 0.0, (gota ? 4.9 : 1.1) * t * t);
+  x.xy += la * (h.y - 0.5) * 0.22;
+  x.z += 0.06 + (gota ? 0.0 : 0.45 * fuerza * (t / dura) * (0.3 + g.x));
+  vec3 a = aojo(x);
+  if (a.z > -0.8) return;
+  float vida = t / dura, d = -a.z;
+  float radio = gota ? 0.013 : (0.10 + 0.55 * vida) * (0.7 + 0.6 * h.z) * u.cristal.w;
+  vec2 c = a.xy / (d * u.proyeccion.xy), px = 1.0 / (d * u.proyeccion.xy);
+  if (gota) {
+    vec3 b = aojo(x - (sale * exp(-2.2 * t) - vec3(0.0, 0.0, 9.8 * t)) * 0.022);
+    if (b.z > -0.8) return;
+    vec2 cb = b.xy / (-b.z * u.proyeccion.xy), l = (c - cb) * u.pantalla.xy;
+    vec2 q = length(l) > 0.5 ? normalize(l) : vec2(0.0, 1.0);
+    vec2 ancho = vec2(-q.y, q.x) * max(radio * px.y * u.pantalla.y, 1.3);
+    gl_Position = vec4(mix(cb, c, e.y * 0.5 + 0.5) + (ancho * e.x + q * e.y * 1.3) * u.pantalla.zw, 0.0, 1.0);
+    v_dato = vec4(e, 0.65 * (1.0 - vida) * smoothstep(40.0, 15.0, d), d);
+  } else {
+    gl_Position = vec4(c + e * radio * px, 0.0, 1.0);
+    v_dato = vec4(e, u.vista.w * fuerza * smoothstep(0.0, 0.10, vida) * (1.0 - vida) * (1.0 - vida * 0.5) * smoothstep(70.0, 45.0, d) * smoothstep(0.8, 2.5, d), d);
+  }
+}
+)";
+constexpr const char* kFsRociada = R"(
+layout(binding = 1) uniform sampler2D t_fondo;
+layout(location = 0) in vec4 v_dato;
+layout(location = 1) flat in float v_gota;
+layout(location = 0) out vec4 salida;
+void main() {
+  // Soft against what it touches: the road and the car cut the mist without an edge.
+  float libre = texelFetch(t_fondo, ivec2(gl_FragCoord.xy), 0).x * u.proyeccion.z - v_dato.w;
+  float r = dot(v_dato.xy, v_dato.xy);
+  if (r >= 1.0 || libre <= 0.0) discard;
+  float a = (1.0 - r) * v_dato.z * mix(clamp(libre * 3.0, 0.0, 1.0) * (1.0 - r), 1.0, v_gota);
+  salida = vec4(u.color.rgb, a);
+}
+)";
+
 // The wipers: a mesh of triangles, 8 bytes a vertex (herramientas/pc_limpia.py).
 constexpr const char* kVsLimpia = R"(#version 460
 layout(std140, binding = 0) uniform Limpia {
@@ -471,6 +546,15 @@ void crew_lluvia_swap(uint8_t* e) {
   const auto pon = [e](uint32_t d, uint64_t v) { *reinterpret_cast<uint64_t*>(e + d) = __builtin_bswap64(v); };
   constexpr uint64_t kNinguno = ~uint64_t(0);
   const uint64_t clima = lee(0x6F0), segundo = lee(0x6E0);
+  // The plain blue sky of test 21 was only seen on the console: what the game had for a sky, once every game hour.
+  static int apuntada = -1;
+  if (const int hora = int(crew_hora_juego.load(std::memory_order_relaxed) / 3600.0f); hora != apuntada) {
+    apuntada = hora;
+    const auto real = [e](uint32_t d) { return std::bit_cast<float>(__builtin_bswap32(*reinterpret_cast<const uint32_t*>(e + d))); };
+    REXLOG_INFO("[cielo] {} h: weather {:X}, second {:X} at {:.2f}, bad weather {:.2f}; sun {:.2f} {:.2f} {:.2f}, its colour {:.2f} {:.2f} {:.2f}; rain {:.2f}, wet {:.2f}",
+                hora, clima, segundo, real(0x6E8), real(0x670), real(0x424), real(0x428), real(0x42C), real(0x510), real(0x514), real(0x518),
+                crew_lluvia_gotas.load(std::memory_order_relaxed), crew_lluvia_mojado.load(std::memory_order_relaxed));
+  }
   // Places with a roof (garage, dealers, headquarters) and the snow: their weathers. A mission may also force its own.
   bool dentro = clima == kNinguno || clima == 0 || e[0x6D5] != 0;
   for (const uint32_t d : {0x066CD151u, 0x0785249Fu, 0x078649C9u, 0x07871233u, 0x078525D7u, 0x078470C8u, 0x078482FBu,
@@ -479,6 +563,7 @@ void crew_lluvia_swap(uint8_t* e) {
   }
   const float nube =
       lluvia.Avanza(std::chrono::duration<double>(ahora).count(), REXCVAR_GET(thecrew_lluvia), dentro);
+  crew_rociada_mojado.store(crew_lluvia_mojado.load(std::memory_order_relaxed), std::memory_order_relaxed);
   if (nube <= 0.0f) {
     if (puesto) {
       if (segundo == puesto) {
@@ -586,6 +671,13 @@ bool RenderDk::CrearShadersLluvia() {
       !nucleo_.CargarShader(fs_lluvia_, fs.dksh, "rain")) {
     REXLOG_ERROR("[deko3d] could not compile the rain, off: {} {} {} {}", suelo.log, reflejo.log, vs.log, fs.log);
     return false;
+  }
+  const std::string rocio = std::string(kComun) + "#define ROCIO " + std::to_string(kRocio) + "\n";
+  const deko::Compilador::Resultado vsr = compilador_.Compilar(true, rocio + kVsRociada), fsr = compilador_.Compilar(false, rocio + kFsRociada);
+  rociada_ = vsr.ok && fsr.ok && nucleo_.CargarShader(vs_rociada_, vsr.dksh, "wheels' spray (vertex)") &&
+             nucleo_.CargarShader(fs_rociada_, fsr.dksh, "wheels' spray");
+  if (!rociada_) {
+    REXLOG_ERROR("[deko3d] could not compile the wheels' spray, off: {} {}", vsr.log, fsr.log);
   }
   lluvia_shaders_ = 1;
   REXLOG_INFO("[deko3d] rain: its shaders compiled in {:.1f} ms", double(deko::AhoraNs() - inicio) / 1e6);
@@ -756,7 +848,9 @@ void RenderDk::PintarLluvia(const RegistrosCopia& reg) {
   crew::VistaLimpia vista;
   crew::MallaLimpia malla{};
   const bool limpia = crew_limpia_lee(lluvia_camara_.data(), vista, malla);
-  if (gotas <= 0.004f && !limpia && refleja <= 0.0f) {
+  crew::Rociada ruedas[crew::kRociadaRuedas];
+  const uint32_t mojan = rociada_ ? crew_rociada_lee(lluvia_camara_.data(), ruedas) : 0;
+  if (gotas <= 0.004f && !limpia && refleja <= 0.0f && !mojan) {
     return;
   }
   const deko::Subida ubo = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
@@ -765,6 +859,21 @@ void RenderDk::PintarLluvia(const RegistrosCopia& reg) {
   }
   Datos u = DatosDe(lluvia_camara_, destino->ancho, kAltoEscena);
   u.cantidad[2] = gotas, u.cantidad[3] = refleja;
+  static float rocio[2] = {0.55f, 1.2f};  // the mist's strength and size
+#if defined(_WIN32)
+  // Tests on the PC: "rocio.txt" next to the game, those two values.
+  static uint32_t vuelta = 0;
+  if (mojan && ++vuelta % 8 == 0) {
+    if (FILE* x = std::fopen("rocio.txt", "rb")) {
+      float v[2];
+      if (std::fscanf(x, "%f %f", v, v + 1) == 2) std::copy_n(v, 2, rocio);
+      std::fclose(x);
+    }
+    REXLOG_INFO("[rociada] {} wheels; the nearest at {:.1f} {:.1f} {:.1f}, strength {:.2f}, {:.1f} {:.1f} m/s", mojan, ruedas[0].sitio[0],
+                ruedas[0].sitio[1], ruedas[0].sitio[2], ruedas[0].sitio[3], ruedas[0].marcha[0], ruedas[0].marcha[1]);
+  }
+#endif
+  u.vista[3] = rocio[0];
   DatosLimpia l{};
   if (limpia) {
     const auto lleva = [&vista](const float* p, float w, float* sale) {
@@ -805,6 +914,7 @@ void RenderDk::PintarLluvia(const RegistrosCopia& reg) {
     std::copy_n(u.color, 3, l.color);
     l.color[3] = u.vista[0] > 0.5f ? 0.6f : 1.0f;
   }
+  u.cristal[3] = rocio[1];
   std::memcpy(ubo.cpu, &u, sizeof(u));
   HacerBorradoPendiente(*destino);
   DkBlendState mezcla;
@@ -815,6 +925,17 @@ void RenderDk::PintarLluvia(const RegistrosCopia& reg) {
     dkBlendStateDefaults(&tapa);
     dkBlendStateSetFactors(&tapa, DkBlendFactor_One, DkBlendFactor_Zero, DkBlendFactor_One, DkBlendFactor_Zero);
     PasadaLluvia({destino}, 1, &tapa, 0x7u, &vs_salida_, &fs_lluvia_reflejo_, {&lluvia_moja_, fondo, destino}, ubo.gpu, 3);
+  }
+  if (mojan) {
+    const uint32_t bytes = mojan * sizeof(crew::Rociada);
+    if (const deko::Subida datos = Reservar(bytes, 256)) {
+      for (uint32_t i = 0; i < mojan; ++i) {
+        ruedas[i].sitio[3] *= float(std::clamp(REXCVAR_GET(thecrew_rociada), 0, 200)) / 100.0f;
+      }
+      std::memcpy(datos.cpu, ruedas, bytes);
+      PasadaLluvia({destino, nullptr, nullptr}, 1, &mezcla, 0x7u, &vs_rociada_, &fs_rociada_, {fondo, fondo, fondo}, ubo.gpu,
+                   mojan * kRocio * 6, datos.gpu, bytes);
+    }
   }
   if (gotas > 0.004f) {
     PasadaLluvia({destino, nullptr, nullptr}, 1, &mezcla, 0x7u, &vs_lluvia_, &fs_lluvia_, {fondo, fondo, destino},

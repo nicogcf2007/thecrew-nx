@@ -1643,7 +1643,8 @@ class RenderDk final : public DestinosNativos {
   std::array<uint32_t, 3> lluvia_vista_{};
   std::array<uint32_t, 4> lluvia_base_{};  // colour, normals, material, linear depth
   std::array<float, 16> lluvia_camara_{};
-  DkShader fs_lluvia_suelo_{}, fs_lluvia_reflejo_{}, vs_lluvia_{}, fs_lluvia_{}, vs_limpia_{}, fs_limpia_{};
+  DkShader fs_lluvia_suelo_{}, fs_lluvia_reflejo_{}, vs_lluvia_{}, fs_lluvia_{}, vs_limpia_{}, fs_limpia_{}, vs_rociada_{}, fs_rociada_{};
+  bool rociada_ = false;
   ImagenDk lluvia_ruido_;  // the puddles' noise, 256x256
   ImagenDk lluvia_moja_;   // how wet each pixel of the ground is, for its reflections
   bool lluvia_moja_lista_ = false;
